@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Run every libFuzzer target. Full output goes to <logs>/<target>.log, the
+# terminal gets one compact line per target, and <results> gets one
+# "target outcome duration" line per target for the run summary.
+#
+# Usage: fuzz-targets.sh <fuzz-dir> <corpus-root> <results> <logs> [artifact-prefix]
+# QUIET=1 suppresses libFuzzer's own output entirely (used by `make run-tests`).
+set -euo pipefail
+
+fuzz_dir=${1:?usage: fuzz-targets.sh <fuzz-dir> <corpus-root> <results> <logs> [artifact-prefix]}
+corpus_root=${2:?}
+results=${3:?}
+logs=${4:?}
+artifact_prefix=${5:-}
+
+targets="fuzz_frame fuzz_membership fuzz_control fuzz_semver fuzz_sealed fuzz_presence fuzz_user fuzz_holepunch fuzz_app"
+mkdir -p "$corpus_root" "$logs" "$(dirname "$results")"
+: > "$results"
+
+failed=0
+for t in $targets; do
+  corpus="$corpus_root/$t"
+  mkdir -p "$corpus"
+  args=(-timeout=5 -max_total_time=30 -print_final_stats=1)
+  [ -z "$artifact_prefix" ] || args+=("-artifact_prefix=$artifact_prefix")
+  args+=("$corpus")
+
+  start=$SECONDS
+  if [ "${QUIET:-0}" = 1 ]; then
+    if "$fuzz_dir/$t" "${args[@]}" > "$logs/$t.log" 2>&1; then
+      outcome=success
+    else
+      outcome=failure
+    fi
+  elif "$fuzz_dir/$t" "${args[@]}" 2>&1 | tee "$logs/$t.log"; then
+    outcome=success
+  else
+    outcome=failure
+  fi
+  duration=$((SECONDS - start))
+
+  printf '%s %s %ss\n' "$t" "$outcome" "$duration" >> "$results"
+  printf 'fuzz %-16s %s (%ss)\n' "$t" "$outcome" "$duration"
+  [ "$outcome" = success ] || failed=1
+done
+
+exit "$failed"
