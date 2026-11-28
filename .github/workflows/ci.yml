@@ -144,12 +144,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends ninja-build clang
 
       - name: Configure
+        # -no-pie: ASan's MAP_FIXED heap reservation can cover a randomly placed
+        # PIE executable and overwrite its own signal handlers -> SIGSEGV loop.
         run: |
           cmake -S . -B build-fuzz -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug \
             -DTIER_FUZZ=ON \
             -DTIER_SANITIZE=ON \
             -DTIER_WERROR=OFF \
+            -DCMAKE_EXE_LINKER_FLAGS=-no-pie \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++
 
@@ -173,7 +176,7 @@ jobs:
           for t in fuzz_frame fuzz_membership fuzz_control fuzz_semver fuzz_sealed fuzz_presence fuzz_user fuzz_holepunch fuzz_app; do
             echo "== $t =="
             mkdir -p "fuzz-corpus/$t"
-            ./build-fuzz/fuzz/"$t" -max_total_time=30 -print_final_stats=1 \
+            ./build-fuzz/fuzz/"$t" -timeout=5 -max_total_time=30 -print_final_stats=1 \
               "fuzz-corpus/$t"
           done
 

@@ -25,5 +25,8 @@ compile_commands.json
 # Docker mesh harness: binaries staged into the image build context
 /test/net/bin/
 
+# Local fuzz corpus and timeout/crash artifacts
+/test/ci/artifacts/
+
 # Прочее
 *.log

@@ -1,0 +1,18 @@
+# Local mirror of the ubuntu-24.04 GitHub runner used by the tidy job: it is the
+# first runner image with clang-tidy 18, so the checker set matches CI exactly.
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ninja-build \
+        cmake \
+        clang \
+        clang-tidy \
+        git \
+        perl \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . .
