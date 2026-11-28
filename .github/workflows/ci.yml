@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  checks: write  # junit report appears as a check with the per-test list
 
 # A newer push to the same branch/PR supersedes an in-flight run.
 concurrency:
@@ -44,7 +45,30 @@ jobs:
         run: cmake --build build -j
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        id: unit
+        run: |
+          set -o pipefail
+          ctest --test-dir build --output-on-failure --output-junit test-results.xml | tee ctest.log
+
+      - name: Publish unit test report
+        if: ${{ !cancelled() }}
+        uses: mikepenz/action-junit-report@v6
+        with:
+          report_paths: test-results.xml
+          check_name: unit tests
+          detailed_summary: true
+          # Fork PRs get a read-only token: annotations work, check runs don't.
+          annotate_only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          detail="$(python3 test/ci/junit-summary.py test-results.xml 2>/dev/null || echo 'see Test log')"
+          {
+            echo '## CI gates'
+            printf 'unit %s %s\n' '${{ steps.unit.outcome }}' "$detail" \
+              | bash test/ci/summary-gates.sh
+          } >> "$GITHUB_STEP_SUMMARY"
 
   e2e:
     # The Docker mesh runs a container-shaped binary, so this job builds the
@@ -92,35 +116,54 @@ jobs:
           docker info >/dev/null
 
       - name: E2E mesh gate
+        id: e2e_mesh
         env:
           TIERD_BIN: ${{ github.workspace }}/build/apps/node/tierd
           TIERCTL_BIN: ${{ github.workspace }}/build/apps/cli/tierctl
         run: ./test/net/e2e.sh
 
       - name: E2E client-to-client discovery gate
+        id: e2e_roles
         env:
           TIERD_BIN: ${{ github.workspace }}/build/apps/node/tierd
           TIERCTL_BIN: ${{ github.workspace }}/build/apps/cli/tierctl
         run: ./test/net/e2e-roles.sh
 
       - name: E2E multi-identity gate
+        id: e2e_multi
         env:
           TIERD_BIN: ${{ github.workspace }}/build/apps/node/tierd
           TIERCTL_BIN: ${{ github.workspace }}/build/apps/cli/tierctl
         run: ./test/net/e2e-multi.sh
 
       - name: E2E all-role mesh delivery + receipt gate
+        id: e2e_allroles
         env:
           TIERD_BIN: ${{ github.workspace }}/build/apps/node/tierd
           TIERCTL_BIN: ${{ github.workspace }}/build/apps/cli/tierctl
         run: ./test/net/e2e-mesh.sh
 
       - name: E2E tier-agent telemetry gate
+        id: e2e_agent
         env:
           TIERD_BIN: ${{ github.workspace }}/build/apps/node/tierd
           TIERCTL_BIN: ${{ github.workspace }}/build/apps/cli/tierctl
           TIER_AGENT_BIN: ${{ github.workspace }}/build/apps/agent/tier-agent
         run: ./test/net/e2e-agent.sh
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '## CI gates'
+            printf '%s\n' \
+              'mesh ${{ steps.e2e_mesh.outcome }} -' \
+              'roles ${{ steps.e2e_roles.outcome }} -' \
+              'multi ${{ steps.e2e_multi.outcome }} -' \
+              'allroles ${{ steps.e2e_allroles.outcome }} -' \
+              'agent ${{ steps.e2e_agent.outcome }} -' \
+              | bash test/ci/summary-gates.sh
+          } >> "$GITHUB_STEP_SUMMARY"
 
   fuzz:
     # libFuzzer targets for the untrusted-input decoders: membership, SWIM
@@ -172,13 +215,20 @@ jobs:
             fuzz-corpus-
 
       - name: Run each fuzzer briefly
+        id: fuzz
         run: |
-          for t in fuzz_frame fuzz_membership fuzz_control fuzz_semver fuzz_sealed fuzz_presence fuzz_user fuzz_holepunch fuzz_app; do
-            echo "== $t =="
-            mkdir -p "fuzz-corpus/$t"
-            ./build-fuzz/fuzz/"$t" -timeout=5 -max_total_time=30 -print_final_stats=1 \
-              "fuzz-corpus/$t"
-          done
+          bash test/ci/fuzz-targets.sh \
+            build-fuzz/fuzz fuzz-corpus fuzz-corpus/results.txt fuzz-corpus/logs fuzz-corpus/
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          detail="$(awk '$2 == "success" { n++ } END { printf "%d/%d targets", n+0, NR }' fuzz-corpus/results.txt 2>/dev/null || echo 'see fuzz log')"
+          {
+            echo '## CI gates'
+            printf 'fuzz %s %s\n' '${{ steps.fuzz.outcome }}' "$detail" \
+              | bash test/ci/summary-gates.sh
+          } >> "$GITHUB_STEP_SUMMARY"
 
   tidy:
     # clang-tidy static-analysis gate over the project's own sources (libs/
@@ -217,6 +267,18 @@ jobs:
         run: cmake --build build-tidy -j
 
       - name: clang-tidy
+        id: tidy
         run: >
           run-clang-tidy -p build-tidy -quiet -warnings-as-errors='*'
           '(libs|apps)/.*\.cpp'
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          outcome='${{ steps.tidy.outcome }}'
+          if [ "$outcome" = success ]; then detail='0 findings'; else detail='see clang-tidy log'; fi
+          {
+            echo '## CI gates'
+            printf 'tidy %s %s\n' "$outcome" "$detail" \
+              | bash test/ci/summary-gates.sh
+          } >> "$GITHUB_STEP_SUMMARY"
