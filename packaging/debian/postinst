@@ -3,10 +3,14 @@ set -e
 
 if [ "$1" = "configure" ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
-    # Enable for boot, but do not start now: the operator reviews the node
-    # config (/etc/tier/tierd.toml - roles, network, seeds) first, then starts.
-    systemctl enable tierd.service >/dev/null 2>&1 || true
-    echo "tierd: edit /etc/tier/tierd.toml, then: systemctl start tierd" >&2
+    # $2 is the previously configured package version. On a first install it
+    # is empty; upgrades must preserve the operator's enable/disable choice.
+    if [ -z "${2:-}" ]; then
+        # Enable for boot, but do not start now: the operator reviews the node
+        # config (/etc/tier/tierd.toml - roles, network, seeds) first, then starts.
+        systemctl enable tierd.service >/dev/null 2>&1 || true
+        echo "tierd: edit /etc/tier/tierd.toml, then: systemctl start tierd" >&2
+    fi
 fi
 
 exit 0
