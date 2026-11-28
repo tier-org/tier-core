@@ -184,7 +184,9 @@ std::optional<Config> parse_config(const std::string& text, std::string& err) {
     }
     const std::string key = trim(line.substr(0, eq));
     const std::string valraw = trim(line.substr(eq + 1));
-    const std::string full_key = section.empty() ? key : section + "." + key;
+    std::string full_key = section;
+    if (!full_key.empty()) full_key += '.';
+    full_key += key;
     if (!seen_keys.insert(full_key).second) {
       err = "duplicate key: " + full_key;
       return std::nullopt;

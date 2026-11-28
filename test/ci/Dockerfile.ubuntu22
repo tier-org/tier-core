@@ -1,0 +1,17 @@
+# Local mirror of the ubuntu-22.04 GitHub runner used by the test/e2e/fuzz jobs.
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ninja-build \
+        clang \
+        git \
+        perl \
+        ca-certificates \
+        python3-pip \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir "cmake>=3.25"
+
+WORKDIR /src
+COPY . .
