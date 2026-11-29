@@ -27,6 +27,7 @@
 
 #include "tier/core/address.hpp"
 #include "tier/core/membership.hpp"
+#include "tier/core/version.hpp"
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/identity.hpp"
 
@@ -149,6 +150,12 @@ void worker(const Options& opt) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
+    std::printf("tier-vanity %.*s\n",
+                static_cast<int>(tier::core::version().size()),
+                tier::core::version().data());
+    return 0;
+  }
   Options opt;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];

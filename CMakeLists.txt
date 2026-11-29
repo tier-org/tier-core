@@ -1,13 +1,46 @@
 cmake_minimum_required(VERSION 3.25)
 
-# Single source of truth for the version: the top-level VERSION file. Git-
-# agnostic (no `git describe`), readable by non-CMake tooling (`cat VERSION`),
-# and embedded into the binary via tier::core (TIER_VERSION). The release tag is
-# v$(cat VERSION); the release workflow asserts they match. Do not edit VERSION
-# by hand - bump it only through scripts/release.sh (see README "Cutting a
-# release"), which commits and tags it together.
-file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" TIER_VERSION_STR LIMIT_COUNT 1)
-project(tier-core LANGUAGES C CXX VERSION ${TIER_VERSION_STR})
+# A release build gets its version from the release tag via
+# TIER_VERSION_OVERRIDE. Local builds derive a development version from the
+# nearest Git tag.
+set(TIER_VERSION_OVERRIDE "" CACHE STRING "Explicit version to embed in Tier binaries")
+if(TIER_VERSION_OVERRIDE)
+  set(_tier_version "${TIER_VERSION_OVERRIDE}")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+  execute_process(
+    COMMAND git describe --tags --match "v[0-9]*" --long --dirty
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    RESULT_VARIABLE _git_describe_result
+    OUTPUT_VARIABLE _git_describe
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(NOT _git_describe_result EQUAL 0)
+    message(FATAL_ERROR
+      "Cannot determine version: no reachable vX.Y.Z tag. "
+      "Pass -DTIER_VERSION_OVERRIDE=X.Y.Z")
+  endif()
+  if(_git_describe MATCHES "^v([0-9]+\\.[0-9]+\\.[0-9]+)-0-g[0-9a-f]+$")
+    set(_tier_version "${CMAKE_MATCH_1}")
+  elseif(_git_describe MATCHES "^v([0-9]+\\.[0-9]+\\.[0-9]+)-([0-9]+)-g([0-9a-f]+)(-dirty)?$")
+    set(_tier_version "${CMAKE_MATCH_1}-dev.${CMAKE_MATCH_2}+g${CMAKE_MATCH_3}")
+    if(CMAKE_MATCH_4)
+      string(APPEND _tier_version ".dirty")
+    endif()
+  else()
+    message(FATAL_ERROR "Cannot parse Git version description: '${_git_describe}'")
+  endif()
+else()
+  message(FATAL_ERROR
+    "Cannot determine version without Git metadata. "
+    "Pass -DTIER_VERSION_OVERRIDE=X.Y.Z")
+endif()
+
+if(NOT _tier_version MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$")
+  message(FATAL_ERROR "Invalid Tier version '${_tier_version}'")
+endif()
+set(TIER_VERSION "${_tier_version}")
+string(REGEX MATCH "^[0-9]+\\.[0-9]+\\.[0-9]+" TIER_PROJECT_VERSION "${TIER_VERSION}")
+project(tier-core LANGUAGES C CXX VERSION ${TIER_PROJECT_VERSION})
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

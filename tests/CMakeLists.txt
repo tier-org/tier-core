@@ -212,3 +212,15 @@ if(TIER_MESSENGER)
     PRIVATE tier::messenger_core tier::core tier::options)
   add_test(NAME messenger_store COMMAND test_messenger_store)
 endif()
+
+# Every Tier application binary reports the version baked at configure time.
+foreach(_version_target IN ITEMS
+    tierd tierctl tier-agent tier-agent-view tier-messenger tier-vanity)
+  if(TARGET ${_version_target})
+    add_test(NAME "${_version_target}_version"
+      COMMAND "${CMAKE_COMMAND}"
+        "-DEXECUTABLE=$<TARGET_FILE:${_version_target}>"
+        "-DEXPECTED_OUTPUT=${_version_target} ${TIER_VERSION}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_version.cmake")
+  endif()
+endforeach()

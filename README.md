@@ -257,18 +257,19 @@ dialed in addition.
 
 ### Cutting a release
 
-The top-level `VERSION` file is the single source of truth for the version
-(CMake reads it; the binary reports it). Do not edit `VERSION` by hand: bump it
-only through the script, which also makes the commit and the matching tag so the
-file and the tag can never drift:
+The Git tag is the source of truth for a release version. On `main`, the release
+script reads the latest `vX.Y.Z` tag, computes the requested bump, and tags the
+current commit without creating a version-only commit:
 
     scripts/release.sh <X.Y.Z | patch | minor | major> [--push]
 
 It validates the bump (semver, strictly forward, clean tree on `main` in sync
-with origin, tag not already taken), writes `VERSION`, commits it as `X.Y.Z`,
-and tags the commit `vX.Y.Z`. Without `--push` it stops there and prints the
-push command; `--push` pushes the commit and the tag, which triggers the release
-workflow. That workflow refuses to build if `VERSION` does not match the tag.
+with origin, latest tag on the current history, and tag not already taken).
+Without `--push` it creates the local tag and prints the push command;
+`--push` pushes the tag, which triggers the release workflow. The workflow
+passes the tag version to CMake, which embeds it in the binaries and `.deb`.
+Local builds derive a development version from the nearest Git tag. Builds
+without Git metadata must pass `-DTIER_VERSION_OVERRIDE=X.Y.Z`.
 
 ## Networks
 
@@ -386,6 +387,9 @@ advertises both address families; run it before cutting a release. It needs
 Docker with IPv6 enabled on the daemon - see `test/net/README.md`.
 
 ## Diagnostics (tierctl)
+
+All Tier application binaries print their build-time version with `--version`
+(for example, `tierd --version`).
 
 The daemon exposes a local admin socket (default `/run/tierd/tierd.sock`, or
 `$TIER_ADMIN_SOCK`). `tierctl` talks to it over that socket:

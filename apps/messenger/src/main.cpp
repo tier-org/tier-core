@@ -8,6 +8,7 @@
 
 #include "node_client.hpp"
 #include "store.hpp"
+#include "tier/core/version.hpp"
 #include "ui.hpp"
 #include "util.hpp"
 
@@ -55,6 +56,12 @@ int usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--version") {
+    std::printf("tier-messenger %.*s\n",
+                static_cast<int>(tier::core::version().size()),
+                tier::core::version().data());
+    return 0;
+  }
   std::string sock_override;
   std::string db_override;
   std::string as_hex;

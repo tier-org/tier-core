@@ -45,4 +45,4 @@ target_include_directories(tier_core PUBLIC include)
 # The generated networks table is an implementation detail of version_range.cpp.
 target_include_directories(tier_core PRIVATE "${TIER_NETWORKS_GENERATED_DIR}")
 target_link_libraries(tier_core PUBLIC tier::options)
-target_compile_definitions(tier_core PRIVATE TIER_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(tier_core PRIVATE TIER_VERSION="${TIER_VERSION}")
