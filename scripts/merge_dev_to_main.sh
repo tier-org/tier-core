@@ -2,8 +2,7 @@
 #
 # Merge dev into main and push - without cutting a release. Run this from the
 # main-branch checkout (the directory that tracks 'main'); it never touches dev.
-# Use scripts/release_dev_to_main.sh instead when you also want to bump VERSION
-# and tag a release.
+# Use scripts/release_dev_to_main.sh instead when you also want to tag a release.
 #
 # Steps:
 #   1. fetch origin (refresh origin/main and origin/dev)
@@ -12,7 +11,7 @@
 #      title, else git's default)
 #   4. push main
 #
-# No VERSION bump and no tag, so the release workflow is not triggered. Because
+# No tag, so the release workflow is not triggered. Because
 # this requires local main to already be in sync before merging, an aborted run
 # leaves git state recoverable by hand.
 #

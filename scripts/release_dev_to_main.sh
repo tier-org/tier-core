@@ -9,7 +9,7 @@
 #   3. merge origin/dev into main (message: -m, else the single dev commit's
 #      title, else git's default)
 #   4. push main
-#   5. scripts/release.sh patch --push  (bump VERSION, commit, tag v*, push both)
+#   5. scripts/release.sh patch --push  (tag v* and trigger the release build)
 #
 # The tag push triggers the release build. scripts/release.sh carries its own
 # guards (clean tree, local main == origin/main, new version beats the latest
@@ -89,5 +89,5 @@ fi
 echo "release-dev-to-main: pushing main..." >&2
 git push origin main
 
-# Bump + commit VERSION, tag it, and push main + tag (which fires the release).
+# Tag the merged main commit and push the tag (which fires the release).
 exec "$root/scripts/release.sh" "$spec" --push

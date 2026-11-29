@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 #
-# Cut a release: bump the VERSION file, commit it, and tag the commit v<version>
-# so the two can never drift. The release workflow fires on a pushed v* tag, so
-# pushing is gated behind --push; without it the script stops after the local
-# commit + tag and prints the exact push command.
+# Cut a release by tagging the current main commit. The release workflow fires
+# on a pushed v* tag, so pushing is gated behind --push.
 #
 # Usage:
 #   scripts/release.sh <X.Y.Z | patch | minor | major> [--push]
@@ -33,13 +31,27 @@ done
 
 semver_re='^[0-9]+\.[0-9]+\.[0-9]+$'
 
-# --- locate the repo and read the current version --------------------------
+# --- locate the repository ------------------------------------------------
 root=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository"
 cd "$root"
 
-[ -f VERSION ] || die "no VERSION file at repo root"
-current=$(head -n1 VERSION | tr -d '[:space:]')
-[[ $current =~ $semver_re ]] || die "current VERSION is not semver: '$current'"
+# --- branch, cleanliness, and remote-sync guards ---------------------------
+branch=$(git rev-parse --abbrev-ref HEAD)
+[ "$branch" = "main" ] || die "must be on 'main' (currently on '$branch')"
+
+[ -z "$(git status --porcelain)" ] || die "working tree has uncommitted changes"
+
+echo "release: fetching origin..." >&2
+git fetch --quiet origin main --tags
+local_head=$(git rev-parse HEAD)
+remote_head=$(git rev-parse origin/main)
+[ "$local_head" = "$remote_head" ] || die "local main is not in sync with origin/main (pull/push first)"
+
+# Use the newest release tag reachable from main, not a tag on another branch.
+latest_tag=$(git tag --merged HEAD --list 'v[0-9]*' --sort=-version:refname | head -n1)
+[ -n "$latest_tag" ] || die "main has no existing vX.Y.Z release tag"
+current=${latest_tag#v}
+[[ $current =~ $semver_re ]] || die "latest tag is not vX.Y.Z: '$latest_tag'"
 
 # --- resolve the new version (explicit, or a bump of the current one) ------
 IFS='.' read -r cur_major cur_minor cur_patch <<<"$current"
@@ -58,47 +70,22 @@ ver_gt() {
   [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" = "$1" ]
 }
 
-ver_gt "$new" "$current" || die "new version $new is not greater than current $current"
-
-# --- branch, cleanliness, and remote-sync guards ---------------------------
-branch=$(git rev-parse --abbrev-ref HEAD)
-[ "$branch" = "main" ] || die "must be on 'main' (currently on '$branch')"
-
-git diff --quiet || die "working tree has unstaged changes; the release commit must contain only the bump"
-git diff --cached --quiet || die "index has staged changes; the release commit must contain only the bump"
-
-echo "release: fetching origin..." >&2
-git fetch --quiet origin main
-local_head=$(git rev-parse HEAD)
-remote_head=$(git rev-parse origin/main)
-[ "$local_head" = "$remote_head" ] || die "local main is not in sync with origin/main (pull/push first)"
-
-# --- new version must beat the latest existing tag -------------------------
-latest_tag=$(git tag --list 'v[0-9]*' | sort -V | tail -n1)
-if [ -n "$latest_tag" ]; then
-  latest_ver=${latest_tag#v}
-  ver_gt "$new" "$latest_ver" || die "new version $new is not greater than latest tag $latest_tag"
-fi
+ver_gt "$new" "$current" || die "new version $new is not greater than latest tag $latest_tag"
 
 # --- the tag must not already exist, locally or on origin ------------------
 git rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1 && die "tag $tag already exists locally"
 [ -z "$(git ls-remote --tags origin "refs/tags/$tag")" ] || die "tag $tag already exists on origin"
 
-# --- all checks passed: write, commit, tag ---------------------------------
-printf '%s\n' "$new" >VERSION
-git add VERSION
-git commit --quiet -m "$new"
+# --- all checks passed: tag current main -----------------------------------
 git tag -a "$tag" -m "$new"
 
-echo "release: committed VERSION=$new and tagged $tag (at $(git rev-parse --short HEAD))" >&2
+echo "release: tagged $tag at $(git rev-parse --short HEAD)" >&2
 
 if [ "$push" -eq 1 ]; then
-  echo "release: pushing main..." >&2
-  git push origin main
   echo "release: pushing tag $tag (this triggers the release build)..." >&2
   git push origin "$tag"
   echo "release: done. $tag is live; watch the release workflow." >&2
 else
   echo "release: not pushed. To publish (this triggers the release build):" >&2
-  echo "  git push origin main && git push origin $tag" >&2
+  echo "  git push origin $tag" >&2
 fi

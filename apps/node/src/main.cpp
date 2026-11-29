@@ -932,6 +932,11 @@ int run_connect(const tier::crypto::NodeIdentity& identity, const char* ip,
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--version") {
+    std::printf("tierd %.*s\n", static_cast<int>(tier::core::version().size()),
+                tier::core::version().data());
+    return 0;
+  }
   if (argc < 2) {
     return usage();
   }

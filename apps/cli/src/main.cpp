@@ -20,6 +20,7 @@
 #include "tier/app/frame.hpp"
 #include "tier/core/admin.hpp"
 #include "tier/core/membership.hpp"
+#include "tier/core/version.hpp"
 
 namespace {
 
@@ -629,6 +630,11 @@ int usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--version") {
+    std::printf("tierctl %.*s\n", static_cast<int>(tier::core::version().size()),
+                tier::core::version().data());
+    return 0;
+  }
   const char* sock_override = nullptr;
   std::vector<std::string_view> positional;
 

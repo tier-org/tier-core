@@ -31,10 +31,6 @@ install(FILES "${CMAKE_SOURCE_DIR}/packaging/tierd.client.toml"
               "${CMAKE_SOURCE_DIR}/packaging/tierd.validator.toml"
         DESTINATION "share/doc/tierd")
 
-# Package version: PROJECT_VERSION by default, overridden from the git tag in CI
-# via -DTIER_VERSION=<x.y.z>.
-set(TIER_VERSION "${PROJECT_VERSION}" CACHE STRING "Debian package version")
-
 set(CPACK_GENERATOR "DEB")
 set(CPACK_STRIP_FILES TRUE)  # strip symbols from the packaged binary for size
 set(CPACK_PACKAGE_NAME "tierd")

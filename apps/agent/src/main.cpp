@@ -57,6 +57,7 @@
 #include "store.hpp"
 #include "tier/app/registry.hpp"
 #include "tier/core/address.hpp"
+#include "tier/core/version.hpp"
 
 namespace {
 
@@ -600,6 +601,12 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
+    std::printf("tier-agent %.*s\n",
+                static_cast<int>(tier::core::version().size()),
+                tier::core::version().data());
+    return 0;
+  }
   if (argc >= 2 && std::strcmp(argv[1], "bootstrap") == 0) {
     return tier::agent::run_bootstrap(argc - 2, argv + 2);
   }

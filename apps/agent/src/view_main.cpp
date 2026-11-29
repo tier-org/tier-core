@@ -21,6 +21,7 @@
 #include <string_view>
 
 #include "socket_io.hpp"
+#include "tier/core/version.hpp"
 #include "view_assets.hpp"
 
 namespace {
@@ -303,6 +304,12 @@ int serve(const Options& options, std::string_view config) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+  if (argc == 2 && std::string_view(argv[1]) == "--version") {
+    std::printf("tier-agent-view %.*s\n",
+                static_cast<int>(tier::core::version().size()),
+                tier::core::version().data());
+    return 0;
+  }
   if (argc == 2 && (std::string_view(argv[1]) == "--help" ||
                     std::string_view(argv[1]) == "-h")) {
     usage(stdout);
