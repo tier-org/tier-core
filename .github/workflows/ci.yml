@@ -55,7 +55,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: mikepenz/action-junit-report@v6
         with:
-          report_paths: test-results.xml
+          report_paths: build/test-results.xml
           check_name: unit tests
           detailed_summary: true
           # Fork PRs get a read-only token: annotations work, check runs don't.
@@ -64,7 +64,7 @@ jobs:
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
-          detail="$(python3 test/ci/junit-summary.py test-results.xml 2>/dev/null || echo 'see Test log')"
+          detail="$(python3 test/ci/junit-summary.py build/test-results.xml 2>/dev/null || echo 'see Test log')"
           {
             echo '## CI gates'
             printf 'unit %s %s\n' '${{ steps.unit.outcome }}' "$detail" \
