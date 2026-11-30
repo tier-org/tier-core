@@ -29,7 +29,7 @@ persistence = "local"                      # local | keeper  (keeper = opt-in HA
 
 # Add this section to /etc/tier/collector.toml to enable the web dashboard:
 # [web]
-# bind_address = "127.0.0.1"             # use 0.0.0.0 for all IPv4 interfaces
+# bind_address = "127.0.0.1"             # 0.0.0.0 = all IPv4; :: = dual-stack
 # port = 8080
 # dashboard_config = "/etc/tier/fleet.json"  # optional labels and display settings
 

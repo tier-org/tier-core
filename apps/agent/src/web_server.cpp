@@ -114,25 +114,61 @@ std::string_view host_header(std::string_view headers) {
     const auto value = line.substr(colon + 1);
     const auto start = value.find_first_not_of(" \t");
     if (start == std::string_view::npos) return {};
-    host = value.substr(start, value.find_last_not_of(" \t") - start + 1);
+    auto authority = value.substr(start, value.find_last_not_of(" \t") - start + 1);
+    if (authority.starts_with('[')) {
+      const auto closing = authority.find(']');
+      if (closing == std::string_view::npos) return {};
+      const auto suffix = authority.substr(closing + 1);
+      if (!suffix.empty() && !suffix.starts_with(':')) return {};
+      host = authority.substr(1, closing - 1);
+    } else {
+      const auto port_separator = authority.find(':');
+      if (port_separator != std::string_view::npos) {
+        if (authority.find(':', port_separator + 1) != std::string_view::npos) return {};
+        authority = authority.substr(0, port_separator);
+      }
+      host = authority;
+    }
   }
-  return host.substr(0, host.find(':'));
+  return host;
 }
 
 bool request_host_matches_local_address(int fd, std::string_view host) {
-  sockaddr_in local_address{};
+  sockaddr_storage local_address{};
   socklen_t length = sizeof(local_address);
   if (::getsockname(fd, reinterpret_cast<sockaddr*>(&local_address), &length) != 0 ||
-      length < sizeof(local_address)) {
+      length < sizeof(sa_family_t)) {
     return false;
   }
-  std::array<char, INET_ADDRSTRLEN> text{};
-  if (::inet_ntop(AF_INET, &local_address.sin_addr, text.data(), text.size()) == nullptr) {
-    return false;
+  if (local_address.ss_family == AF_INET && length >= sizeof(sockaddr_in)) {
+    const auto& address = reinterpret_cast<const sockaddr_in&>(local_address);
+    in_addr requested{};
+    if (::inet_pton(AF_INET, std::string(host).c_str(), &requested) == 1 &&
+        requested.s_addr == address.sin_addr.s_addr) {
+      return true;
+    }
+    return host == "localhost" && (ntohl(address.sin_addr.s_addr) >> 24U) == 127U;
   }
-  if (host == text.data()) return true;
-  const auto address = ntohl(local_address.sin_addr.s_addr);
-  return (address >> 24U) == 127U && host == "localhost";
+  if (local_address.ss_family == AF_INET6 && length >= sizeof(sockaddr_in6)) {
+    const auto& address = reinterpret_cast<const sockaddr_in6&>(local_address);
+    if (IN6_IS_ADDR_V4MAPPED(&address.sin6_addr)) {
+      in_addr requested{};
+      in_addr mapped{};
+      std::memcpy(&mapped, &address.sin6_addr.s6_addr[12], sizeof(mapped));
+      if (::inet_pton(AF_INET, std::string(host).c_str(), &requested) == 1 &&
+          requested.s_addr == mapped.s_addr) {
+        return true;
+      }
+      return host == "localhost" && (ntohl(mapped.s_addr) >> 24U) == 127U;
+    }
+    in6_addr requested{};
+    if (::inet_pton(AF_INET6, std::string(host).c_str(), &requested) == 1 &&
+        std::memcmp(&requested, &address.sin6_addr, sizeof(requested)) == 0) {
+      return true;
+    }
+    return host == "localhost" && IN6_IS_ADDR_LOOPBACK(&address.sin6_addr);
+  }
+  return false;
 }
 
 void reply(int fd, std::string_view status, std::string_view type, std::string_view body) {
@@ -219,23 +255,42 @@ bool WebServer::start(std::string& error) {
     return false;
   }
   dashboard_config_ = *dashboard_config;
-  listener_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  in_addr address4{};
+  in6_addr address6{};
+  const bool ipv4 = ::inet_pton(AF_INET, config_.web_bind_address.c_str(), &address4) == 1;
+  const bool ipv6 = !ipv4 &&
+      ::inet_pton(AF_INET6, config_.web_bind_address.c_str(), &address6) == 1;
+  if (!ipv4 && !ipv6) {
+    error = "invalid IPv4 or IPv6 bind address: " + config_.web_bind_address;
+    return false;
+  }
+  listener_ = ::socket(ipv4 ? AF_INET : AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (listener_ < 0) {
     error = std::string("cannot create web listener: ") + std::strerror(errno);
     return false;
   }
   constexpr int reuse = 1;
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_port = htons(config_.web_port);
-  if (::inet_pton(AF_INET, config_.web_bind_address.c_str(), &address.sin_addr) != 1) {
-    error = "invalid IPv4 bind address: " + config_.web_bind_address;
-    ::close(listener_);
-    listener_ = -1;
-    return false;
+  bool configured = ::setsockopt(listener_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == 0;
+  sockaddr_storage address{};
+  socklen_t address_length = 0;
+  if (ipv4) {
+    auto* ipv4_address = reinterpret_cast<sockaddr_in*>(&address);
+    ipv4_address->sin_family = AF_INET;
+    ipv4_address->sin_port = htons(config_.web_port);
+    ipv4_address->sin_addr = address4;
+    address_length = sizeof(sockaddr_in);
+  } else {
+    auto* ipv6_address = reinterpret_cast<sockaddr_in6*>(&address);
+    ipv6_address->sin6_family = AF_INET6;
+    ipv6_address->sin6_port = htons(config_.web_port);
+    ipv6_address->sin6_addr = address6;
+    constexpr int dual_stack = 0;
+    configured = configured &&
+        ::setsockopt(listener_, IPPROTO_IPV6, IPV6_V6ONLY, &dual_stack, sizeof(dual_stack)) == 0;
+    address_length = sizeof(sockaddr_in6);
   }
-  if (::setsockopt(listener_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0 ||
-      ::bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
+  if (!configured ||
+      ::bind(listener_, reinterpret_cast<sockaddr*>(&address), address_length) < 0 ||
       ::listen(listener_, 8) < 0) {
     error = std::string("cannot listen on ") + config_.web_bind_address + ":" +
             std::to_string(config_.web_port) + ": " + std::strerror(errno);
@@ -251,8 +306,9 @@ bool WebServer::start(std::string& error) {
     listener_ = -1;
     return false;
   }
-  std::fprintf(stderr, "web: listening on %s:%u\n", config_.web_bind_address.c_str(),
-               static_cast<unsigned>(config_.web_port));
+  const bool bracket = ipv6;
+  std::fprintf(stderr, bracket ? "web: listening on [%s]:%u\n" : "web: listening on %s:%u\n",
+               config_.web_bind_address.c_str(), static_cast<unsigned>(config_.web_port));
   return true;
 }
 

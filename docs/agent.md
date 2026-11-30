@@ -67,13 +67,15 @@ sudo systemctl restart tier-agent@collector.service
 
 The `[web]` section enables the listener. Configure it in
 `/etc/tier/collector.toml`; if omitted from `[web]`, the bind address and port
-default to `127.0.0.1:8080`. Use `0.0.0.0` to listen on all IPv4 interfaces,
-or specify one of the host's IPv4 addresses to listen only on that address.
-This setting accepts an IPv4 address, not an interface name:
+default to `127.0.0.1:8080`. Use `0.0.0.0` to listen on all IPv4 interfaces or
+`::` to listen on all IPv4 and IPv6 interfaces. You can also specify one IPv4
+or IPv6 address. The setting accepts an IP address, not an interface name or
+scoped link-local address:
 
 ```toml
 [web]
 bind_address = "0.0.0.0"
+# Use "::" instead to listen on all IPv4 and IPv6 interfaces.
 port = 8080
 ```
 
@@ -87,11 +89,14 @@ The collector owns the web listener. Removing `[web]` and restarting the
 collector stops listening; adding the section and restarting starts it.
 
 From another host, open `http://<collector-ip>:<port>/` using the collector's
-actual IPv4 address; `0.0.0.0` is a bind address, not a destination address.
+actual address. Bracket IPv6 addresses in URLs, for example
+`http://[2001:db8::10]:8080/`. `0.0.0.0` and `::` are bind addresses, not
+destination addresses.
 
-The web server has no authentication or TLS. Binding to `0.0.0.0` exposes
-telemetry to any host that can reach the port. Restrict access with a firewall
-or place it behind a trusted reverse proxy that provides TLS and authentication.
+The web server has no authentication or TLS. Binding to `0.0.0.0` or `::`
+exposes telemetry to any host that can reach the port. Restrict access with a
+firewall or place it behind a trusted reverse proxy that provides TLS and
+authentication.
 
 The dashboard can label expected senders and set freshness and refresh intervals
 with an optional JSON file. Set its path using `dashboard_config` in `[web]`:

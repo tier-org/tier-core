@@ -279,9 +279,11 @@ std::optional<Config> parse_config(const std::string& text, std::string& err) {
       }
     } else if (section == "web") {
       if (key == "bind_address") {
-        in_addr address{};
-        if (::inet_pton(AF_INET, val.c_str(), &address) != 1) {
-          err = "web.bind_address must be an IPv4 address: " + val;
+        in_addr address4{};
+        in6_addr address6{};
+        if (::inet_pton(AF_INET, val.c_str(), &address4) != 1 &&
+            ::inet_pton(AF_INET6, val.c_str(), &address6) != 1) {
+          err = "web.bind_address must be an IPv4 or IPv6 address: " + val;
           return std::nullopt;
         }
         cfg.web_bind_address = val;

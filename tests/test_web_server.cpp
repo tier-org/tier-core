@@ -45,6 +45,32 @@ std::uint16_t available_port() {
   return port;
 }
 
+std::uint16_t available_ipv6_port() {
+  const int fd = ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return 0;
+  constexpr int dual_stack = 0;
+  if (::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &dual_stack, sizeof(dual_stack)) != 0) {
+    ::close(fd);
+    return 0;
+  }
+  sockaddr_in6 address{};
+  address.sin6_family = AF_INET6;
+  address.sin6_addr = in6addr_any;
+  address.sin6_port = 0;
+  if (::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    ::close(fd);
+    return 0;
+  }
+  socklen_t length = sizeof(address);
+  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+    ::close(fd);
+    return 0;
+  }
+  const auto port = static_cast<std::uint16_t>(ntohs(address.sin6_port));
+  ::close(fd);
+  return port;
+}
+
 std::string get_dashboard(std::uint16_t port) {
   const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return {};
@@ -66,6 +92,35 @@ std::string get_dashboard(std::uint16_t port) {
   }
   constexpr std::string_view request =
       "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+  if (::send(fd, request.data(), request.size(), MSG_NOSIGNAL) !=
+      static_cast<ssize_t>(request.size())) {
+    ::close(fd);
+    return {};
+  }
+  std::string response;
+  char buffer[2048];
+  while (true) {
+    const ssize_t count = ::recv(fd, buffer, sizeof(buffer), 0);
+    if (count <= 0) break;
+    response.append(buffer, static_cast<std::size_t>(count));
+  }
+  ::close(fd);
+  return response;
+}
+
+std::string get_ipv6_dashboard(std::uint16_t port) {
+  const int fd = ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return {};
+  sockaddr_in6 address{};
+  address.sin6_family = AF_INET6;
+  address.sin6_addr = in6addr_loopback;
+  address.sin6_port = htons(port);
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    ::close(fd);
+    return {};
+  }
+  const std::string request = "GET / HTTP/1.1\r\nHost: [::1]:" +
+                              std::to_string(port) + "\r\nConnection: close\r\n\r\n";
   if (::send(fd, request.data(), request.size(), MSG_NOSIGNAL) !=
       static_cast<ssize_t>(request.size())) {
     ::close(fd);
@@ -105,6 +160,26 @@ int main() {
       const auto response = get_dashboard(enabled.web_port);
       check(response.find("200 OK") != std::string::npos,
             "configured web listener serves the dashboard");
+      server.stop();
+    }
+  }
+
+  enabled.web_bind_address = "::";
+  enabled.web_port = available_ipv6_port();
+  if (enabled.web_port == 0) {
+    std::puts("SKIP: dual-stack IPv6 is unavailable");
+  } else {
+    tier::agent::WebServer server(enabled, store);
+    error.clear();
+    const bool started = server.start(error);
+    check(started, "web server starts on IPv6 loopback");
+    if (started) {
+      const auto response = get_ipv6_dashboard(enabled.web_port);
+      check(response.find("200 OK") != std::string::npos,
+            "IPv6 listener serves the dashboard");
+      const auto ipv4_response = get_dashboard(enabled.web_port);
+      check(ipv4_response.find("200 OK") != std::string::npos,
+            "dual-stack IPv6 listener also serves IPv4");
       server.stop();
     }
   }

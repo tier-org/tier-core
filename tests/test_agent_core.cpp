@@ -134,8 +134,12 @@ int main() {
               config->web_port == 9090 &&
               config->web_dashboard_config == "/etc/tier/fleet.json",
           "web listener settings parse");
+    const auto ipv6 = parse_config(
+        "role = collector\n[web]\nbind_address = \"::\"\n", err);
+    check(ipv6 && ipv6->web_enabled && ipv6->web_bind_address == "::",
+          "IPv6 web bind address parses");
     check(!parse_config("role = collector\n[web]\nbind_address = \"localhost\"\n", err),
-          "web listener requires an IPv4 address");
+          "web listener requires an IP address");
     check(!parse_config("role = collector\n[web]\nport = 65536\n", err),
           "web listener port range is checked");
   }
