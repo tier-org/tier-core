@@ -1,4 +1,4 @@
-# Application protocol - layer 2 over user messages (see docs/app-protocol.md).
+# Application protocol - layer 2 over user messages (see docs/messenger.md).
 # Frame codec, type registry, dispatcher, and the built-in message handlers.
 # Depends only on core (PeerId) and msg (Suite); it never reaches into libs/net,
 # so message types stay independent of the transport.

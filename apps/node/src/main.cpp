@@ -402,7 +402,7 @@ void load_users(tier::net::Node& node, const std::string& dir) {
 // Bridges the application dispatcher (layer 2) to the node and the subscriber
 // hub: it delivers chat messages and receipts to a user's live subscribers
 // (tier-messenger, `tierctl stream`) and sends frames via the node when a
-// handler emits one (e.g. a delivery receipt). See docs/app-protocol.md.
+// handler emits one (e.g. a delivery receipt). See docs/messenger.md.
 class DaemonAppContext final : public tier::app::AppContext {
  public:
   DaemonAppContext(tier::net::Node& node, tier::net::SubscriberHub& hub)
@@ -574,7 +574,7 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   // role set the operator opts into once; it wins over an explicit roles list in
   // the same layer, env wins over file, and nothing set means the default
   // "client" preset - an edge node (dial-out only; any other role makes it
-  // reachable infrastructure, docs/topology.md). Fail fast on an unknown preset
+  // reachable infrastructure, docs/network.md). Fail fast on an unknown preset
   // or role name rather than start with a silently wrong role set.
   const tier::node::RoleResolution role_res = tier::node::resolve_role_set(
       std::getenv("TIER_PRESET"), std::getenv("TIER_ROLES"), config->preset,
@@ -603,11 +603,11 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   // User identities are hosted at runtime via tierctl (user add / ls / rm), not
   // via configuration or environment. Load any previously added users from the
   // node's state directory so they survive a restart; new ones are persisted
-  // there on add (see docs/multi-identity.md).
+  // there on add (see docs/messenger.md).
   const std::string users_dir = resolve_users_dir();
   load_users(node, users_dir);
 
-  // Application layer (layer 2, see docs/app-protocol.md). The hub holds live
+  // Application layer (layer 2, see docs/messenger.md). The hub holds live
   // subscriber connections; the dispatcher routes incoming user messages to the
   // built-in handlers through the daemon context. Node (device-to-device)
   // messages are untouched: they stay in the node inbox for `tierctl inbox`.

@@ -4,7 +4,7 @@
 #include <cstdint>
 
 // The single source of truth for application message type ids (layer 2, see
-// docs/app-protocol.md). Adding a type reserves an id here and adds a handler;
+// docs/messenger.md). Adding a type reserves an id here and adds a handler;
 // no existing handler is touched. Ranges:
 //   0x0001-0x00ff  core / system types (reserved to this repo)
 //   0x0100-0x0fff  first-party application types

@@ -33,7 +33,7 @@ int main() {
   // All three are infrastructure (backbone): only backbone records propagate
   // network-wide, so a transitive learn-through-the-seed is a backbone property
   // (an edge client would learn only backbone, not another client - see
-  // test_topology). docs/topology.md.
+  // test_topology). docs/network.md.
   tier::net::Node a = make_node(Role::validator);
   tier::net::Node b = make_node(Role::transmitter);
   tier::net::Node c = make_node(Role::transmitter);

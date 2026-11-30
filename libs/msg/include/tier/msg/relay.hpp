@@ -8,7 +8,7 @@
 #include "tier/crypto/ed25519.hpp"
 #include "tier/crypto/primitives.hpp"
 
-// Relay envelope (see docs/communicator.md, M-NAT). The fallback for when a
+// Relay envelope (see docs/network.md, M-NAT). The fallback for when a
 // direct connection and a hole punch both fail (symmetric NAT / CGNAT): the
 // sender wraps an already-sealed application message and sends it to a
 // responsible communicator, which forwards it verbatim to the target.

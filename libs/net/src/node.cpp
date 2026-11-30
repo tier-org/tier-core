@@ -96,12 +96,12 @@ constexpr tier::crypto::Byte kAppKindUser = 0x01;
 
 // Hole punch: how long to let a direct dial try before escalating to a
 // coordinated punch, and how often to re-issue a punch request while a target
-// stays unconnected (see docs/communicator.md, M-NAT).
+// stays unconnected (see docs/network.md, M-NAT).
 constexpr auto kPunchGrace = std::chrono::seconds(3);
 constexpr auto kPunchRetryInterval = std::chrono::seconds(3);
 
 // Relay fallback: how long to keep trying a hole punch before routing a queued
-// message through a communicator instead (see docs/communicator.md, M-NAT). The
+// message through a communicator instead (see docs/network.md, M-NAT). The
 // grace runs from the first punch attempt, so it covers a few punch retries -
 // enough for an ordinary punch to land - before conceding that p2p is blocked
 // (symmetric NAT / CGNAT) and relaying. The punch keeps retrying in parallel so
@@ -111,7 +111,7 @@ constexpr auto kRelayFallbackGrace = std::chrono::seconds(9);
 // Minimum gap between dial attempts to the same address.
 constexpr auto kDialRetry = std::chrono::seconds(2);
 
-// Bounded backbone degree (docs/topology.md, Phase 2). A backbone node holds a
+// Bounded backbone degree (docs/network.md, Phase 2). A backbone node holds a
 // connection to its ring neighbors - this many in total (half successors, half
 // predecessors by id), even rather than odd so the neighbor relation is
 // symmetric. When the backbone is this small or smaller the window covers
@@ -122,7 +122,7 @@ constexpr std::size_t kBackboneDegree = 8;
 constexpr std::size_t kClientFanout = 3;
 
 // How long a demotion (an infrastructure role dropping to plain client) keeps
-// being gossiped network-wide (docs/topology.md, A6). The scoping filter would
+// being gossiped network-wide (docs/network.md, A6). The scoping filter would
 // otherwise stop forwarding the record the moment it becomes a client, so the
 // revocation would reach only the owner's immediate neighbor. Holding it in
 // anti-entropy for a window comfortably larger than convergence (full sync runs
@@ -186,7 +186,7 @@ bool is_ipv6(const std::string& addr) {
 // run. Its fresh record (new role, version, addresses) then supersedes the
 // stale one by the normal merge rule - crucial when the stale record is a
 // scoped-out edge (client) record that would never be gossiped back for the
-// owner to refute (docs/topology.md). Assumes the clock does not move backward
+// owner to refute (docs/network.md). Assumes the clock does not move backward
 // across a restart (NTP-synced hosts); microsecond resolution makes a
 // same-tick restart effectively impossible, and reconcile_self remains the
 // fallback if a stale record ever still outranks us.
@@ -433,14 +433,14 @@ void Node::poll(int timeout_ms) {
   autodial(now);
   fd_.tick(now, neighbors);
 
-  // Client-to-client discovery (docs/communicator.md): publish our presence (if
+  // Client-to-client discovery (docs/network.md): publish our presence (if
   // an edge client), drive queued sends toward resolution/flush, and age out
   // expired registry entries (a no-op unless we are a communicator).
   const std::uint64_t unow = unix_now();
   register_presence(now, unow);
   service_pending_sends(now);
   presence_registry_.prune(unow);
-  // Multi-identity (docs/multi-identity.md): publish our user enrollment, drive
+  // Multi-identity (docs/messenger.md): publish our user enrollment, drive
   // queued user-level sends, and age out the user directory (a no-op unless we
   // are a communicator).
   register_user(now, unow);
@@ -449,7 +449,7 @@ void Node::poll(int timeout_ms) {
   user_directory_.prune(unow);
 
   // Expire demotion-propagation windows: once elapsed, a demoted peer's client
-  // record falls back to local scope like any other client (docs/topology.md,
+  // record falls back to local scope like any other client (docs/network.md,
   // A6). By now the network has converged on the demotion.
   for (auto it = demoted_until_.begin(); it != demoted_until_.end();) {
     if (now >= it->second) {
@@ -459,7 +459,7 @@ void Node::poll(int timeout_ms) {
     }
   }
 
-  // Dissemination (docs/topology.md, Phase 3b). Timely propagation is driven by
+  // Dissemination (docs/network.md, Phase 3b). Timely propagation is driven by
   // rumor-push: records changed during this poll (new peers, incarnation bumps,
   // liveness and address changes the detector or merge produced) are flushed now
   // as one small message to every neighbor. Each node forwards a given version
@@ -850,7 +850,7 @@ void Node::handle_sealed(const PeerId& sender_key,
   // Only plain node (device-to-device) messages are buffered for `tierctl
   // inbox`. A user message is not stored on the node: it is emitted via the
   // callback to the application layer, which delivers it to a live subscriber
-  // or drops it (online-only - see docs/app-protocol.md).
+  // or drops it (online-only - see docs/messenger.md).
   if (kind == kAppKindNode) {
     inbox_.push_back(std::move(rx));
   }
@@ -1918,7 +1918,7 @@ void Node::retry_seeds(std::chrono::steady_clock::time_point now) {
 void Node::autodial(std::chrono::steady_clock::time_point now) {
   retry_seeds(now);
 
-  // Bounded degree (docs/topology.md, Phase 2): compute which backbone peers we
+  // Bounded degree (docs/network.md, Phase 2): compute which backbone peers we
   // should connect to - our ring neighbors if we are backbone, or a small set of
   // entry points if we are an edge node - rather than dialing every backbone we
   // know. The id list drives both: build it once from the live backbone, sorted.
@@ -1942,7 +1942,7 @@ void Node::autodial(std::chrono::steady_clock::time_point now) {
         conn_by_peer_.count(p.id) != 0) {
       continue;
     }
-    // Topology by role (docs/topology.md): an edge node (plain client) is never
+    // Topology by role (docs/network.md): an edge node (plain client) is never
     // a dial target. It reaches the network by dialing infrastructure and is
     // served over the connection it opened, so nobody dials it. Only
     // infrastructure peers are autodial candidates. Seeds are dialed separately

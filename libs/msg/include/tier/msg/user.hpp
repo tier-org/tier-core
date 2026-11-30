@@ -10,7 +10,7 @@
 #include "tier/crypto/identity.hpp"
 #include "tier/crypto/primitives.hpp"
 
-// User identity over device identity (see docs/multi-identity.md).
+// User identity over device identity (see docs/messenger.md).
 //
 // A user identity is an Ed25519 keypair independent of any device. The user key
 // signs a device credential authorizing a device (by its PeerId) to act for the
@@ -68,7 +68,7 @@ struct OpenedUser {
     std::string_view network, const tier::core::PeerId& sender_device,
     std::uint64_t now_unix, ByteSpan envelope);
 
-// --- user directory control messages (see docs/multi-identity.md) ----------
+// --- user directory control messages (see docs/messenger.md) ----------
 // These are the user_register / user_lookup / user_result control frames. The
 // device id is never a field: a communicator reads it from the authenticated
 // connection and verifies the carried credential against it, so an enrollment

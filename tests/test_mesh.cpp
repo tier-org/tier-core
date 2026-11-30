@@ -60,7 +60,7 @@ int main() {
   //
   // All three are infrastructure (backbone) nodes, since only infrastructure
   // peers dial each other - two edge clients never form a direct connection
-  // (docs/topology.md). The edge asymmetry is covered by test_topology.
+  // (docs/network.md). The edge asymmetry is covered by test_topology.
   tier::net::Node a = make_node(Role::validator);
   tier::net::Node b = make_node(Role::transmitter);
   tier::net::Node c = make_node(Role::transmitter);

@@ -15,7 +15,7 @@
 // two ids. Both the registrant and the resolver compute the same set from the
 // gossiped communicator list, so a lookup lands where the registration was
 // stored. Adding or removing one communicator only reassigns the ids that
-// hashed to it, so churn is minimal. See docs/communicator.md.
+// hashed to it, so churn is minimal. See docs/network.md.
 namespace tier::net {
 
 // Default replication: a presence record is stored on this many communicators

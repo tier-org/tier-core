@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Production-shaped cross-node delivery + receipt gate (see docs/multi-identity.md,
-# docs/app-protocol.md). Three ALL-ROLE nodes in a full mesh, each hosting one
+# Production-shaped cross-node delivery + receipt gate (see docs/messenger.md,
+# docs/messenger.md). Three ALL-ROLE nodes in a full mesh, each hosting one
 # user id created at runtime (`tierctl user add <seed>`, distinct seed per node).
 # Unlike the star gates (e2e-multi/e2e-roles: dedicated communicators + edge
 # clients), every node here is simultaneously communicator, meshing infrastructure

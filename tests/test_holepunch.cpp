@@ -1,4 +1,4 @@
-// Hole punch (see docs/communicator.md, M-NAT). Three parts:
+// Hole punch (see docs/network.md, M-NAT). Three parts:
 //   1. the signaling codec round-trips and rejects junk;
 //   2. the simulated restricted NAT really blocks a one-sided dial (so the test
 //      is meaningful);

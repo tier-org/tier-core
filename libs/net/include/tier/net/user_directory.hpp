@@ -8,7 +8,7 @@
 #include "tier/core/membership.hpp"
 
 // A communicator's bounded directory of which device ids are enrolled under a
-// user id (see docs/multi-identity.md). It holds only the mapping, not the
+// user id (see docs/messenger.md). It holds only the mapping, not the
 // credentials or any message data: the node verifies a device credential before
 // calling enroll(), and nothing durable is stored here beyond short-lived,
 // expiring device ids. Bounded in both dimensions (users, and devices per user)

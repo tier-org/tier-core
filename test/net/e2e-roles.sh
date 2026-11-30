@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Client-to-client discovery gate (see docs/communicator.md). Brings up a mesh
+# Client-to-client discovery gate (see docs/network.md). Brings up a mesh
 # of two communicators and two plain clients, waits for the clients to attach to
 # the communicators, then has client A send client B an encrypted message in
 # each suite. The two clients share no direct connection and never gossip each

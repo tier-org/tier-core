@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Multi-identity gate (see docs/multi-identity.md, docs/app-protocol.md). Two
+# Multi-identity gate (see docs/messenger.md, docs/messenger.md). Two
 # communicators, two client "devices" that share one user identity, and a
 # separate "sender" client with its own user identity. User identities are
 # created at runtime over the admin socket (`tierctl user add <seed>`): the two

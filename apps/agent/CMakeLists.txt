@@ -50,5 +50,5 @@ install(FILES integrations/agent.toml
               integrations/collector.toml
               integrations/tier-agent@.service
               integrations/tier-agent-view.service
-              collector-view.md
+              "${PROJECT_SOURCE_DIR}/docs/agent.md"
         DESTINATION share/doc/tierd/agent)

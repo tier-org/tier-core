@@ -8,7 +8,7 @@
 #include "tier/core/membership.hpp"
 #include "tier/crypto/primitives.hpp"
 
-// NAT hole-punch signaling (see docs/communicator.md, M-NAT). These are the
+// NAT hole-punch signaling (see docs/network.md, M-NAT). These are the
 // hole_punch_request / hole_punch_signal control frames, relayed by a
 // communicator to coordinate a simultaneous open between two NAT'd peers. They
 // carry only ids and candidate addresses - no crypto, no application data.

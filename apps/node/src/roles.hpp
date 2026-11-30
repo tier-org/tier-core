@@ -51,7 +51,7 @@ inline std::string format_roles(tier::core::RoleSet roles) {
 // Parse an explicit role list: role names separated by '|', ',' or whitespace,
 // e.g. "transmitter" or "validator|keeper". A nullptr or empty spec yields the
 // plain client role, so the default node is an edge node (dial-out only) - see
-// docs/topology.md. Returns std::nullopt on an unknown name so the caller can
+// docs/network.md. Returns std::nullopt on an unknown name so the caller can
 // fail closed with a diagnostic.
 inline std::optional<tier::core::RoleSet> parse_roles(const char* spec) {
   if (spec == nullptr) {

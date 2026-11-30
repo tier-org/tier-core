@@ -31,7 +31,7 @@ enum class ControlType : std::uint8_t {
   // app_sealed    - an end-to-end encrypted application message (see tier::msg).
   enc_keys = 6,
   app_sealed = 7,
-  // Client-to-client discovery via a communicator (see docs/communicator.md).
+  // Client-to-client discovery via a communicator (see docs/network.md).
   // Like enc_keys/app_sealed, the payload codec and crypto live in tier::msg;
   // only the type tags are here.
   //   presence_register - a client registers its owner-signed presence record
@@ -42,7 +42,7 @@ enum class ControlType : std::uint8_t {
   presence_register = 8,
   presence_lookup = 9,
   presence_result = 10,
-  // User directory for multi-identity (see docs/multi-identity.md). Same
+  // User directory for multi-identity (see docs/messenger.md). Same
   // pattern: payload codec and crypto in tier::msg, only the tags here.
   //   user_register - a device enrolls under a user id (carries the user key and
   //                   the device credential); the communicator aggregates.
@@ -51,7 +51,7 @@ enum class ControlType : std::uint8_t {
   user_register = 11,
   user_lookup = 12,
   user_result = 13,
-  // NAT hole punching (see docs/communicator.md, M-NAT). Payload codec in
+  // NAT hole punching (see docs/network.md, M-NAT). Payload codec in
   // tier::msg, tags here.
   //   hole_punch_request - client -> communicator: coordinate a punch to a
   //                        target, carrying my candidate addresses.
@@ -69,7 +69,7 @@ enum class ControlType : std::uint8_t {
   // message and sends it to a responsible communicator, which forwards it to the
   // target. The communicator sees only ciphertext and cannot forge the sender
   // (authenticity is the inner end-to-end signature). Payload codec in tier::msg,
-  // tag here. See docs/communicator.md, M-NAT.
+  // tag here. See docs/network.md, M-NAT.
   relay_data = 17,
 };
 

@@ -1,4 +1,4 @@
-// Multi-identity end to end (see docs/multi-identity.md). Users are hosted on
+// Multi-identity end to end (see docs/messenger.md). Users are hosted on
 // nodes at runtime (many per node), messages are sent from one user to another,
 // and each delivery is authenticated as coming from the sender's user id and
 // routed to the addressed recipient user. Covers: one user on two devices (fan
@@ -428,7 +428,7 @@ int main() {
           "every ordered user pair delivered across the all-role mesh");
   }
 
-  // --- presence: online/offline gating (docs/multi-identity.md) --------------
+  // --- presence: online/offline gating (docs/messenger.md) --------------
   // A user is addressable only while it has a live subscriber; set_user_presence
   // stands in for the subscriber hub. A send to an offline user is refused
   // (recipient_offline) instead of silently dropped, and query_user_presence

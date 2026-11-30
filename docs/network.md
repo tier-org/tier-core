@@ -1,0 +1,81 @@
+# The Tier network
+
+Tier is a peer-to-peer network used by applications such as `tier-messenger`
+and `tier-agent`. This document describes the network that is implemented
+today; it is not a specification for planned payment or storage services.
+
+## Nodes and roles
+
+Every running node is a `tierd` process. By default it is a **client** (an edge
+node): it connects out to network infrastructure, works behind NAT, and does
+not need an inbound port open.
+
+A **communicator** is reachable infrastructure. It maintains short-lived
+presence information so clients can find one another, coordinates NAT hole
+punching, and can relay sealed messages when a direct connection cannot be
+established. Relays forward ciphertext; they do not get the message contents.
+Communicators are not message mailboxes: both sender and recipient must be
+online.
+
+Other role names such as `validator`, `keeper`, and `transmitter` are present
+in configuration, but the corresponding payment, storage, and block-relay
+services are not implemented. In particular, setting a `validator` role does
+not grant payment authority.
+
+## Network isolation
+
+A node joins exactly one network (cluster). The default is `mainnet`. Set a
+different name for a test or private network:
+
+```toml
+# /etc/tier/tierd.toml
+network = "lab"
+seeds = ["10.0.0.10:7777", "10.0.0.11:7777"]
+```
+
+Network names use lowercase letters, digits, and hyphens, up to 32 characters.
+Nodes on different networks cannot complete the transport handshake, even if
+they share a seed address. `network` can also be selected with `TIER_NETWORK`.
+
+The mainnet bootstrap seeds are compiled into the release binary. Other
+networks have no baked-in seed list. `seeds` (or `TIER_SEEDS`) replaces the
+baked list completely; an empty list leaves the node isolated and does not
+fall back to mainnet. For private networks, configure the same network name
+and reachable seed addresses on all nodes.
+
+The optional software-version window is `min,max`, with an inclusive lower
+bound and exclusive upper bound. For example, `1.4.0,1.5.0` accepts `1.4.x`.
+An operator can set `version_range` in the node config or use
+`TIER_VERSION_RANGE`; `tierd networks` shows the policy compiled into the
+running binary. This is an operator compatibility policy, not an
+authentication or security boundary.
+
+## Connectivity and delivery
+
+Nodes communicate over QUIC. A client discovers other clients through the
+communicator presence service, then tries a direct connection. Hole punching
+helps when both clients are behind NAT. If a direct path cannot be established,
+a communicator may relay the end-to-end sealed message.
+
+Application messages are online-only. The recipient application must be
+connected and subscribed when a message arrives; the network does not retain
+messages for offline users. A messenger delivery receipt means delivery to a
+live subscriber, not that a person has read the message. See
+[Messenger](messenger.md) and [Agent](agent.md) for application-specific
+behavior.
+
+## Node administration
+
+The daemon exposes a local Unix admin socket, normally
+`/run/tierd/tierd.sock`. `tierctl` uses it to inspect and manage the local node:
+
+```sh
+sudo tierctl id
+sudo tierctl peers
+sudo tierctl user ls
+```
+
+The node's identity and its local hosted-user identities are persisted on that
+host. Keep backups and access controls appropriate for those identity files.
+
+For installation and upgrades, see [Install](install.md).

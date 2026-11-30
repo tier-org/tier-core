@@ -1,5 +1,5 @@
 # A role-mixed INTERNAL dual-stack mesh for the client-to-client discovery gate
-# (see docs/communicator.md). Two communicators form the backbone and seed each
+# (see docs/network.md). Two communicators form the backbone and seed each
 # other; two plain clients dial the communicators and are never dialed or
 # gossiped. The point of this topology is that the two clients share no direct
 # connection and do not know of each other - they must find each other through a

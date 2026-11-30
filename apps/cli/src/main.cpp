@@ -302,7 +302,7 @@ int cmd_send_as(const std::string& path, std::string_view from_hex,
   // Wrap the text in a layer-2 application frame (type text, wanting a delivery
   // receipt, with a random correlation id). The recipient node routes it to the
   // recipient user's live subscriber and, on delivery, returns a receipt. See
-  // docs/app-protocol.md.
+  // docs/messenger.md.
   tier::app::AppFrame frame;
   frame.type = tier::app::AppType::text;
   frame.flags = tier::app::kFlagWantsReceipt;
@@ -455,7 +455,7 @@ std::string short_hex(const std::array<std::uint8_t, 16>& id) {
 // Subscribe as a local user and print the push event stream (chat messages and
 // delivery receipts) until the daemon closes or this process is stopped. This
 // is the observation path for user messages (they are not buffered in the
-// inbox); tier-messenger uses the same protocol. See docs/app-protocol.md.
+// inbox); tier-messenger uses the same protocol. See docs/messenger.md.
 int cmd_status(const std::string& path, std::string_view user_hex) {
   const auto user = parse_peer_id(user_hex);
   if (!user) {

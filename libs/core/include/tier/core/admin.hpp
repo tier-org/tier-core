@@ -34,7 +34,7 @@ enum class AdminOp : std::uint8_t {
 // Status of a send_as (user) send. `accepted` means sent or queued; `failed`
 // means it could not be accepted at all (e.g. the sending user is not hosted);
 // `recipient_offline` means the recipient user has no online device, so the
-// message was refused rather than dropped (see docs/multi-identity.md presence).
+// message was refused rather than dropped (see docs/messenger.md presence).
 enum class SendStatus : std::uint8_t {
   accepted = 0,
   failed = 1,

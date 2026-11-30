@@ -1,4 +1,4 @@
-// Client-to-client discovery over live Nodes (see docs/communicator.md). Two
+// Client-to-client discovery over live Nodes (see docs/network.md). Two
 // edge clients that never gossip each other and share no prior connection reach
 // each other through a communicator: one publishes a presence record, the other
 // resolves it by a presence lookup, connects directly, and the sealed message

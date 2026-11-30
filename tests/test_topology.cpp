@@ -96,7 +96,7 @@ bool sees_infrastructure(const tier::net::Node& n, const tier::core::PeerId& id)
   return rec.has_value() && tier::core::is_infrastructure(rec->roles);
 }
 
-// A6 (docs/topology.md): an owner that drops from an infrastructure role to
+// A6 (docs/network.md): an owner that drops from an infrastructure role to
 // plain client must have that demotion reach the whole network, not just the
 // neighbor it is connected to. The scoping filter forwards only
 // infrastructure+self records, so without the demotion-propagation window the
@@ -211,7 +211,7 @@ void role_demotion_propagation() {
   }
 }
 
-// A6 remainder (docs/audit-2026-11-01.md, 0.5.0 re-review): a node that learned
+// A6 remainder (0.5.0 re-review): a node that learned
 // the owner's fresh client record first, then receives a STALE infrastructure
 // announcement for the same owner from a neighbor, must push its newer record
 // back so the neighbor converges - instead of silently dropping the stale
@@ -393,7 +393,7 @@ int main() {
   role_demotion_propagation();
   role_demotion_pushback();
 
-  // Role-based topology (docs/topology.md). A and B are infrastructure
+  // Role-based topology (docs/network.md). A and B are infrastructure
   // (backbone); E1 and E2 are edge clients. Everyone bootstraps through the hub
   // A, so every node learns every other's dialable address by gossip. The
   // asymmetry under test:

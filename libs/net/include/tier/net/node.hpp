@@ -83,7 +83,7 @@ class Node {
     // Both set when the message was a user message whose credential verified:
     // the authenticated sender user id, and which local user it was addressed to
     // (a device may host several users). Unset for a plain node (device-to-device)
-    // message. See docs/multi-identity.md.
+    // message. See docs/messenger.md.
     std::optional<tier::core::PeerId> sender_user;
     std::optional<tier::core::PeerId> recipient_user;
   };
@@ -109,7 +109,7 @@ class Node {
   // via a communicator (presence lookup), connects directly, and flushes the
   // message when ready (`queued`); it is dropped if that does not complete
   // before a timeout. `failed` means the send could not even be queued. Throws
-  // only on an unexpected crypto backend failure. See docs/communicator.md.
+  // only on an unexpected crypto backend failure. See docs/network.md.
   [[nodiscard]] SendResult send_message(
       const tier::core::PeerId& to, tier::msg::Suite suite,
       std::span<const tier::crypto::Byte> plaintext);
@@ -118,7 +118,7 @@ class Node {
   // peer is reachable for send_message).
   [[nodiscard]] bool has_encryption_keys(const tier::core::PeerId& peer) const;
 
-  // --- multi-identity (see docs/multi-identity.md) -----------------------
+  // --- multi-identity (see docs/messenger.md) -----------------------
   // Host a user identity on this device (many may coexist, all added and removed
   // at runtime). The node self-issues this device's credential under the user
   // key and begins publishing a user-directory enrollment so the user is
@@ -185,7 +185,7 @@ class Node {
 
   // Remove and return every plain node (device-to-device) message received
   // since the last call. User messages are not buffered here (online-only, see
-  // docs/app-protocol.md); observe them through on_message_received.
+  // docs/messenger.md); observe them through on_message_received.
   [[nodiscard]] std::vector<ReceivedMessage> take_inbox();
 
   // Invoked for each decrypted message as it arrives. This is the only delivery
@@ -217,7 +217,7 @@ class Node {
       std::size_t threshold);
 
   // Which backbone peers this node should hold a connection to, given the sorted
-  // list of live backbone ids (docs/topology.md, Phase 2). Instead of a full
+  // list of live backbone ids (docs/network.md, Phase 2). Instead of a full
   // mesh among infrastructure, a backbone node connects to its ring neighbors -
   // the `k_backbone/2` successors and predecessors by id on the circular id
   // space - a connected, redundant graph whose degree does not grow with the
@@ -237,7 +237,7 @@ class Node {
   // Records that propagate network-wide: infrastructure (backbone) peers and
   // our own record. A plain-client (edge) record is held only by the backbone
   // it attaches to and is never re-gossiped, so the global membership stays the
-  // small, stable backbone set (docs/topology.md, Phase 3a).
+  // small, stable backbone set (docs/network.md, Phase 3a).
   [[nodiscard]] bool should_propagate(const tier::core::PeerInfo& p) const noexcept;
   // The snapshot filtered to should_propagate records - what we gossip.
   [[nodiscard]] std::vector<tier::core::PeerInfo> gossip_records() const;
@@ -250,7 +250,7 @@ class Node {
   // plain client. Such a record is not propagated by role (it is now a client),
   // but the revocation of its former backbone status must still reach the whole
   // network, so it is gossiped like a propagated record for a bounded window
-  // (docs/topology.md, A6). Without this, downstream peers keep the stale
+  // (docs/network.md, A6). Without this, downstream peers keep the stale
   // infrastructure record and may still dial the node as backbone.
   [[nodiscard]] bool demotion_active(
       const tier::core::PeerId& id,
@@ -288,7 +288,7 @@ class Node {
   // addressed to us; a message that fails any check is dropped.
   void handle_sealed(const PeerId& sender_key,
                      std::span<const tier::crypto::Byte> payload);
-  // --- client-to-client discovery (see docs/communicator.md) ---------------
+  // --- client-to-client discovery (see docs/network.md) ---------------
   // Communicator side: verify and store a client's signed presence record.
   void handle_presence_register(std::span<const tier::crypto::Byte> payload,
                                 std::uint64_t now_unix);
@@ -324,7 +324,7 @@ class Node {
   // already connected to `id`.
   void dial_addresses(const std::vector<std::string>& addresses,
                       std::chrono::steady_clock::time_point now);
-  // --- multi-identity directory (see docs/multi-identity.md) ---------------
+  // --- multi-identity directory (see docs/messenger.md) ---------------
   // Communicator side: verify a device enrollment (its credential must bind the
   // connection's device id to the carried user key) and store it.
   void handle_user_register(const tier::core::PeerId& from_device,
@@ -355,7 +355,7 @@ class Node {
                      std::uint64_t now_unix);
   // Drive queued user-level sends: (re)issue a user lookup, drop timed-out ones.
   void service_user_sends(std::chrono::steady_clock::time_point now);
-  // --- NAT hole punching (see docs/communicator.md, M-NAT) -----------------
+  // --- NAT hole punching (see docs/network.md, M-NAT) -----------------
   // Communicator side: relay a punch request to its target as a signal.
   void handle_hole_punch_request(ConnId conn, const tier::core::PeerId& from,
                                  std::span<const tier::crypto::Byte> payload);
@@ -369,7 +369,7 @@ class Node {
   // Ask the communicator responsible for `target` to coordinate a punch to it.
   void initiate_hole_punch(const tier::core::PeerId& target,
                            std::chrono::steady_clock::time_point now);
-  // Relay fallback (see docs/communicator.md, M-NAT). Forward a relay frame to
+  // Relay fallback (see docs/network.md, M-NAT). Forward a relay frame to
   // its target when we are a communicator, or, when the frame is addressed to
   // us, open the carried sealed message as if it had arrived directly. One
   // handler serves both the forwarding hop and the terminal delivery.
@@ -413,7 +413,7 @@ class Node {
   // and unexpired, the peer's (now client) record is included in gossip and
   // anti-entropy so the demotion reaches every node, not just the immediate
   // neighbor that received it; expired entries are pruned each poll. See
-  // merge_message and demotion_active (docs/topology.md, A6).
+  // merge_message and demotion_active (docs/network.md, A6).
   std::map<tier::core::PeerId, std::chrono::steady_clock::time_point>
       demoted_until_;
   // Peer id -> live connection, rebuilt from the endpoint each poll; the failure
@@ -423,7 +423,7 @@ class Node {
   // handshake; required to seal a message to that peer. Also filled from a
   // resolved presence record when reaching a peer we are not yet connected to.
   std::map<tier::core::PeerId, tier::msg::PeerEncKeys> peer_enc_keys_;
-  // --- client-to-client discovery state (see docs/communicator.md) ---------
+  // --- client-to-client discovery state (see docs/network.md) ---------
   // Communicator role only: the bounded store of client presence records.
   PresenceRegistry presence_registry_;
   // A message waiting for its peer to be reachable.
@@ -449,7 +449,7 @@ class Node {
   // or a communicator joins/leaves; a change must trigger an immediate re-publish
   // rather than waiting for the refresh timer.
   std::vector<tier::core::PeerId> presence_published_to_{};
-  // --- multi-identity state (see docs/multi-identity.md) -------------------
+  // --- multi-identity state (see docs/messenger.md) -------------------
   // User identities hosted on this device, keyed by user id. Each carries its
   // own self-issued device credential (this device signed by the user key) and
   // its own directory re-enrollment schedule. Added and removed at runtime; a
@@ -511,7 +511,7 @@ class Node {
   // Issue directory lookups for watched remote users, refresh/expire the cache,
   // and drop users the app has stopped asking about.
   void service_presence(std::chrono::steady_clock::time_point now);
-  // --- hole-punch state (see docs/communicator.md, M-NAT) ------------------
+  // --- hole-punch state (see docs/network.md, M-NAT) ------------------
   // Target id -> earliest time to escalate a stuck direct dial to a hole punch
   // (set when we first resolve the peer's addresses), and -> when we last sent a
   // punch request for it (rate-limit).

@@ -1,5 +1,5 @@
 # A role-mixed INTERNAL dual-stack mesh for the multi-identity gate (see
-# docs/multi-identity.md). Two communicators form the backbone; two plain client
+# docs/messenger.md). Two communicators form the backbone; two plain client
 # "devices" and a separate "sender" client. User identities are added at runtime
 # by the harness via `tierctl user add` (shared seed on both devices, a distinct
 # seed on the sender), not via configuration. The sender then sends from its user

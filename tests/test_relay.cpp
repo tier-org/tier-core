@@ -1,4 +1,4 @@
-// Relay fallback (see docs/communicator.md, M-NAT). Three parts:
+// Relay fallback (see docs/network.md, M-NAT). Three parts:
 //   1. the relay-envelope codec round-trips and rejects junk;
 //   2. two clients behind a simulated symmetric NAT (where a hole punch cannot
 //      land) still exchange a message - it is routed through the communicator

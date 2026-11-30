@@ -11,7 +11,7 @@
 namespace tier::app {
 
 // An application frame: the inner plaintext of a user envelope (layer 2). On the
-// wire (see docs/app-protocol.md):
+// wire (see docs/messenger.md):
 //   [u8 version][u16 type BE][u8 flags][16 msg_id][payload...]
 // The frame sits inside the sealed transport message and inside the user
 // envelope, both sealed to the recipient device, so type/flags/msg_id/payload

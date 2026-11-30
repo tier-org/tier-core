@@ -1,5 +1,5 @@
 # A PRODUCTION-SHAPED INTERNAL dual-stack mesh for the cross-node delivery +
-# receipt gate (see docs/multi-identity.md, docs/app-protocol.md). Unlike the
+# receipt gate (see docs/messenger.md, docs/messenger.md). Unlike the
 # star topologies of the other compose files (dedicated communicators + edge
 # clients), every node here holds ALL roles - exactly like the deployed
 # tier-0x.geek.foundation nodes - so each node is simultaneously a communicator,
@@ -26,7 +26,7 @@ networks:
 
 # Every node holds all five roles, matching the deployed all-role nodes. Each
 # seeds the other two, so the backbone forms a full mesh (role-aware autodial
-# meshes infrastructure peers; see docs/topology.md).
+# meshes infrastructure peers; see docs/network.md).
 x-allroles: &allroles "client|validator|keeper|transmitter|communicator"
 
 services:

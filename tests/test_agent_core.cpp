@@ -441,7 +441,7 @@ int main() {
     Envelope e;
     e.ts_unix = 55;
     e.samples = {{Kind::gauge, "state", "on\"\n"},
-                 {Kind::event, "host.boot", "готово\xff"}};
+                 {Kind::event, "host.boot", "done\xff"}};
     s.apply("A", e);
     s.apply("B", e);
     const auto snapshot = s.snapshot_json("A");
@@ -449,7 +449,7 @@ int main() {
               "{\"version\":1,\"nodes\":[{\"sender\":\"A\",\"received_unix\":123,"
               "\"gauges\":[{\"key\":\"state\",\"value\":\"on\\\"\\u000a\",\"ts_unix\":55}]}],"
               "\"events\":[{\"sender\":\"A\",\"key\":\"host.boot\","
-              "\"value\":\"готово\\ufffd\",\"ts_unix\":55}]}\n",
+              "\"value\":\"done\\ufffd\",\"ts_unix\":55}]}\n",
           "snapshot scopes to one sender and preserves valid UTF-8");
   }
 

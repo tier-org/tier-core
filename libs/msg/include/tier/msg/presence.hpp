@@ -12,7 +12,7 @@
 #include "tier/crypto/primitives.hpp"
 #include "tier/msg/sealed.hpp"
 
-// Client-to-client discovery (see docs/communicator.md).
+// Client-to-client discovery (see docs/network.md).
 //
 // A plain client is never dialed and is not gossiped, so two clients cannot find
 // each other. To be reachable, a client publishes an owner-signed presence

@@ -17,7 +17,7 @@ COPY bin/tierd bin/tierctl /usr/local/bin/
 # TIER_ROLES=transmitter marks every localnet node as reachable infrastructure
 # (backbone), so role-aware autodial forms the full mesh the gate asserts; a
 # plain-client (edge) node would only dial out to seeds and never mesh with
-# peers it learned by gossip (docs/topology.md).
+# peers it learned by gossip (docs/network.md).
 ENV TIER_ADMIN_SOCK=/run/tierd/tierd.sock \
     TIER_ID_FILE=/var/lib/tier/node_key \
     TIER_NETWORK=localnet \

@@ -9,7 +9,7 @@
 #include "tier/core/membership.hpp"
 
 // A communicator's bounded store of client presence records (see
-// docs/communicator.md). Records are opaque, already-verified canonical bytes
+// docs/network.md). Records are opaque, already-verified canonical bytes
 // keyed by peer id; the registry does not parse them. It enforces three things:
 // a hard entry cap (anti-flood, same spirit as the membership budget), expiry
 // so stale registrations age out, and a monotonic incarnation per id so a

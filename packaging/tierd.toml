@@ -28,13 +28,13 @@
 preset = "client"
 
 # Roles this node holds - the explicit, advanced alternative to `preset`. Decides
-# its place in the network topology (see docs/topology.md). Names from
+# its place in the network topology (see docs/network.md). Names from
 # client|validator|keeper|transmitter|communicator.
 # Unset means a plain client: an EDGE node that dials out to infrastructure and
 # is never dialed. Any other role makes the node reachable INFRASTRUCTURE
 # (backbone) that peers dial and that forms the mesh. A communicator serves the
 # presence registry, hole-punch signaling and the relay fallback that let
-# NAT'd clients reach each other (see docs/communicator.md).
+# NAT'd clients reach each other (see docs/network.md).
 #
 # IMPORTANT: a seed, or any node meant to be reachable infrastructure, MUST set
 # a non-client role - otherwise role-aware autodial will not mesh it with peers

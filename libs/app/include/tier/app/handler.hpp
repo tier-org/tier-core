@@ -47,7 +47,7 @@ class AppContext {
 };
 
 // One application message type's logic, fully self-contained. See
-// docs/app-protocol.md for how to add one.
+// docs/messenger.md for how to add one.
 class AppMessageHandler {
  public:
   virtual ~AppMessageHandler() = default;

@@ -23,7 +23,7 @@ enum class Role : std::uint8_t {
   transmitter,
   // Reachable infrastructure that serves the presence registry and (M2)
   // hole-punch signaling for client-to-client messaging. See
-  // docs/communicator.md.
+  // docs/network.md.
   communicator
 };
 
@@ -54,7 +54,7 @@ inline constexpr RoleSet kAllRoles = static_cast<RoleSet>(
 // connections, advertises a stable address and is a dial target. A node that
 // holds only the client role is an edge node: it dials out to infrastructure
 // and is reached over the connection it opened, never dialed. This is the
-// topology boundary used by autodial - see docs/topology.md.
+// topology boundary used by autodial - see docs/network.md.
 inline constexpr RoleSet kInfrastructureRoles =
     static_cast<RoleSet>(kAllRoles & ~role_bit(Role::client));
 

@@ -1,7 +1,7 @@
-# Локальные проектные документы (каноничная версия — в Claude Docs)
-docs/
+# Internal working notes and documents
+docs-internal/
 
-# Сборка
+# Build
 /build*/
 /out/
 *.o
@@ -28,5 +28,5 @@ compile_commands.json
 # Local fuzz corpus and timeout/crash artifacts
 /test/ci/artifacts/
 
-# Прочее
+# Other
 *.log

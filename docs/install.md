@@ -4,6 +4,9 @@ This is the install path for **client nodes**, straight from the release `.deb`
 attached to each tier-core GitHub Release. The scripts below download that
 `.deb`, install it, apply a config preset, and handle updates.
 
+For network behavior and the current feature scope, see
+[The Tier network](network.md).
+
 ## Requirements
 
 - Ubuntu 22.04 or 24.04 (the package floor is `libc6 >= 2.34`).
