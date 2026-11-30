@@ -16,6 +16,11 @@ interval = 10                        # seconds between batched flushes
 max_batch = 256                      # flush early once this many samples buffer
 # exec = "/usr/libexec/tier/host-metrics.sh"       # serf-like periodic source
 
+# --- optional collector web server ---
+[web]
+bind_address = "127.0.0.1"             # use 0.0.0.0 to listen on all IPv4 interfaces
+port = 8080
+
 # --- collector role: receive, store, expose ---
 [collector]
 store = "/var/lib/tier-agent/data"       # directory: gauge snapshot + event segments

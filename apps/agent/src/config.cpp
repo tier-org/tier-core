@@ -1,5 +1,8 @@
 #include "config.hpp"
 
+#include <arpa/inet.h>
+
+#include <charconv>
 #include <cctype>
 #include <limits>
 #include <set>
@@ -271,6 +274,28 @@ std::optional<Config> parse_config(const std::string& text, std::string& err) {
         }
       } else {
         err = "unknown [collector] key: " + key;
+        return std::nullopt;
+      }
+    } else if (section == "web") {
+      if (key == "bind_address") {
+        in_addr address{};
+        if (::inet_pton(AF_INET, val.c_str(), &address) != 1) {
+          err = "web.bind_address must be an IPv4 address: " + val;
+          return std::nullopt;
+        }
+        cfg.web_bind_address = val;
+      } else if (key == "port") {
+        std::uint32_t port = 0;
+        const auto* end = val.data() + val.size();
+        const auto [pos, parse_error] = std::from_chars(val.data(), end, port);
+        if (parse_error != std::errc{} || pos != end || port == 0 ||
+            port > std::numeric_limits<std::uint16_t>::max()) {
+          err = "web.port must be between 1 and 65535";
+          return std::nullopt;
+        }
+        cfg.web_port = static_cast<std::uint16_t>(port);
+      } else {
+        err = "unknown [web] key: " + key;
         return std::nullopt;
       }
     } else {

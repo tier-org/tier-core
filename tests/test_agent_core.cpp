@@ -117,6 +117,21 @@ int main() {
           "query socket group requires a query socket");
   }
 
+  // --- config: collector web server listener ---
+  {
+    std::string err;
+    const auto config = parse_config(
+        "role = collector\n[web]\nbind_address = \"0.0.0.0\"\nport = 9090\n"
+        "[collector]\nquery_socket = \"/run/tier-agent/agent-query.sock\"\n",
+        err);
+    check(config && config->web_bind_address == "0.0.0.0" && config->web_port == 9090,
+          "web listener settings parse");
+    check(!parse_config("role = collector\n[web]\nbind_address = \"localhost\"\n", err),
+          "web listener requires an IPv4 address");
+    check(!parse_config("role = collector\n[web]\nport = 65536\n", err),
+          "web listener port range is checked");
+  }
+
   // --- config: error cases ---
   {
     std::string err;

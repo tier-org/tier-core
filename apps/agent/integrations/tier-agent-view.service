@@ -7,7 +7,8 @@ After=tier-agent@collector.service
 
 [Service]
 Type=notify
-ExecStart=/usr/bin/tier-agent-view
+LoadCredential=collector.toml:/etc/tier/collector.toml
+ExecStart=/usr/bin/tier-agent-view --collector-config %d/collector.toml
 TimeoutStartSec=10s
 DynamicUser=yes
 SupplementaryGroups=tier-monitor

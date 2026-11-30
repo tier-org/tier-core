@@ -32,7 +32,7 @@ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/view/view.js" TIER_VIEW_JS)
 configure_file(view/assets.hpp.in view_assets.hpp @ONLY)
 add_executable(tier-agent-view src/view_main.cpp)
 target_include_directories(tier-agent-view PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(tier-agent-view PRIVATE tier::core tier::options)
+target_link_libraries(tier-agent-view PRIVATE tier::agent_core tier::options)
 
 # The role templates are used by bootstrap and support manual configuration.
 # Package installation makes the units available for explicit activation.

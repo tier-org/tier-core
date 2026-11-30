@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +19,7 @@
 #include <string>
 #include <string_view>
 
+#include "config.hpp"
 #include "socket_io.hpp"
 #include "tier/core/version.hpp"
 #include "view_assets.hpp"
@@ -51,6 +51,7 @@ class Socket {
 };
 
 struct Options {
+  std::string collector_config_path = "/etc/tier/collector.toml";
   std::string socket = "/run/tier-agent/agent-query.sock";
   std::string config_path;
   std::string bind_address = "127.0.0.1";
@@ -58,9 +59,9 @@ struct Options {
 };
 
 void usage(FILE* out) {
-  std::fputs("usage: tier-agent-view [--socket PATH] [--bind-address IPv4] "
-             "[--port PORT] [--config FILE]\n"
-             "Read-only fleet dashboard for the local tier-agent collector.\n", out);
+  std::fputs("usage: tier-agent-view [--collector-config FILE] [--config FILE]\n"
+             "Listener settings and query socket come from collector.toml.\n"
+             "--config optionally supplies fleet labels and display settings as JSON.\n", out);
 }
 
 std::optional<Options> parse_options(int argc, char* argv[]) {
@@ -74,19 +75,10 @@ std::optional<Options> parse_options(int argc, char* argv[]) {
                                        ? std::string_view(argv[i])
                                        : argument.substr(equals + 1);
     if (value.empty() || value.starts_with("--")) return std::nullopt;
-    if (option == "--socket") {
-      options.socket = value;
-    } else if (option == "--bind-address") {
-      const std::string address(value);
-      in_addr parsed{};
-      if (::inet_pton(AF_INET, address.c_str(), &parsed) != 1) return std::nullopt;
-      options.bind_address = address;
+    if (option == "--collector-config") {
+      options.collector_config_path = value;
     } else if (option == "--config") {
       options.config_path = value;
-    } else if (option == "--port") {
-      const auto* end = value.data() + value.size();
-      const auto [pos, ec] = std::from_chars(value.data(), end, options.port);
-      if (ec != std::errc{} || pos != end || options.port == 0) return std::nullopt;
     } else {
       return std::nullopt;
     }
@@ -116,6 +108,29 @@ std::optional<std::string> load_config(const std::string& path) {
     return std::nullopt;
   }
   return data;
+}
+
+std::optional<tier::agent::Config> load_collector_config(const std::string& path,
+                                                         std::string& error) {
+  std::ifstream stream(path, std::ios::binary);
+  if (!stream) {
+    error = "cannot read collector config";
+    return std::nullopt;
+  }
+  const std::string text{std::istreambuf_iterator<char>{stream},
+                         std::istreambuf_iterator<char>{}};
+  auto config = tier::agent::parse_config(text, error);
+  if (!config) return std::nullopt;
+  if (config->role != tier::agent::Role::collector &&
+      config->role != tier::agent::Role::both) {
+    error = "collector config must use role = \"collector\" or \"both\"";
+    return std::nullopt;
+  }
+  if (config->query_socket.empty()) {
+    error = "[collector] query_socket must be configured";
+    return std::nullopt;
+  }
+  return config;
 }
 
 std::optional<std::string> read_snapshot(const std::string& path, std::string_view sender) {
@@ -342,11 +357,28 @@ int main(int argc, char* argv[]) {
     usage(stdout);
     return 0;
   }
-  const auto options = parse_options(argc, argv);
-  if (!options || options->socket.size() >= sizeof(sockaddr_un::sun_path)) {
+  auto options = parse_options(argc, argv);
+  if (!options) {
     usage(stderr);
     return 2;
   }
+
+  std::string collector_config_error;
+  const auto collector_config =
+      load_collector_config(options->collector_config_path, collector_config_error);
+  if (!collector_config) {
+    std::fprintf(stderr, "view: %s: %s\n", options->collector_config_path.c_str(),
+                 collector_config_error.c_str());
+    return 2;
+  }
+  options->socket = collector_config->query_socket;
+  options->bind_address = collector_config->web_bind_address;
+  options->port = collector_config->web_port;
+  if (options->socket.size() >= sizeof(sockaddr_un::sun_path)) {
+    std::fprintf(stderr, "view: query socket path is too long: %s\n", options->socket.c_str());
+    return 2;
+  }
+
   const auto config = load_config(options->config_path);
   if (!config) {
     std::fprintf(stderr, "view: expected a JSON object in %s (max 1 MiB)\n",

@@ -6,6 +6,11 @@ role = "collector"
 admin_socket = "/run/tierd/tierd.sock"
 seed_file = "/var/lib/tier-agent/agent-collector.seed"
 
+[web]
+# The web service is opt-in. The default is loopback-only.
+bind_address = "127.0.0.1"
+port = 8080
+
 [collector]
 # Directory with the gauge snapshot and event segments.
 store = "/var/lib/tier-agent/data"

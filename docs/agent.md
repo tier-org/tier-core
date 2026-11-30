@@ -61,34 +61,29 @@ sudo systemctl enable --now tier-agent-view.service
 
 ## Web server address and port
 
-The web server accepts an IPv4 bind address and port. The default is
-`127.0.0.1:8080`. Use `0.0.0.0` to listen on all IPv4 interfaces, or specify
-one of the host's IPv4 addresses to listen only on that address. Interface
-names are not accepted:
+Configure the listener in `/etc/tier/collector.toml` under `[web]`. The default
+is `127.0.0.1:8080`. Use `0.0.0.0` to listen on all IPv4 interfaces, or specify
+one of the host's IPv4 addresses to listen only on that address. This setting
+accepts an IPv4 address, not an interface name:
 
-```sh
-sudo systemctl edit tier-agent-view.service
+```toml
+[web]
+bind_address = "0.0.0.0"
+port = 8080
 ```
 
-Add a systemd override:
-
-```ini
-[Service]
-ExecStart=
-ExecStart=/usr/bin/tier-agent-view --bind-address 0.0.0.0 --port 8080
-```
-
-If the collector uses a non-default query socket, also add
-`--socket /path/to/query.sock` to `ExecStart`. Apply the override:
+Restart the web server to apply the change:
 
 ```sh
-sudo systemctl daemon-reload
 sudo systemctl restart tier-agent-view.service
 ```
 
-You can run the web server manually with the same options:
-`tier-agent-view --bind-address 0.0.0.0 --port 8080`.
-From another host, open `http://<collector-ip>:8080/` using the collector's
+The web server reads its listener settings and query socket from
+`/etc/tier/collector.toml`. When running it manually with a different collector
+config, pass `--collector-config /path/to/collector.toml`. The separate
+`--config` option is for the optional JSON dashboard labels below.
+
+From another host, open `http://<collector-ip>:<port>/` using the collector's
 actual IPv4 address; `0.0.0.0` is a bind address, not a destination address.
 
 The web server has no authentication or TLS. Binding to `0.0.0.0` exposes
@@ -111,10 +106,9 @@ with a JSON config passed using `--config`:
 }
 ```
 
-Run it manually with `tier-agent-view --config /etc/tier/fleet.json`, or add
-`--config /etc/tier/fleet.json` to the systemd override. Use the same
-`--bind-address` and `--port` options there to control where and how the
-service listens.
+Run it manually as an account that can read the collector config and query
+socket, for example `sudo tier-agent-view --config /etc/tier/fleet.json`. The
+listener settings still come from `/etc/tier/collector.toml`.
 
 ## Samples and delivery
 
