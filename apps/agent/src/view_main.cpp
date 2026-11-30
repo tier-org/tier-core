@@ -59,7 +59,7 @@ struct Options {
 };
 
 void usage(FILE* out) {
-  std::fputs("usage: tier-agent-view [--collector-config FILE] [--config FILE]\n"
+  std::fputs("usage: tier-agent-web [--collector-config FILE] [--config FILE]\n"
              "Listener settings and query socket come from collector.toml.\n"
              "--config optionally supplies fleet labels and display settings as JSON.\n", out);
 }
@@ -308,7 +308,7 @@ bool notify_systemd_ready() {
 int serve(const Options& options, std::string_view config) {
   const Socket listener(::socket(AF_INET, SOCK_STREAM, 0));
   if (listener.fd() < 0) {
-    std::perror("view: socket");
+    std::perror("web: socket");
     return 1;
   }
   constexpr int reuse = 1;
@@ -316,27 +316,27 @@ int serve(const Options& options, std::string_view config) {
   address.sin_family = AF_INET;
   address.sin_port = htons(options.port);
   if (::inet_pton(AF_INET, options.bind_address.c_str(), &address.sin_addr) != 1) {
-    std::fprintf(stderr, "view: invalid IPv4 bind address: %s\n", options.bind_address.c_str());
+    std::fprintf(stderr, "web: invalid IPv4 bind address: %s\n", options.bind_address.c_str());
     return 2;
   }
   if (::setsockopt(listener.fd(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0 ||
       ::bind(listener.fd(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
       ::listen(listener.fd(), 8) < 0) {
-    std::perror("view: listen");
+    std::perror("web: listen");
     return 1;
   }
   std::printf("Tier fleet listening on %s:%u\n", options.bind_address.c_str(),
               static_cast<unsigned>(options.port));
   std::fflush(stdout);
   if (!notify_systemd_ready()) {
-    std::fputs("view: cannot notify systemd that the listener is ready\n", stderr);
+    std::fputs("web: cannot notify systemd that the listener is ready\n", stderr);
     return 1;
   }
   while (true) {
     const Socket client(::accept(listener.fd(), nullptr, nullptr));
     if (client.fd() < 0) {
       if (errno == EINTR) continue;
-      std::perror("view: accept");
+      std::perror("web: accept");
       return 1;
     }
     serve_request(client.fd(), options, config);
@@ -347,7 +347,7 @@ int serve(const Options& options, std::string_view config) {
 
 int main(int argc, char* argv[]) {
   if (argc == 2 && std::string_view(argv[1]) == "--version") {
-    std::printf("tier-agent-view %.*s\n",
+    std::printf("tier-agent-web %.*s\n",
                 static_cast<int>(tier::core::version().size()),
                 tier::core::version().data());
     return 0;
@@ -367,7 +367,7 @@ int main(int argc, char* argv[]) {
   const auto collector_config =
       load_collector_config(options->collector_config_path, collector_config_error);
   if (!collector_config) {
-    std::fprintf(stderr, "view: %s: %s\n", options->collector_config_path.c_str(),
+    std::fprintf(stderr, "web: %s: %s\n", options->collector_config_path.c_str(),
                  collector_config_error.c_str());
     return 2;
   }
@@ -375,13 +375,13 @@ int main(int argc, char* argv[]) {
   options->bind_address = collector_config->web_bind_address;
   options->port = collector_config->web_port;
   if (options->socket.size() >= sizeof(sockaddr_un::sun_path)) {
-    std::fprintf(stderr, "view: query socket path is too long: %s\n", options->socket.c_str());
+    std::fprintf(stderr, "web: query socket path is too long: %s\n", options->socket.c_str());
     return 2;
   }
 
   const auto config = load_config(options->config_path);
   if (!config) {
-    std::fprintf(stderr, "view: expected a JSON object in %s (max 1 MiB)\n",
+    std::fprintf(stderr, "web: expected a JSON object in %s (max 1 MiB)\n",
                  options->config_path.c_str());
     return 2;
   }

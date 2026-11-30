@@ -2,6 +2,7 @@
 # config and enables the service. The instance name selects the config:
 #   systemctl enable --now tier-agent@collector   -> /etc/tier/collector.toml
 #   systemctl enable --now tier-agent@agent        -> /etc/tier/agent.toml
+# The web dashboard has a dedicated tier-agent@web.service instance unit.
 #
 # Requires a local tierd running: the agent drives its admin socket at
 # /run/tierd/tierd.sock. tierd runs under systemd DynamicUser with a 0660 socket,

@@ -5,9 +5,10 @@ the Tier package; installing it does not enable its services. Each monitored
 host and the collector must have a running `tierd` and join the same network.
 
 An **agent** emits samples. A **collector** receives and stores them. The
-collector also exposes a local query socket; an optional `tier-agent-view`
-service provides a read-only web view. A manually configured instance can use
-`role = "both"` to run an agent and collector on the same host.
+collector also exposes a local query socket; an optional
+`tier-agent@web.service` provides a read-only web dashboard. A manually
+configured instance can use `role = "both"` to run an agent and collector on
+the same host.
 
 ## Quick start
 
@@ -42,7 +43,7 @@ Then open `http://127.0.0.1:8080/`. To start or inspect the services:
 ```sh
 systemctl status tier-agent@collector.service
 systemctl status tier-agent@agent.service
-systemctl status tier-agent-view.service
+systemctl status tier-agent@web.service
 ```
 
 If the collector was bootstrapped without `--enable-web-server`, enable the web
@@ -56,7 +57,7 @@ query_socket_group = "tier-monitor"
 
 ```sh
 sudo systemctl restart tier-agent@collector.service
-sudo systemctl enable --now tier-agent-view.service
+sudo systemctl enable --now tier-agent@web.service
 ```
 
 ## Web server address and port
@@ -75,7 +76,7 @@ port = 8080
 Restart the web server to apply the change:
 
 ```sh
-sudo systemctl restart tier-agent-view.service
+sudo systemctl restart tier-agent@web.service
 ```
 
 The web server reads its listener settings and query socket from
@@ -90,7 +91,7 @@ The web server has no authentication or TLS. Binding to `0.0.0.0` exposes
 telemetry to any host that can reach the port. Restrict access with a firewall
 or place it behind a trusted reverse proxy that provides TLS and authentication.
 
-The viewer can label expected senders and set freshness and refresh intervals
+The dashboard can label expected senders and set freshness and refresh intervals
 with a JSON config passed using `--config`:
 
 ```json
@@ -107,7 +108,7 @@ with a JSON config passed using `--config`:
 ```
 
 Run it manually as an account that can read the collector config and query
-socket, for example `sudo tier-agent-view --config /etc/tier/fleet.json`. The
+socket, for example `sudo tier-agent-web --config /etc/tier/fleet.json`. The
 listener settings still come from `/etc/tier/collector.toml`.
 
 ## Samples and delivery
@@ -142,7 +143,7 @@ sudo tier-agent query /run/tier-agent/agent-query.sock
 sudo tier-agent query /run/tier-agent/agent-query.sock cpu
 ```
 
-The optional viewer shows current gauges and recent events. It is a local
+The optional web dashboard shows current gauges and recent events. It is a local
 overview, not a time-series database: gauge history, alerting, and offline
 replay are not provided.
 
@@ -174,7 +175,7 @@ query_socket = "/run/tier-agent/agent-query.sock"
 ```
 
 The packaged systemd units are `tier-agent@agent.service`,
-`tier-agent@collector.service`, and `tier-agent-view.service`. They are
+`tier-agent@collector.service`, and `tier-agent@web.service`. They are
 available for explicit activation; the package does not start them
 automatically. See [Install](install.md) and
 [The Tier network](network.md).

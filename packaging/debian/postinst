@@ -2,7 +2,28 @@
 set -e
 
 if [ "$1" = "configure" ]; then
+    old_web_enabled=0
+    old_web_active=0
+    if systemctl is-enabled --quiet tier-agent-view.service; then
+        old_web_enabled=1
+    fi
+    if systemctl is-active --quiet tier-agent-view.service; then
+        old_web_active=1
+    fi
+    for unit_dir in /etc/systemd/system/*.wants /etc/systemd/system/*.requires; do
+        if [ -L "$unit_dir/tier-agent-view.service" ]; then
+            old_web_enabled=1
+        fi
+    done
     systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ "$old_web_enabled" -eq 1 ]; then
+        systemctl disable tier-agent-view.service >/dev/null 2>&1 || true
+        systemctl enable tier-agent@web.service >/dev/null 2>&1 || true
+    fi
+    if [ "$old_web_active" -eq 1 ]; then
+        systemctl stop tier-agent-view.service >/dev/null 2>&1 || true
+        systemctl start tier-agent@web.service >/dev/null 2>&1 || true
+    fi
     # $2 is the previously configured package version. On a first install it
     # is empty; upgrades must preserve the operator's enable/disable choice.
     if [ -z "${2:-}" ]; then

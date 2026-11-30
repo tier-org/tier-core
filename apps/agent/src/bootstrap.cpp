@@ -39,10 +39,10 @@ using namespace std::literals::string_view_literals;
 constexpr auto kConfigDirectory = "/etc/tier/"sv;
 constexpr auto kTemplateDirectory = "/usr/share/tier/agent/"sv;
 constexpr auto kCollectorSocket = "/run/tier-agent/agent-query.sock"sv;
-constexpr auto kViewerGroup = "tier-monitor"sv;
+constexpr auto kWebServerGroup = "tier-monitor"sv;
 constexpr auto kCollectorPlaceholder = "@COLLECTOR_ADDRESS@"sv;
 constexpr const char* kSystemctl = "/usr/bin/systemctl";
-constexpr const char* kViewerService = "tier-agent-view.service";
+constexpr const char* kWebServerService = "tier-agent@web.service";
 
 struct Options {
   Role role = Role::collector;
@@ -142,11 +142,11 @@ std::optional<Config> checked_config(const Options& options, const std::string& 
     return std::nullopt;
   }
   if (options.enable_web_server && (config->query_socket != kCollectorSocket ||
-                                    config->query_socket_group != kViewerGroup)) {
-    std::fprintf(stderr, "bootstrap: to use the default viewer, set query_socket = \"%s\" "
+                                    config->query_socket_group != kWebServerGroup)) {
+    std::fprintf(stderr, "bootstrap: to use the default web server, set query_socket = \"%s\" "
                          "and query_socket_group = \"%s\" in [collector] in %s. "
                          "If the collector is running, restart it after editing.\n",
-                 kCollectorSocket.data(), kViewerGroup.data(), path.c_str());
+                 kCollectorSocket.data(), kWebServerGroup.data(), path.c_str());
     return std::nullopt;
   }
   return config;
@@ -215,9 +215,9 @@ bool ensure_socket_group(const Config& config) {
       ::getgrnam(config.query_socket_group.c_str()) != nullptr) {
     return true;
   }
-  if (config.query_socket_group == kViewerGroup) {
-    run_command({"/usr/sbin/groupadd", "--system", std::string(kViewerGroup)});
-    if (::getgrnam(kViewerGroup.data()) != nullptr) return true;
+  if (config.query_socket_group == kWebServerGroup) {
+    run_command({"/usr/sbin/groupadd", "--system", std::string(kWebServerGroup)});
+    if (::getgrnam(kWebServerGroup.data()) != nullptr) return true;
   }
   std::fprintf(stderr, "bootstrap: query socket group is unavailable: %s\n",
                config.query_socket_group.c_str());
@@ -234,8 +234,8 @@ bool query_socket_ready(const std::string& path) {
   return true;
 }
 
-bool viewer_socket_access(const Config& config) {
-  const auto* group = ::getgrnam(kViewerGroup.data());
+bool web_server_socket_access(const Config& config) {
+  const auto* group = ::getgrnam(kWebServerGroup.data());
   struct stat info {};
   if (group != nullptr && ::stat(config.query_socket.c_str(), &info) == 0 &&
       S_ISSOCK(info.st_mode) && info.st_gid == group->gr_gid && (info.st_mode & S_IWGRP) != 0) {
@@ -321,7 +321,7 @@ int run_bootstrap(int argc, char* const argv[]) {
     return 1;
   }
   if (options->enable_web_server &&
-      (!viewer_socket_access(*config) || !start_service(kViewerService))) {
+      (!web_server_socket_access(*config) || !start_service(kWebServerService))) {
     return 1;
   }
 

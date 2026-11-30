@@ -3,6 +3,7 @@ set -e
 
 if [ "$1" = "remove" ]; then
     systemctl stop tierd.service >/dev/null 2>&1 || true
+    systemctl stop tier-agent@web.service >/dev/null 2>&1 || true
     systemctl stop tier-agent-view.service >/dev/null 2>&1 || true
 
     for unit in $(systemctl list-unit-files --no-legend \

@@ -1,5 +1,6 @@
-# Enable with tier-agent bootstrap collector --enable-web-server. Manual setup requires
-# query_socket_group = "tier-monitor" in the collector's configuration.
+# Instance-specific service for the web dashboard, which uses a separate
+# executable and collector config from the agent and collector instances.
+# Enable with tier-agent bootstrap collector --enable-web-server.
 [Unit]
 Description=Tier telemetry web server
 Wants=tier-agent@collector.service
@@ -8,7 +9,7 @@ After=tier-agent@collector.service
 [Service]
 Type=notify
 LoadCredential=collector.toml:/etc/tier/collector.toml
-ExecStart=/usr/bin/tier-agent-view --collector-config %d/collector.toml
+ExecStart=/usr/bin/tier-agent-web --collector-config %d/collector.toml
 TimeoutStartSec=10s
 DynamicUser=yes
 SupplementaryGroups=tier-monitor

@@ -215,7 +215,7 @@ endif()
 
 # Every Tier application binary reports the version baked at configure time.
 foreach(_version_target IN ITEMS
-    tierd tierctl tier-agent tier-agent-view tier-messenger tier-vanity)
+    tierd tierctl tier-agent tier-agent-web tier-messenger tier-vanity)
   if(TARGET ${_version_target})
     add_test(NAME "${_version_target}_version"
       COMMAND "${CMAKE_COMMAND}"

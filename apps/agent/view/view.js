@@ -157,7 +157,7 @@ async function start() {
   try {
     config = readConfig(await getJson("/api/config"));
   } catch (error) {
-    message.textContent = `Cannot load viewer configuration. ${error.message}`;
+    message.textContent = `Cannot load dashboard configuration. ${error.message}`;
     return;
   }
 
