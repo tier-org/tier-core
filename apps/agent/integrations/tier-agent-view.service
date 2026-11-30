@@ -1,7 +1,7 @@
-# Enable with tier-agent bootstrap collector --view. Manual setup requires
+# Enable with tier-agent bootstrap collector --enable-web-server. Manual setup requires
 # query_socket_group = "tier-monitor" in the collector's configuration.
 [Unit]
-Description=Tier fleet dashboard
+Description=Tier telemetry web server
 Wants=tier-agent@collector.service
 After=tier-agent@collector.service
 

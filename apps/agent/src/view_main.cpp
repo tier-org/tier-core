@@ -53,11 +53,13 @@ class Socket {
 struct Options {
   std::string socket = "/run/tier-agent/agent-query.sock";
   std::string config_path;
+  std::string bind_address = "127.0.0.1";
   std::uint16_t port = 8080;
 };
 
 void usage(FILE* out) {
-  std::fputs("usage: tier-agent-view [--socket PATH] [--port PORT] [--config FILE]\n"
+  std::fputs("usage: tier-agent-view [--socket PATH] [--bind-address IPv4] "
+             "[--port PORT] [--config FILE]\n"
              "Read-only fleet dashboard for the local tier-agent collector.\n", out);
 }
 
@@ -74,6 +76,11 @@ std::optional<Options> parse_options(int argc, char* argv[]) {
     if (value.empty() || value.starts_with("--")) return std::nullopt;
     if (option == "--socket") {
       options.socket = value;
+    } else if (option == "--bind-address") {
+      const std::string address(value);
+      in_addr parsed{};
+      if (::inet_pton(AF_INET, address.c_str(), &parsed) != 1) return std::nullopt;
+      options.bind_address = address;
     } else if (option == "--config") {
       options.config_path = value;
     } else if (option == "--port") {
@@ -178,6 +185,22 @@ std::string_view host_header(std::string_view headers) {
   return host.substr(0, host.find(':'));
 }
 
+bool request_host_matches_local_address(int fd, std::string_view host) {
+  sockaddr_in local_address{};
+  socklen_t length = sizeof(local_address);
+  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&local_address), &length) != 0 ||
+      length < sizeof(local_address)) {
+    return false;
+  }
+  std::array<char, INET_ADDRSTRLEN> text{};
+  if (::inet_ntop(AF_INET, &local_address.sin_addr, text.data(), text.size()) == nullptr) {
+    return false;
+  }
+  if (host == text.data()) return true;
+  const auto address = ntohl(local_address.sin_addr.s_addr);
+  return (address >> 24U) == 127U && host == "localhost";
+}
+
 void reply(int fd, std::string_view status, std::string_view type, std::string_view body) {
   std::string headers = "HTTP/1.0 ";
   headers.append(status).append("\r\nContent-Type: ").append(type);
@@ -205,8 +228,8 @@ void serve_request(int fd, const Options& options, std::string_view config) {
     return;
   }
   const auto host = host_header(headers);
-  if (host != "127.0.0.1" && host != "localhost") {
-    reply(fd, "400 Bad Request", text, "Use the loopback address\n");
+  if (!request_host_matches_local_address(fd, host)) {
+    reply(fd, "400 Bad Request", text, "Use the address this server is bound to\n");
     return;
   }
   if (line.substr(0, first) != "GET") {
@@ -277,14 +300,18 @@ int serve(const Options& options, std::string_view config) {
   sockaddr_in address{};
   address.sin_family = AF_INET;
   address.sin_port = htons(options.port);
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::inet_pton(AF_INET, options.bind_address.c_str(), &address.sin_addr) != 1) {
+    std::fprintf(stderr, "view: invalid IPv4 bind address: %s\n", options.bind_address.c_str());
+    return 2;
+  }
   if (::setsockopt(listener.fd(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0 ||
       ::bind(listener.fd(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
       ::listen(listener.fd(), 8) < 0) {
     std::perror("view: listen");
     return 1;
   }
-  std::printf("Tier fleet at http://127.0.0.1:%u/\n", static_cast<unsigned>(options.port));
+  std::printf("Tier fleet listening on %s:%u\n", options.bind_address.c_str(),
+              static_cast<unsigned>(options.port));
   std::fflush(stdout);
   if (!notify_systemd_ready()) {
     std::fputs("view: cannot notify systemd that the listener is ready\n", stderr);

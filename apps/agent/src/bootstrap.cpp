@@ -46,13 +46,13 @@ constexpr const char* kViewerService = "tier-agent-view.service";
 
 struct Options {
   Role role = Role::collector;
-  bool view = false;
+  bool enable_web_server = false;
   tier::core::PeerId collector{};
 };
 
 void usage(FILE* out) {
   std::fputs("usage:\n"
-             "  tier-agent bootstrap collector [--view]\n"
+             "  tier-agent bootstrap collector [--enable-web-server]\n"
              "  tier-agent bootstrap client --collector=<address>\n", out);
 }
 
@@ -60,8 +60,8 @@ std::optional<Options> parse_options(int argc, char* const argv[]) {
   const std::string_view role = argc >= 1 ? argv[0] : "";
   if (role == "collector") {
     if (argc == 1) return Options{};
-    if (argc == 2 && std::string_view(argv[1]) == "--view") {
-      return Options{.view = true};
+    if (argc == 2 && std::string_view(argv[1]) == "--enable-web-server") {
+      return Options{.enable_web_server = true};
     }
   } else if (role == "client") {
     constexpr auto prefix = "--collector="sv;
@@ -141,8 +141,8 @@ std::optional<Config> checked_config(const Options& options, const std::string& 
                  path.c_str());
     return std::nullopt;
   }
-  if (options.view && (config->query_socket != kCollectorSocket ||
-                       config->query_socket_group != kViewerGroup)) {
+  if (options.enable_web_server && (config->query_socket != kCollectorSocket ||
+                                    config->query_socket_group != kViewerGroup)) {
     std::fprintf(stderr, "bootstrap: to use the default viewer, set query_socket = \"%s\" "
                          "and query_socket_group = \"%s\" in [collector] in %s. "
                          "If the collector is running, restart it after editing.\n",
@@ -192,7 +192,7 @@ std::optional<Config> prepare_config(const Options& options, const char* name) {
                   tier::core::address_from_id_prefixed(options.collector));
   } else {
     // The packaged collector template ends in [collector]. Reserve the group
-    // on first setup so --view can be enabled later using the same config.
+    // on first setup so the web server can be enabled later with the same config.
     text->append("\nquery_socket_group = \"tier-monitor\"\n");
   }
   auto config = checked_config(options, source, *text);
@@ -320,12 +320,14 @@ int run_bootstrap(int argc, char* const argv[]) {
                  service.c_str(), service.c_str());
     return 1;
   }
-  if (options->view && (!viewer_socket_access(*config) || !start_service(kViewerService))) {
+  if (options->enable_web_server &&
+      (!viewer_socket_access(*config) || !start_service(kViewerService))) {
     return 1;
   }
 
   if (options->role == Role::collector) {
-    std::fprintf(stderr, "bootstrap: collector ready%s.\n", options->view ? ", viewer enabled" : "");
+    std::fprintf(stderr, "bootstrap: collector ready%s.\n",
+                 options->enable_web_server ? ", web server enabled" : "");
     const auto address = tier::core::address_from_id_prefixed(*id);
     std::fprintf(stderr, "  Configure storage, retention and allowed agents in /etc/tier/collector.toml.\n"
                          "  To enroll a monitored host, run there:\n"
@@ -335,7 +337,7 @@ int run_bootstrap(int argc, char* const argv[]) {
       std::fprintf(stderr, "  Inspect samples with sudo tier-agent query using this socket: %s\n",
                    config->query_socket.c_str());
     }
-    if (options->view) {
+    if (options->enable_web_server) {
       std::fputs("  Default panel: http://127.0.0.1:8080/ on the collector. "
                  "Use an SSH tunnel for remote access.\n", stderr);
     }

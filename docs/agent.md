@@ -15,7 +15,7 @@ Install the Tier package on the collector and every monitored host. On the
 collector, bootstrap the service and copy the printed Tier user address:
 
 ```sh
-sudo tier-agent bootstrap collector --view
+sudo tier-agent bootstrap collector --enable-web-server
 ```
 
 On each monitored host, replace `<COLLECTOR-ADDRESS>` with that address:
@@ -26,25 +26,74 @@ sudo tier-agent bootstrap client --collector=<COLLECTOR-ADDRESS>
 
 Bootstrap creates the configs and identity seeds under `/etc/tier` and
 `/var/lib/tier-agent`, then enables the matching systemd units. The collector
-command enables the web viewer when `--view` is supplied. The packaged host
-metrics source reports load, memory, disk, uptime, and systemd unit state every
-15 seconds by default.
+command enables the web server when `--enable-web-server` is supplied. The
+packaged host metrics source reports load, memory, disk, uptime, and systemd
+unit state every 15 seconds by default.
 
-The viewer listens on the collector's loopback interface at port 8080. Forward
-it over SSH rather than exposing it publicly:
+By default the web server listens only on `127.0.0.1:8080`. Forward it over SSH
+to access it remotely:
 
 ```sh
 ssh -N -L 8080:127.0.0.1:8080 operator@collector
 ```
 
-Then open `http://127.0.0.1:8080/`. Omit `--view` to run a collector without
-the web service. To start or inspect the services:
+Then open `http://127.0.0.1:8080/`. To start or inspect the services:
 
 ```sh
 systemctl status tier-agent@collector.service
 systemctl status tier-agent@agent.service
 systemctl status tier-agent-view.service
 ```
+
+If the collector was bootstrapped without `--enable-web-server`, enable the web
+server manually. Ensure `/etc/tier/collector.toml` has these settings in its
+`[collector]` section, then restart the collector and enable the unit:
+
+```toml
+query_socket = "/run/tier-agent/agent-query.sock"
+query_socket_group = "tier-monitor"
+```
+
+```sh
+sudo systemctl restart tier-agent@collector.service
+sudo systemctl enable --now tier-agent-view.service
+```
+
+## Web server address and port
+
+The web server accepts an IPv4 bind address and port. The default is
+`127.0.0.1:8080`. Use `0.0.0.0` to listen on all IPv4 interfaces, or specify
+one of the host's IPv4 addresses to listen only on that address. Interface
+names are not accepted:
+
+```sh
+sudo systemctl edit tier-agent-view.service
+```
+
+Add a systemd override:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/tier-agent-view --bind-address 0.0.0.0 --port 8080
+```
+
+If the collector uses a non-default query socket, also add
+`--socket /path/to/query.sock` to `ExecStart`. Apply the override:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl restart tier-agent-view.service
+```
+
+You can run the web server manually with the same options:
+`tier-agent-view --bind-address 0.0.0.0 --port 8080`.
+From another host, open `http://<collector-ip>:8080/` using the collector's
+actual IPv4 address; `0.0.0.0` is a bind address, not a destination address.
+
+The web server has no authentication or TLS. Binding to `0.0.0.0` exposes
+telemetry to any host that can reach the port. Restrict access with a firewall
+or place it behind a trusted reverse proxy that provides TLS and authentication.
 
 The viewer can label expected senders and set freshness and refresh intervals
 with a JSON config passed using `--config`:
@@ -62,9 +111,10 @@ with a JSON config passed using `--config`:
 }
 ```
 
-Run it manually with `tier-agent-view --config /etc/tier/fleet.json`, or set
-that command in a systemd override for `tier-agent-view.service`. The viewer
-binds to `127.0.0.1`; use an SSH tunnel to access it remotely.
+Run it manually with `tier-agent-view --config /etc/tier/fleet.json`, or add
+`--config /etc/tier/fleet.json` to the systemd override. Use the same
+`--bind-address` and `--port` options there to control where and how the
+service listens.
 
 ## Samples and delivery
 

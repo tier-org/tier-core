@@ -594,7 +594,7 @@ void usage() {
                "usage:\n"
                "  tier-agent --config <file.toml>     run the daemon\n"
                "  tier-agent query <socket> [needle]  read a collector store\n"
-               "  tier-agent bootstrap collector [--view]\n"
+               "  tier-agent bootstrap collector [--enable-web-server]\n"
                "  tier-agent bootstrap client --collector=<address>\n");
 }
 
