@@ -178,6 +178,7 @@ std::optional<Config> parse_config(const std::string& text, std::string& err) {
     if (line.empty() || line[0] == '#') continue;
     if (line.front() == '[' && line.back() == ']') {
       section = trim(line.substr(1, line.size() - 2));
+      if (section == "web") cfg.web_enabled = true;
       continue;
     }
     const auto eq = line.find('=');
@@ -294,6 +295,8 @@ std::optional<Config> parse_config(const std::string& text, std::string& err) {
           return std::nullopt;
         }
         cfg.web_port = static_cast<std::uint16_t>(port);
+      } else if (key == "dashboard_config") {
+        cfg.web_dashboard_config = val;
       } else {
         err = "unknown [web] key: " + key;
         return std::nullopt;
@@ -314,6 +317,10 @@ std::optional<Config> parse_config(const std::string& text, std::string& err) {
   }
   if ((cfg.role == Role::agent || cfg.role == Role::both) && !cfg.has_collector) {
     err = "agent role requires [agent] collector = \"<address>\"";
+    return std::nullopt;
+  }
+  if (cfg.web_enabled && cfg.role == Role::agent) {
+    err = "[web] requires collector or both role";
     return std::nullopt;
   }
   return cfg;

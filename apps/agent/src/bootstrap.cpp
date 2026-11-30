@@ -1,5 +1,6 @@
 #include "bootstrap.hpp"
 
+#include <fcntl.h>
 #include <grp.h>
 #include <spawn.h>
 #include <sys/stat.h>
@@ -38,11 +39,10 @@ using namespace std::literals::string_view_literals;
 
 constexpr auto kConfigDirectory = "/etc/tier/"sv;
 constexpr auto kTemplateDirectory = "/usr/share/tier/agent/"sv;
-constexpr auto kCollectorSocket = "/run/tier-agent/agent-query.sock"sv;
-constexpr auto kWebServerGroup = "tier-monitor"sv;
 constexpr auto kCollectorPlaceholder = "@COLLECTOR_ADDRESS@"sv;
 constexpr const char* kSystemctl = "/usr/bin/systemctl";
-constexpr const char* kWebServerService = "tier-agent@web.service";
+constexpr auto kDefaultWebConfig =
+    "\n[web]\nbind_address = \"127.0.0.1\"\nport = 8080\n"sv;
 
 struct Options {
   Role role = Role::collector;
@@ -141,15 +141,55 @@ std::optional<Config> checked_config(const Options& options, const std::string& 
                  path.c_str());
     return std::nullopt;
   }
-  if (options.enable_web_server && (config->query_socket != kCollectorSocket ||
-                                    config->query_socket_group != kWebServerGroup)) {
-    std::fprintf(stderr, "bootstrap: to use the default web server, set query_socket = \"%s\" "
-                         "and query_socket_group = \"%s\" in [collector] in %s. "
-                         "If the collector is running, restart it after editing.\n",
-                 kCollectorSocket.data(), kWebServerGroup.data(), path.c_str());
-    return std::nullopt;
-  }
   return config;
+}
+
+bool append_web_config(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) {
+    std::fprintf(stderr, "bootstrap: cannot open %s to enable the web server: %s\n",
+                 path.c_str(), std::strerror(errno));
+    return false;
+  }
+  struct stat info {};
+  if (::fstat(fd, &info) != 0) {
+    std::fprintf(stderr, "bootstrap: cannot inspect %s: %s\n", path.c_str(),
+                 std::strerror(errno));
+    ::close(fd);
+    return false;
+  }
+  if (!S_ISREG(info.st_mode)) {
+    std::fprintf(stderr, "bootstrap: refusing to update non-regular config %s\n", path.c_str());
+    ::close(fd);
+    return false;
+  }
+
+  std::string_view remaining = kDefaultWebConfig;
+  bool ok = true;
+  while (!remaining.empty()) {
+    const ssize_t written = ::write(fd, remaining.data(), remaining.size());
+    if (written < 0 && errno == EINTR) continue;
+    if (written <= 0) {
+      if (written == 0) errno = EIO;
+      ok = false;
+      break;
+    }
+    remaining.remove_prefix(static_cast<std::size_t>(written));
+  }
+  if (ok && ::fsync(fd) != 0) ok = false;
+  if (!ok) {
+    const int error = errno;
+    ::ftruncate(fd, info.st_size);
+    ::fsync(fd);
+    std::fprintf(stderr, "bootstrap: cannot update %s: %s\n", path.c_str(),
+                 std::strerror(error));
+  }
+  if (::close(fd) != 0 && ok) {
+    std::fprintf(stderr, "bootstrap: cannot close updated config %s: %s\n",
+                 path.c_str(), std::strerror(errno));
+    ok = false;
+  }
+  return ok;
 }
 
 std::optional<Config> load_existing(const Options& options, const std::string& path) {
@@ -158,7 +198,14 @@ std::optional<Config> load_existing(const Options& options, const std::string& p
     std::fprintf(stderr, "bootstrap: cannot read %s\n", path.c_str());
     return std::nullopt;
   }
-  return checked_config(options, path, *text);
+  auto config = checked_config(options, path, *text);
+  if (!config) return std::nullopt;
+  if (options.enable_web_server && !config->web_enabled) {
+    if (!append_web_config(path)) return std::nullopt;
+    text->append(kDefaultWebConfig);
+    config = checked_config(options, path, *text);
+  }
+  return config;
 }
 
 std::optional<Config> prepare_config(const Options& options, const char* name) {
@@ -190,10 +237,8 @@ std::optional<Config> prepare_config(const Options& options, const char* name) {
     }
     text->replace(position, kCollectorPlaceholder.size(),
                   tier::core::address_from_id_prefixed(options.collector));
-  } else {
-    // The packaged collector template ends in [collector]. Reserve the group
-    // on first setup so the web server can be enabled later with the same config.
-    text->append("\nquery_socket_group = \"tier-monitor\"\n");
+  } else if (options.enable_web_server) {
+    text->append(kDefaultWebConfig);
   }
   auto config = checked_config(options, source, *text);
   if (!config) return std::nullopt;
@@ -215,9 +260,9 @@ bool ensure_socket_group(const Config& config) {
       ::getgrnam(config.query_socket_group.c_str()) != nullptr) {
     return true;
   }
-  if (config.query_socket_group == kWebServerGroup) {
-    run_command({"/usr/sbin/groupadd", "--system", std::string(kWebServerGroup)});
-    if (::getgrnam(kWebServerGroup.data()) != nullptr) return true;
+  if (config.query_socket_group == "tier-monitor") {
+    run_command({"/usr/sbin/groupadd", "--system", "tier-monitor"});
+    if (::getgrnam("tier-monitor") != nullptr) return true;
   }
   std::fprintf(stderr, "bootstrap: query socket group is unavailable: %s\n",
                config.query_socket_group.c_str());
@@ -232,18 +277,6 @@ bool query_socket_ready(const std::string& path) {
   send_all(fd, "TIER-QUERY/1 probe\n");
   ::close(fd);
   return true;
-}
-
-bool web_server_socket_access(const Config& config) {
-  const auto* group = ::getgrnam(kWebServerGroup.data());
-  struct stat info {};
-  if (group != nullptr && ::stat(config.query_socket.c_str(), &info) == 0 &&
-      S_ISSOCK(info.st_mode) && info.st_gid == group->gr_gid && (info.st_mode & S_IWGRP) != 0) {
-    return true;
-  }
-  std::fputs("bootstrap: restart tier-agent@collector.service to apply the query socket group.\n",
-             stderr);
-  return false;
 }
 
 std::optional<tier::core::PeerId> wait_until_ready(AdminClient& admin, const Config& config) {
@@ -298,6 +331,9 @@ int run_bootstrap(int argc, char* const argv[]) {
   const char* name = options->role == Role::collector ? "collector" : "agent";
   const auto config = prepare_config(*options, name);
   if (!config) return 1;
+  const std::string service = std::string("tier-agent@") + name + ".service";
+  const bool service_was_active =
+      options->enable_web_server && run_command({kSystemctl, "is-active", "--quiet", service});
   AdminClient admin(config->admin_socket);
   if (!admin.local_users()) {
     std::fprintf(stderr, "bootstrap: local tierd is unavailable at %s. Start tierd and rerun.\n",
@@ -312,19 +348,18 @@ int run_bootstrap(int argc, char* const argv[]) {
   }
   if (options->role == Role::collector && !ensure_socket_group(*config)) return 1;
 
-  const std::string service = std::string("tier-agent@") + name + ".service";
   if (!start_service(service)) return 1;
+  if (service_was_active && !run_command({kSystemctl, "restart", service})) {
+    std::fprintf(stderr, "bootstrap: could not restart %s after enabling the web server.\n",
+                 service.c_str());
+    return 1;
+  }
   const auto id = wait_until_ready(admin, *config);
   if (!id || !run_command({kSystemctl, "is-active", "--quiet", service})) {
     std::fprintf(stderr, "bootstrap: %s did not become ready. See: journalctl -u %s\n",
                  service.c_str(), service.c_str());
     return 1;
   }
-  if (options->enable_web_server &&
-      (!web_server_socket_access(*config) || !start_service(kWebServerService))) {
-    return 1;
-  }
-
   if (options->role == Role::collector) {
     std::fprintf(stderr, "bootstrap: collector ready%s.\n",
                  options->enable_web_server ? ", web server enabled" : "");

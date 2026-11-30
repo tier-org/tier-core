@@ -48,8 +48,10 @@ struct Config {
   std::string query_socket_group;
 
   // --- collector web server ---
+  bool web_enabled = false;
   std::string web_bind_address = "127.0.0.1";
   std::uint16_t web_port = 8080;
+  std::string web_dashboard_config;
 };
 
 // Parse the TOML-subset config text. On error returns nullopt and sets `err`.

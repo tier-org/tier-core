@@ -3,8 +3,8 @@ set -e
 
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     systemctl disable tierd.service >/dev/null 2>&1 || true
-    systemctl disable tier-agent@web.service >/dev/null 2>&1 || true
     systemctl disable tier-agent-view.service >/dev/null 2>&1 || true
+    systemctl disable tier-agent@web.service >/dev/null 2>&1 || true
 
     for unit in $(systemctl list-unit-files --no-legend \
                   'tier-agent@*.service' 2>/dev/null | awk '{print $1}'); do

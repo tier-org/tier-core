@@ -60,6 +60,10 @@ add_executable(test_agent_core test_agent_core.cpp)
 target_link_libraries(test_agent_core PRIVATE tier::agent_core tier::core tier::options)
 add_test(NAME agent_core COMMAND test_agent_core)
 
+add_executable(test_web_server test_web_server.cpp)
+target_link_libraries(test_web_server PRIVATE tier::agent_core tier::options)
+add_test(NAME web_server COMMAND test_web_server)
+
 add_executable(test_membership test_membership.cpp)
 target_link_libraries(test_membership PRIVATE tier::core tier::options)
 add_test(NAME membership COMMAND test_membership)
@@ -215,7 +219,7 @@ endif()
 
 # Every Tier application binary reports the version baked at configure time.
 foreach(_version_target IN ITEMS
-    tierd tierctl tier-agent tier-agent-web tier-messenger tier-vanity)
+    tierd tierctl tier-agent tier-messenger tier-vanity)
   if(TARGET ${_version_target})
     add_test(NAME "${_version_target}_version"
       COMMAND "${CMAKE_COMMAND}"

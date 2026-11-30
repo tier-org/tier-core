@@ -5,10 +5,9 @@ the Tier package; installing it does not enable its services. Each monitored
 host and the collector must have a running `tierd` and join the same network.
 
 An **agent** emits samples. A **collector** receives and stores them. The
-collector also exposes a local query socket; an optional
-`tier-agent@web.service` provides a read-only web dashboard. A manually
-configured instance can use `role = "both"` to run an agent and collector on
-the same host.
+collector also exposes a local query socket and can serve an optional web
+dashboard when `[web]` is present in its configuration. A manually configured
+instance can use `role = "both"` to run an agent and collector on the same host.
 
 ## Quick start
 
@@ -31,41 +30,46 @@ command enables the web server when `--enable-web-server` is supplied. The
 packaged host metrics source reports load, memory, disk, uptime, and systemd
 unit state every 15 seconds by default.
 
-By default the web server listens only on `127.0.0.1:8080`. Forward it over SSH
-to access it remotely:
+The web dashboard is disabled by default. `--enable-web-server` adds its
+`[web]` configuration and starts it on `127.0.0.1:8080`. Forward that address
+over SSH to access it remotely:
 
 ```sh
 ssh -N -L 8080:127.0.0.1:8080 operator@collector
 ```
 
-Then open `http://127.0.0.1:8080/`. To start or inspect the services:
+Then open `http://127.0.0.1:8080/`. To inspect the services:
 
 ```sh
 systemctl status tier-agent@collector.service
 systemctl status tier-agent@agent.service
-systemctl status tier-agent@web.service
 ```
 
-If the collector was bootstrapped without `--enable-web-server`, enable the web
-server manually. Ensure `/etc/tier/collector.toml` has these settings in its
-`[collector]` section, then restart the collector and enable the unit:
+If the collector was bootstrapped without `--enable-web-server`, add a `[web]`
+section to `/etc/tier/collector.toml`. Restarting the collector applies the
+settings and starts or stops the listener according to whether the section is
+present:
 
 ```toml
+[web]
+bind_address = "127.0.0.1"
+port = 8080
+
+[collector]
 query_socket = "/run/tier-agent/agent-query.sock"
-query_socket_group = "tier-monitor"
 ```
 
 ```sh
 sudo systemctl restart tier-agent@collector.service
-sudo systemctl enable --now tier-agent@web.service
 ```
 
 ## Web server address and port
 
-Configure the listener in `/etc/tier/collector.toml` under `[web]`. The default
-is `127.0.0.1:8080`. Use `0.0.0.0` to listen on all IPv4 interfaces, or specify
-one of the host's IPv4 addresses to listen only on that address. This setting
-accepts an IPv4 address, not an interface name:
+The `[web]` section enables the listener. Configure it in
+`/etc/tier/collector.toml`; if omitted from `[web]`, the bind address and port
+default to `127.0.0.1:8080`. Use `0.0.0.0` to listen on all IPv4 interfaces,
+or specify one of the host's IPv4 addresses to listen only on that address.
+This setting accepts an IPv4 address, not an interface name:
 
 ```toml
 [web]
@@ -73,16 +77,14 @@ bind_address = "0.0.0.0"
 port = 8080
 ```
 
-Restart the web server to apply the change:
+Restart the collector to apply the change:
 
 ```sh
-sudo systemctl restart tier-agent@web.service
+sudo systemctl restart tier-agent@collector.service
 ```
 
-The web server reads its listener settings and query socket from
-`/etc/tier/collector.toml`. When running it manually with a different collector
-config, pass `--collector-config /path/to/collector.toml`. The separate
-`--config` option is for the optional JSON dashboard labels below.
+The collector owns the web listener. Removing `[web]` and restarting the
+collector stops listening; adding the section and restarting starts it.
 
 From another host, open `http://<collector-ip>:<port>/` using the collector's
 actual IPv4 address; `0.0.0.0` is a bind address, not a destination address.
@@ -92,7 +94,7 @@ telemetry to any host that can reach the port. Restrict access with a firewall
 or place it behind a trusted reverse proxy that provides TLS and authentication.
 
 The dashboard can label expected senders and set freshness and refresh intervals
-with a JSON config passed using `--config`:
+with an optional JSON file. Set its path using `dashboard_config` in `[web]`:
 
 ```json
 {
@@ -107,9 +109,11 @@ with a JSON config passed using `--config`:
 }
 ```
 
-Run it manually as an account that can read the collector config and query
-socket, for example `sudo tier-agent-web --config /etc/tier/fleet.json`. The
-listener settings still come from `/etc/tier/collector.toml`.
+```toml
+[web]
+# Add this setting to the existing [web] section:
+dashboard_config = "/etc/tier/fleet.json"
+```
 
 ## Samples and delivery
 
@@ -174,8 +178,8 @@ retention = "7d"
 query_socket = "/run/tier-agent/agent-query.sock"
 ```
 
-The packaged systemd units are `tier-agent@agent.service`,
-`tier-agent@collector.service`, and `tier-agent@web.service`. They are
+The packaged systemd units are `tier-agent@agent.service` and
+`tier-agent@collector.service`. They are
 available for explicit activation; the package does not start them
 automatically. See [Install](install.md) and
 [The Tier network](network.md).

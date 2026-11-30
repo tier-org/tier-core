@@ -5,7 +5,7 @@
 //                 batched one envelope per interval
 //   - collector : subscribe to its own user, store received samples (gauges +
 //                 events) durably, de-duplicated and authenticated per sender,
-//                 and optionally serve a local read socket (`query_socket`)
+//                 and optionally serve local query and web interfaces
 //   - both      : run a collector (thread) and an agent (main) at once
 // It embeds no network node - it drives a running tierd exactly as the messenger
 // does (add_user / send_as / subscribe). Nothing in the core changes.
@@ -58,6 +58,7 @@
 #include "tier/app/registry.hpp"
 #include "tier/core/address.hpp"
 #include "tier/core/version.hpp"
+#include "web_server.hpp"
 
 namespace {
 
@@ -446,7 +447,7 @@ void run_query_server(const std::string& path, tier::agent::Store& store,
   ::unlink(path.c_str());
 }
 
-void run_collector(tier::agent::AdminClient& client,
+bool run_collector(tier::agent::AdminClient& client,
                    const tier::core::PeerId& self,
                    const tier::agent::Config& cfg,
                    std::optional<gid_t> socket_group) {
@@ -462,6 +463,16 @@ void run_collector(tier::agent::AdminClient& client,
   // appended here behind the same Sink interface, each with its own buffering so
   // a slow backend cannot stall receive.
   std::vector<tier::agent::Sink*> sinks{&store};
+
+  std::optional<tier::agent::WebServer> web_server;
+  if (cfg.web_enabled) {
+    web_server.emplace(cfg, store);
+    std::string error;
+    if (!web_server->start(error)) {
+      std::fprintf(stderr, "web: %s\n", error.c_str());
+      return false;
+    }
+  }
 
   std::thread qthread;
   if (!cfg.query_socket.empty()) {
@@ -530,6 +541,8 @@ void run_collector(tier::agent::AdminClient& client,
   g_stop.store(true);
   for (tier::agent::Sink* sink : sinks) sink->flush();  // persist on shutdown
   if (qthread.joinable()) qthread.join();
+  if (web_server) web_server->stop();
+  return true;
 }
 
 // --- query client ---------------------------------------------------------
@@ -692,15 +705,19 @@ int main(int argc, char** argv) {
                tier::core::address_from_id(self).c_str());
 
   if (conf.role == tier::agent::Role::collector) {
-    run_collector(client, self, conf, socket_group);
+    if (!run_collector(client, self, conf, socket_group)) return 1;
   } else if (conf.role == tier::agent::Role::agent) {
     run_agent(client, self, conf);
   } else {  // both
-    std::thread collector(run_collector, std::ref(client), std::cref(self),
-                          std::cref(conf), socket_group);
+    std::atomic<bool> collector_ok{true};
+    std::thread collector([&] {
+      collector_ok.store(run_collector(client, self, conf, socket_group));
+      if (!collector_ok.load()) g_stop.store(true);
+    });
     run_agent(client, self, conf);
     g_stop.store(true);
     collector.join();
+    if (!collector_ok.load()) return 1;
   }
   return 0;
 }

@@ -120,11 +120,19 @@ int main() {
   // --- config: collector web server listener ---
   {
     std::string err;
+    const auto without_web = parse_config(
+        "role = collector\n[collector]\nquery_socket = \"/run/tier-agent/agent-query.sock\"\n",
+        err);
+    check(without_web && !without_web->web_enabled,
+          "web listener is disabled without a [web] section");
     const auto config = parse_config(
         "role = collector\n[web]\nbind_address = \"0.0.0.0\"\nport = 9090\n"
+        "dashboard_config = \"/etc/tier/fleet.json\"\n"
         "[collector]\nquery_socket = \"/run/tier-agent/agent-query.sock\"\n",
         err);
-    check(config && config->web_bind_address == "0.0.0.0" && config->web_port == 9090,
+    check(config && config->web_enabled && config->web_bind_address == "0.0.0.0" &&
+              config->web_port == 9090 &&
+              config->web_dashboard_config == "/etc/tier/fleet.json",
           "web listener settings parse");
     check(!parse_config("role = collector\n[web]\nbind_address = \"localhost\"\n", err),
           "web listener requires an IPv4 address");

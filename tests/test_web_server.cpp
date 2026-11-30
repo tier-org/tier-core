@@ -1,0 +1,112 @@
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <string_view>
+#include <thread>
+
+#include "config.hpp"
+#include "store.hpp"
+#include "web_server.hpp"
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool ok, const char* message) {
+  if (!ok) {
+    std::fprintf(stderr, "FAIL: %s\n", message);
+    ++g_failures;
+  }
+}
+
+std::uint16_t available_port() {
+  const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return 0;
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = 0;
+  if (::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    ::close(fd);
+    return 0;
+  }
+  socklen_t length = sizeof(address);
+  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+    ::close(fd);
+    return 0;
+  }
+  const auto port = static_cast<std::uint16_t>(ntohs(address.sin_port));
+  ::close(fd);
+  return port;
+}
+
+std::string get_dashboard(std::uint16_t port) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return {};
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = htons(port);
+  bool connected = false;
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) {
+      connected = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  if (!connected) {
+    ::close(fd);
+    return {};
+  }
+  constexpr std::string_view request =
+      "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+  if (::send(fd, request.data(), request.size(), MSG_NOSIGNAL) !=
+      static_cast<ssize_t>(request.size())) {
+    ::close(fd);
+    return {};
+  }
+  std::string response;
+  char buffer[2048];
+  while (true) {
+    const ssize_t count = ::recv(fd, buffer, sizeof(buffer), 0);
+    if (count <= 0) break;
+    response.append(buffer, static_cast<std::size_t>(count));
+  }
+  ::close(fd);
+  return response;
+}
+
+}  // namespace
+
+int main() {
+  tier::agent::Store store("");
+  tier::agent::Config disabled;
+  tier::agent::WebServer disabled_server(disabled, store);
+  std::string error;
+  check(!disabled_server.start(error), "web server stays disabled without [web]");
+
+  tier::agent::Config enabled;
+  enabled.web_enabled = true;
+  enabled.web_bind_address = "127.0.0.1";
+  enabled.web_port = available_port();
+  check(enabled.web_port != 0, "test obtains an available TCP port");
+  if (enabled.web_port != 0) {
+    tier::agent::WebServer server(enabled, store);
+    error.clear();
+    const bool started = server.start(error);
+    check(started, "web server starts when configured");
+    if (started) {
+      const auto response = get_dashboard(enabled.web_port);
+      check(response.find("200 OK") != std::string::npos,
+            "configured web listener serves the dashboard");
+      server.stop();
+    }
+  }
+  return g_failures == 0 ? 0 : 1;
+}
