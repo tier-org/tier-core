@@ -8,10 +8,10 @@ namespace tier::agent {
 
 // A destination for authenticated telemetry. The collector de-duplicates each
 // received message once and then fans it out to every configured sink, so a
-// sink sees only first-seen, authorized messages. Implementations are the seam
-// for pluggable storage: the built-in local file store is one Sink; remote
-// sinks (Prometheus remote-write, InfluxDB line protocol, OTLP, ...) are added
-// behind this same interface without touching the receive path.
+// sink sees only first-seen, authorized messages. Implementations are linked
+// into tier-agent; this is not a runtime plugin ABI. The local file store is the
+// only registered sink today. Remote sinks can use this interface without
+// changing the receive path.
 //
 // Contract: write() must not block the collector on a slow or unreachable
 // backend - a remote sink buffers with a bounded, drop-oldest queue (metrics

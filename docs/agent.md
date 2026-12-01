@@ -156,6 +156,14 @@ The optional web dashboard shows current gauges and recent events. It is a local
 overview, not a time-series database: gauge history, alerting, and offline
 replay are not provided.
 
+## Extending telemetry
+
+Use the agent's `exec` setting to collect samples from a local command. Adding a
+collector destination requires an in-tree C++ sink implementation; third-party
+sinks are not built in, and runtime-loadable plugins are not supported. See the
+[Agent adapter guide](agent-adapters.md) for the current interface, integration
+steps, constraints, and possible contribution areas.
+
 ## Configuration and services
 
 Bootstrap writes `/etc/tier/agent.toml` and
