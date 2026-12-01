@@ -7,7 +7,7 @@ const columns = [
   ["Root disk used", "host.disk_root_pct", "%"],
   ["Uptime", "host.uptime_s", " s"],
   ["tierd", "host.unit.tierd", null],
-  ["sshd", "host.unit.sshd", null],
+  ["SSH", "host.unit.ssh", null, "host.unit.sshd"],
 ];
 const view = document.getElementById("view");
 const message = document.getElementById("message");
@@ -87,7 +87,9 @@ function fleetPage(nodes, inventory, now, staleAfter) {
     const identity = element("div");
     identity.append(link(nodeName(id, inventory), "/nodes/" + id), tags(inventory.get(id)));
     return [identity, status(node, now, staleAfter), formatTime(node?.received_unix),
-            ...columns.map(([, key, suffix]) => presetValue(gauges.get(key), suffix))];
+            ...columns.map(([, key, suffix, legacyKey]) =>
+              presetValue(gauges.has(key) ? gauges.get(key) :
+                legacyKey ? gauges.get(legacyKey) : undefined, suffix))];
   });
   const headers = ["Node", "Telemetry", "Last received (UTC)", ...columns.map(([title]) => title)];
   document.title = "Tier fleet";

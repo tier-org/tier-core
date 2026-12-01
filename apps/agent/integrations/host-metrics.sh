@@ -38,14 +38,28 @@ if [ -r /proc/uptime ]; then
   echo "gauge host.uptime_s $up"
 fi
 
-# systemd unit states as gauges (1 = active, 0 = not). Extend UNITS as needed.
-# These make a good at-a-glance fleet health view on the collector.
+# Report systemd unit states as gauges (1 = active, 0 = not).
 if command -v systemctl >/dev/null 2>&1; then
-  for unit in sshd tierd; do
+  ssh_found=0
+  ssh_active=0
+  for unit in ssh.service sshd.service; do
+    load_state=$(systemctl show --property=LoadState --value "$unit" 2>/dev/null || true)
+    [ -n "$load_state" ] && [ "$load_state" != "not-found" ] || continue
+    ssh_found=1
     if systemctl is-active --quiet "$unit" 2>/dev/null; then
-      echo "gauge host.unit.$unit 1"
-    else
-      echo "gauge host.unit.$unit 0"
+      ssh_active=1
+      break
     fi
   done
+  if [ "$ssh_found" -eq 1 ]; then
+    echo "gauge host.unit.ssh $ssh_active"
+  else
+    echo "gauge host.unit.ssh 0"
+  fi
+
+  if systemctl is-active --quiet tierd 2>/dev/null; then
+    echo "gauge host.unit.tierd 1"
+  else
+    echo "gauge host.unit.tierd 0"
+  fi
 fi
