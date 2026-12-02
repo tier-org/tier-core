@@ -1,6 +1,6 @@
 // tierctl: local admin/diagnostics CLI. Talks to a running tierd over its Unix
 // admin socket (one request, one response) and renders the result. Read-only
-// for now: `tierctl peers` lists the node's view of the mesh.
+// for now: `tierctl peers` summarizes the node's view and lists infrastructure.
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -183,16 +183,16 @@ int cmd_peers(const std::string& path) {
   }
   const auto& peers = reply_decoded->peers;
 
-  std::size_t connected = 0;
-  for (const auto& p : peers) {
-    if (p.connected) {
-      ++connected;
-    }
-  }
-  std::printf("network=%s  known=%zu connected=%zu\n\n",
+  std::printf("network=%s  known=%zu connected=%zu\n"
+              "client-only known=%zu connected=%zu (not listed)\n\n",
               reply_decoded->network.empty() ? "-"
                                              : reply_decoded->network.c_str(),
-              peers.size(), connected);
+              static_cast<std::size_t>(reply_decoded->known_count),
+              static_cast<std::size_t>(reply_decoded->connected_count),
+              static_cast<std::size_t>(
+                  reply_decoded->client_only_known_count),
+              static_cast<std::size_t>(
+                  reply_decoded->client_only_connected_count));
   std::printf("%-16s  %-4s  %-8s  %-22s  %-10s  %s\n", "PEER", "CONN",
               "LIVENESS", "ROLES", "VERSION", "ADDRESSES");
   for (const auto& p : peers) {

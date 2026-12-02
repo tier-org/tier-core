@@ -75,6 +75,10 @@ sudo tierctl peers
 sudo tierctl user ls
 ```
 
+`tierctl peers` reports counts from this node's local membership view and lists
+infrastructure peers. It summarizes and hides peers whose only role is `client`;
+the client-only counts are local, not a global network census.
+
 The node's identity and its local hosted-user identities are persisted on that
 host. Keep backups and access controls appropriate for those identity files.
 

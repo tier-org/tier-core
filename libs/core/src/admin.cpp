@@ -579,8 +579,11 @@ std::optional<AdminStreamEvent> decode_admin_stream_event(
 }
 
 std::vector<std::uint8_t> encode_admin_peers(
-    std::string_view network, const std::vector<PeerInfo>& peers,
-    const std::vector<PeerId>& connected) {
+    std::string_view network, std::uint32_t known_count,
+    std::uint32_t connected_count, std::uint32_t client_only_known_count,
+    std::uint32_t client_only_connected_count,
+    const std::vector<PeerInfo>& infrastructure_peers,
+    const std::vector<PeerId>& connected_infrastructure) {
   std::vector<std::uint8_t> out;
   out.push_back(kAdminVersion);
   out.push_back(static_cast<std::uint8_t>(AdminOp::peers));
@@ -591,14 +594,18 @@ std::vector<std::uint8_t> encode_admin_peers(
   out.push_back(static_cast<std::uint8_t>(net_len));
   out.insert(out.end(), network.begin(), network.begin() + net_len);
 
-  const auto membership = encode_membership_message(peers);
+  put_u32(out, known_count);
+  put_u32(out, connected_count);
+  put_u32(out, client_only_known_count);
+  put_u32(out, client_only_connected_count);
+
+  const auto membership = encode_membership_message(infrastructure_peers);
   put_u32(out, static_cast<std::uint32_t>(membership.size()));
   out.insert(out.end(), membership.begin(), membership.end());
 
-  const std::size_t count = connected.size() > 0xFFFFU ? 0xFFFFU : connected.size();
-  put_u16(out, static_cast<std::uint16_t>(count));
-  for (std::size_t i = 0; i < count; ++i) {
-    out.insert(out.end(), connected[i].begin(), connected[i].end());
+  put_u32(out, static_cast<std::uint32_t>(connected_infrastructure.size()));
+  for (const PeerId& id : connected_infrastructure) {
+    out.insert(out.end(), id.begin(), id.end());
   }
   return out;
 }
@@ -620,22 +627,46 @@ std::optional<AdminPeersReply> decode_admin_peers(
   }
   std::string network(net_bytes.begin(), net_bytes.end());
 
+  std::uint32_t known_count = 0;
+  std::uint32_t connected_count = 0;
+  std::uint32_t client_only_known_count = 0;
+  std::uint32_t client_only_connected_count = 0;
+  if (!r.u32(known_count) || !r.u32(connected_count) ||
+      !r.u32(client_only_known_count) ||
+      !r.u32(client_only_connected_count) ||
+      connected_count > known_count ||
+      client_only_known_count > known_count ||
+      client_only_connected_count > client_only_known_count ||
+      client_only_connected_count > connected_count) {
+    return std::nullopt;
+  }
+
   std::uint32_t mlen = 0;
   std::span<const std::uint8_t> mbytes;
   if (!r.u32(mlen) || !r.bytes(mlen, mbytes)) {
     return std::nullopt;
   }
   const auto peers = decode_membership_message(mbytes);
-  if (!peers) {
+  if (!peers ||
+      known_count - client_only_known_count != peers->size()) {
+    return std::nullopt;
+  }
+  const auto client_role = role_bit(Role::client);
+  if (std::any_of(peers->begin(), peers->end(),
+                  [client_role](const PeerInfo& peer) {
+                    return peer.roles == client_role;
+                  })) {
     return std::nullopt;
   }
 
-  std::uint16_t conn_count = 0;
-  if (!r.u16(conn_count)) {
+  std::uint32_t conn_count = 0;
+  if (!r.u32(conn_count) || conn_count > peers->size() ||
+      conn_count != connected_count - client_only_connected_count) {
     return std::nullopt;
   }
   std::vector<PeerId> connected;
-  for (std::uint16_t i = 0; i < conn_count; ++i) {
+  connected.reserve(conn_count);
+  for (std::uint32_t i = 0; i < conn_count; ++i) {
     std::span<const std::uint8_t> id;
     if (!r.bytes(kIdLen, id)) {
       return std::nullopt;
@@ -647,19 +678,30 @@ std::optional<AdminPeersReply> decode_admin_peers(
   if (!r.at_end()) {
     return std::nullopt;  // trailing bytes
   }
+  std::sort(connected.begin(), connected.end());
+  if (std::adjacent_find(connected.begin(), connected.end()) !=
+      connected.end()) {
+    return std::nullopt;
+  }
 
   AdminPeersReply reply;
   reply.network = std::move(network);
+  reply.known_count = known_count;
+  reply.connected_count = connected_count;
+  reply.client_only_known_count = client_only_known_count;
+  reply.client_only_connected_count = client_only_connected_count;
   reply.peers.reserve(peers->size());
+  std::uint32_t infrastructure_connected_count = 0;
   for (const PeerInfo& p : *peers) {
-    bool is_connected = false;
-    for (const PeerId& c : connected) {
-      if (c == p.id) {
-        is_connected = true;
-        break;
-      }
+    const bool is_connected =
+        std::binary_search(connected.begin(), connected.end(), p.id);
+    if (is_connected) {
+      ++infrastructure_connected_count;
     }
     reply.peers.push_back(AdminPeer{p, is_connected});
+  }
+  if (infrastructure_connected_count != conn_count) {
+    return std::nullopt;
   }
   return reply;
 }

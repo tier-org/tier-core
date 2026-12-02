@@ -19,7 +19,7 @@ namespace tier::core {
 // and parse. The response decoders still treat their input as untrusted and
 // never crash, never trust a length, and reject trailing bytes.
 enum class AdminOp : std::uint8_t {
-  peers = 1,        // dump the known-peers table and which of them are connected
+  peers = 1,        // summarize known peers and list infrastructure peers
   send = 2,         // send an end-to-end encrypted message to a peer (device id)
   inbox = 3,        // drain and return messages received since the last inbox call
   id = 4,           // report this node's own device id
@@ -61,7 +61,9 @@ enum class UserPresence : std::uint8_t {
 // stay compatible across versions, but the bump makes a mismatched pair fail
 // cleanly. Bumped to 9 when presence arrived: the user_status op, and the
 // send_as reply carrying a recipient_offline status (not just ok/failed).
-inline constexpr std::uint8_t kAdminVersion = 9;
+// Bumped to 10 when peers replies began summarizing client-only peers instead
+// of returning their full records.
+inline constexpr std::uint8_t kAdminVersion = 10;
 
 // Largest application-message plaintext accepted over the admin socket. Ample
 // for text messages; a node-to-node sealed message can be larger (up to the
@@ -76,10 +78,14 @@ struct AdminPeer {
   bool connected = false;
 };
 
-// The peers response decoded: the daemon's own network (the cluster it joined,
-// a node-wide property not carried per peer) and its known-peers table.
+// The peers response decoded: local membership counts and the infrastructure
+// peer records. Client-only peers are summarized, not returned individually.
 struct AdminPeersReply {
   std::string network;
+  std::uint32_t known_count = 0;
+  std::uint32_t connected_count = 0;
+  std::uint32_t client_only_known_count = 0;
+  std::uint32_t client_only_connected_count = 0;
   std::vector<AdminPeer> peers;
 };
 
@@ -235,14 +241,18 @@ std::optional<AdminStreamEvent> decode_admin_stream_event(
     std::span<const std::uint8_t> in);
 
 // peers response:
-//   [version:1][op:1=peers][net_len:1][network][membership_len:4 BE]
-//   [membership-message][connected_count:2 BE][id:32]*
-// The membership-message is encode_membership_message(peers); the id list names
-// the connected subset. Decoding joins the two into AdminPeer{info, connected}
-// and returns them with the network.
+//   [version:1][op:1=peers][net_len:1][network]
+//   [known:4 BE][connected:4 BE][client_only_known:4 BE]
+//   [client_only_connected:4 BE][membership_len:4 BE][membership-message]
+//   [connected_infrastructure_count:4 BE][id:32]*
+// The membership-message contains infrastructure peers only; the ID list names
+// its connected subset. Decoding joins the two into AdminPeer{info, connected}.
 std::vector<std::uint8_t> encode_admin_peers(
-    std::string_view network, const std::vector<PeerInfo>& peers,
-    const std::vector<PeerId>& connected);
+    std::string_view network, std::uint32_t known_count,
+    std::uint32_t connected_count, std::uint32_t client_only_known_count,
+    std::uint32_t client_only_connected_count,
+    const std::vector<PeerInfo>& infrastructure_peers,
+    const std::vector<PeerId>& connected_infrastructure);
 std::optional<AdminPeersReply> decode_admin_peers(
     std::span<const std::uint8_t> in);
 

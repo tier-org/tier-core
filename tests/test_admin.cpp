@@ -275,7 +275,8 @@ int main() {
     check(all_rejected, "every truncation of an inbox reply is rejected");
   }
 
-  // Peers response round-trip: three peers, a two-member connected subset.
+  // Peers response round-trip: client-only peers are summarized separately,
+  // while infrastructure records and their connected subset are included.
   std::vector<tier::core::PeerInfo> peers;
   peers.push_back(peer(0x01, tier::core::role_bit(Role::validator) |
                                  tier::core::role_bit(Role::keeper),
@@ -284,33 +285,58 @@ int main() {
                        {}));
   peers.push_back(peer(0x03, tier::core::role_bit(Role::transmitter),
                        Liveness::dead, {"[2001:db8::3]:7777"}));
+  peers.push_back(peer(0x04, tier::core::role_bit(Role::client) |
+                                 tier::core::role_bit(Role::validator),
+                       Liveness::alive, {"192.0.2.4:7777"}));
   peers[0].version = "0.2.4";
   peers[1].version = "";  // an older peer that advertised no version
   peers[2].version = "0.3.0";
+  peers[3].version = "0.3.1";
 
   std::vector<tier::core::PeerId> connected;
   connected.push_back(peers[0].id);
   connected.push_back(peers[2].id);
 
-  const auto encoded = tier::core::encode_admin_peers("mainnet", peers, connected);
+  const std::vector<tier::core::PeerInfo> infrastructure_peers{
+      peers[0], peers[2], peers[3]};
+  const auto encoded = tier::core::encode_admin_peers(
+      "mainnet", 4, 3, 1, 1, infrastructure_peers, connected);
   const auto decoded = tier::core::decode_admin_peers(encoded);
   check(decoded.has_value(), "peers response decodes");
   check(decoded && decoded->network == "mainnet", "network round-trips");
-  check(decoded && decoded->peers.size() == peers.size(),
-        "peer count round-trips");
-  if (decoded && decoded->peers.size() == peers.size()) {
+  check(decoded && decoded->known_count == 4 && decoded->connected_count == 3,
+        "known and connected totals round-trip");
+  check(decoded && decoded->client_only_known_count == 1 &&
+            decoded->client_only_connected_count == 1,
+        "client-only totals round-trip");
+  check(decoded && decoded->peers.size() == infrastructure_peers.size(),
+        "only infrastructure peer records round-trip");
+  if (decoded && decoded->peers.size() == infrastructure_peers.size()) {
     const auto& dp = decoded->peers;
-    for (std::size_t i = 0; i < peers.size(); ++i) {
-      check(dp[i].info.id == peers[i].id, "id round-trips");
-      check(dp[i].info.roles == peers[i].roles, "roles round-trip");
-      check(dp[i].info.liveness == peers[i].liveness, "liveness round-trips");
-      check(dp[i].info.addresses == peers[i].addresses, "addresses round-trip");
-      check(dp[i].info.version == peers[i].version, "version round-trips");
+    for (std::size_t i = 0; i < infrastructure_peers.size(); ++i) {
+      check(dp[i].info.id == infrastructure_peers[i].id, "id round-trips");
+      check(dp[i].info.roles == infrastructure_peers[i].roles,
+            "roles round-trip");
+      check(dp[i].info.liveness == infrastructure_peers[i].liveness,
+            "liveness round-trips");
+      check(dp[i].info.addresses == infrastructure_peers[i].addresses,
+            "addresses round-trip");
+      check(dp[i].info.version == infrastructure_peers[i].version,
+            "version round-trips");
     }
     check(dp[0].connected, "peer 1 reported connected");
-    check(!dp[1].connected, "peer 2 reported not connected");
-    check(dp[2].connected, "peer 3 reported connected");
+    check(dp[1].connected, "peer 2 reported connected");
+    check(!dp[2].connected, "unconnected infrastructure peer remains listed");
+    check(dp[2].info.roles ==
+              (tier::core::role_bit(Role::client) |
+               tier::core::role_bit(Role::validator)),
+          "client peers with infrastructure roles remain listed");
   }
+  const auto client_only_response = tier::core::encode_admin_peers(
+      "mainnet", 1, 0, 0, 0, std::vector<tier::core::PeerInfo>{peers[1]},
+      std::vector<tier::core::PeerId>{});
+  check(!tier::core::decode_admin_peers(client_only_response).has_value(),
+        "client-only peer records are rejected from the peers response");
 
   // A trailing byte is rejected.
   {

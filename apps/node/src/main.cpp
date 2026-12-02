@@ -2,6 +2,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <charconv>
@@ -707,10 +708,37 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
         id.device_id = node.peer_id();
         return tier::core::encode_admin_id_reply(id);
       }
-      case tier::core::AdminOp::peers:
-        return tier::core::encode_admin_peers(node.network(),
-                                              node.membership().snapshot(),
-                                              node.connected_peers());
+      case tier::core::AdminOp::peers: {
+        const auto all_peers = node.membership().snapshot();
+        auto connected = node.connected_peers();
+        std::sort(connected.begin(), connected.end());
+
+        const auto client_role = tier::core::role_bit(tier::core::Role::client);
+        std::uint32_t known_count = 0;
+        std::uint32_t connected_count = 0;
+        std::uint32_t client_only_known_count = 0;
+        std::uint32_t client_only_connected_count = 0;
+        std::vector<tier::core::PeerInfo> infrastructure_peers;
+        std::vector<tier::core::PeerId> connected_infrastructure;
+        for (const auto& peer : all_peers) {
+          ++known_count;
+          const bool is_connected =
+              std::binary_search(connected.begin(), connected.end(), peer.id);
+          if (is_connected) ++connected_count;
+
+          if (peer.roles == client_role) {
+            ++client_only_known_count;
+            if (is_connected) ++client_only_connected_count;
+          } else {
+            infrastructure_peers.push_back(peer);
+            if (is_connected) connected_infrastructure.push_back(peer.id);
+          }
+        }
+        return tier::core::encode_admin_peers(
+            node.network(), known_count, connected_count,
+            client_only_known_count, client_only_connected_count,
+            infrastructure_peers, connected_infrastructure);
+      }
       case tier::core::AdminOp::send: {
         if (!tier::msg::is_known_suite(req.suite)) {
           return tier::core::encode_admin_send_reply(false);
