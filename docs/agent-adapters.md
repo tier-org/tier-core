@@ -123,6 +123,22 @@ Treat sample keys and values as input data, not trusted backend syntax. Escape
 or encode them using the target protocol's rules. Avoid making assumptions
 that all gauge values are numeric; samples may contain arbitrary text.
 
+## Build and test
+
+Run these commands from the repository root. The project requires CMake 3.25 or
+newer, a C++20 compiler, and initialized submodules:
+
+```sh
+git submodule update --init --recursive
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --target tier-agent test_agent_core -j2
+ctest --test-dir build --output-on-failure
+```
+
+Add adapter-specific tests to `tests/` and register them in
+`tests/CMakeLists.txt`. Use a mock backend in tests so they do not depend on
+external services or credentials.
+
 ## Contribution ideas
 
 The following are possible independent contributions, not commitments or

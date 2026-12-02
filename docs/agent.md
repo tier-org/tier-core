@@ -63,6 +63,22 @@ query_socket = "/run/tier-agent/agent-query.sock"
 sudo systemctl restart tier-agent@collector.service
 ```
 
+## Agent Tier ID
+
+Print the agent's 64-character hexadecimal user ID (the sender ID used by the
+collector dashboard):
+
+```sh
+sudo tier-agent id
+```
+
+By default this reads `/etc/tier/agent.toml`. To show the collector identity
+instead, or to use another config path, pass it explicitly:
+
+```sh
+sudo tier-agent id --config /etc/tier/collector.toml
+```
+
 ## Web server address and port
 
 The `[web]` section enables the listener. Configure it in

@@ -58,6 +58,8 @@
 #include "tier/app/registry.hpp"
 #include "tier/core/address.hpp"
 #include "tier/core/version.hpp"
+#include "tier/crypto/identity.hpp"
+#include "tier/msg/user.hpp"
 #include "web_server.hpp"
 
 namespace {
@@ -606,9 +608,49 @@ void usage() {
   std::fprintf(stderr,
                "usage:\n"
                "  tier-agent --config <file.toml>     run the daemon\n"
+               "  tier-agent id [--config <file.toml>] print this agent's Tier user ID\n"
                "  tier-agent query <socket> [needle]  read a collector store\n"
                "  tier-agent bootstrap collector [--enable-web-server]\n"
                "  tier-agent bootstrap client --collector=<address>\n");
+}
+
+int run_id_command(int argc, char* const argv[]) {
+  std::string config_path = "/etc/tier/agent.toml";
+  for (int i = 2; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+      config_path = argv[++i];
+    } else {
+      usage();
+      return 2;
+    }
+  }
+
+  std::ifstream cf(config_path);
+  if (!cf) {
+    std::fprintf(stderr, "id: cannot open config: %s\n", config_path.c_str());
+    return 1;
+  }
+  const std::string text((std::istreambuf_iterator<char>(cf)),
+                         std::istreambuf_iterator<char>());
+  std::string err;
+  const auto config = tier::agent::parse_config(text, err);
+  if (!config) {
+    std::fprintf(stderr, "id: config: %s\n", err.c_str());
+    return 1;
+  }
+
+  tier::agent::Seed seed{};
+  const auto seed_result = tier::agent::read_seed_file(config->seed_file, seed);
+  if (seed_result != tier::agent::FileResult::ok) {
+    std::fprintf(stderr, "id: cannot read the agent's 32-byte seed at %s\n",
+                 config->seed_file.c_str());
+    return 1;
+  }
+
+  const auto identity = tier::crypto::NodeIdentity::from_seed(seed);
+  const auto id = tier::msg::user_id_of(identity.public_key());
+  std::puts(to_hex(id).c_str());
+  return 0;
 }
 
 }  // namespace
@@ -622,6 +664,9 @@ int main(int argc, char** argv) {
   }
   if (argc >= 2 && std::strcmp(argv[1], "bootstrap") == 0) {
     return tier::agent::run_bootstrap(argc - 2, argv + 2);
+  }
+  if (argc >= 2 && std::strcmp(argv[1], "id") == 0) {
+    return run_id_command(argc, argv);
   }
   // Read client subcommand: tier-agent query <socket> [needle]
   if (argc >= 2 && std::strcmp(argv[1], "query") == 0) {
