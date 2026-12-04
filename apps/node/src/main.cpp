@@ -983,17 +983,23 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
     return true;
   };
 
+  // Plain pointers for the optional listeners, resolved once: the loop below
+  // is long enough that clang-tidy's optional-access analysis cannot follow an
+  // `if (opt) opt->...` check through it.
+  tier::net::AdminListener* const admin_listener = admin ? &*admin : nullptr;
+  tier::net::HttpListener* const status_listener =
+      witness_http ? &*witness_http : nullptr;
   auto last_status = std::chrono::steady_clock::now();
   for (;;) {
     node.poll(200);
     // Route any user messages that arrived during the poll to their handlers
     // (delivering to live subscribers, emitting receipts). Sequential for now.
     dispatcher.drain(app_ctx);
-    if (admin) {
-      admin->serve(admin_handler, subscribe_hook);
+    if (admin_listener != nullptr) {
+      admin_listener->serve(admin_handler, subscribe_hook);
     }
-    if (witness_http) {
-      witness_http->serve(witness_handler);
+    if (status_listener != nullptr) {
+      status_listener->serve(witness_handler);
     }
     const auto now = std::chrono::steady_clock::now();
     // Presence maintenance: a client that fully closed its connection makes its

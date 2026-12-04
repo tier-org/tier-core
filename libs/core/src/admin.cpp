@@ -692,9 +692,9 @@ std::optional<AdminPeersReply> decode_admin_peers(
       known_count - client_only_known_count != peers->size()) {
     return std::nullopt;
   }
-  const auto client_role = role_bit(Role::client);
+  constexpr RoleSet client_role = role_bit(Role::client);
   if (std::any_of(peers->begin(), peers->end(),
-                  [client_role](const PeerInfo& peer) {
+                  [](const PeerInfo& peer) {
                     return peer.roles == client_role;
                   })) {
     return std::nullopt;
