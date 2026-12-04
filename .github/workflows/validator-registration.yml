@@ -1,0 +1,140 @@
+# Validator registration through an issue (.github/ISSUE_TEMPLATE/
+# register-validator.yml): check the signed registration with tierctl from the
+# latest release and, if it verifies, open a pull request that adds
+# validators/<network>/<node_id>.toml. Editing the issue re-runs the check and
+# updates the same pull request. The result is posted as an issue comment.
+#
+# The issue body is untrusted input. It reaches the shell only as a file (via an
+# environment variable, never through ${{ }} in a script), it is parsed by
+# .github/scripts/registration_issue.py from the default branch, and the only
+# values taken from it into commands (network, node id) are checked against
+# strict patterns there first. Nothing from the issue is executed.
+#
+# Needs "Allow GitHub Actions to create and approve pull requests" in the
+# repository's Settings -> Actions -> General. A pull request opened with
+# GITHUB_TOKEN does not trigger other workflows, so CI does not run on it; this
+# workflow has already run the same check (tierctl validator-verify).
+name: validator registration
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: validator-registration-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  register:
+    if: >-
+      github.event.issue.state == 'open' &&
+      contains(github.event.issue.body, '### Signed registration')
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE: ${{ github.event.issue.number }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Fetch tierctl from the latest release
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" \
+            --pattern 'tierd_*_amd64.deb' --dir "$RUNNER_TEMP/deb"
+          dpkg-deb -x "$RUNNER_TEMP"/deb/tierd_*_amd64.deb "$RUNNER_TEMP/pkg"
+          echo "$RUNNER_TEMP/pkg/usr/bin" >> "$GITHUB_PATH"
+
+      - name: Check the registration
+        id: check
+        env:
+          BODY: ${{ github.event.issue.body }}
+        run: |
+          printf '%s' "$BODY" > "$RUNNER_TEMP/body.md"
+          report="$RUNNER_TEMP/report.txt"
+          if python3 -I .github/scripts/registration_issue.py \
+               "$RUNNER_TEMP/body.md" validators > /dev/null 2> "$report" &&
+             tierctl validator-verify validators > "$report" 2>&1; then
+            echo "verified=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "verified=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or update the pull request
+        id: pr
+        if: steps.check.outputs.verified == 'true'
+        env:
+          NETWORK: ${{ steps.check.outputs.network }}
+          NODE_ID: ${{ steps.check.outputs.node_id }}
+          FILE: ${{ steps.check.outputs.path }}
+        run: |
+          branch="validator/$NETWORK/$NODE_ID"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- "$FILE"
+          if git diff --cached --quiet; then
+            echo "outcome=unchanged" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git checkout -B "$branch"
+          git commit -m "Register validator ${NODE_ID:0:16} on $NETWORK" \
+            -m "Closes #$ISSUE"
+          git push --force origin "$branch"
+          pr=$(gh pr list --head "$branch" --state open --json url --jq '.[0].url')
+          if [ -z "$pr" ]; then
+            {
+              echo "Adds \`$FILE\` from #$ISSUE."
+              echo
+              echo "The registration verified with \`tierctl validator-verify\`."
+              echo "Merge once the witnesses see the node reachable at its"
+              echo "registered addresses."
+              echo
+              echo "Closes #$ISSUE"
+            } > "$RUNNER_TEMP/pr.md"
+            pr=$(gh pr create --base "$DEFAULT_BRANCH" --head "$branch" \
+              --title "Register validator ${NODE_ID:0:16} on $NETWORK" \
+              --body-file "$RUNNER_TEMP/pr.md")
+          fi
+          echo "outcome=pr" >> "$GITHUB_OUTPUT"
+          echo "url=$pr" >> "$GITHUB_OUTPUT"
+
+      - name: Report in the issue
+        if: always() && steps.check.outcome == 'success'
+        env:
+          VERIFIED: ${{ steps.check.outputs.verified }}
+          OUTCOME: ${{ steps.pr.outputs.outcome }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          FILE: ${{ steps.check.outputs.path }}
+        run: |
+          comment="$RUNNER_TEMP/comment.md"
+          if [ "$VERIFIED" != "true" ]; then
+            {
+              echo "The registration did not pass the check:"
+              echo
+              # Indented, so it renders as a code block whatever it contains.
+              sed 's/^/    /' "$RUNNER_TEMP/report.txt"
+              echo
+              echo "Run \`sudo tierctl validator-register\` on the node again and"
+              echo "edit this issue with its output, or open a new one from the"
+              echo "link it prints. Do not edit the signed fields."
+            } > "$comment"
+          elif [ "$OUTCOME" = "unchanged" ]; then
+            echo "This registration is already in the registry (\`$FILE\`); nothing to change." > "$comment"
+          elif [ "$OUTCOME" = "pr" ]; then
+            {
+              echo "The registration verified. Pull request: $PR_URL"
+              echo
+              echo "A maintainer merges it once the network's witnesses see"
+              echo "your node reachable at its registered addresses. Editing"
+              echo "this issue updates the pull request."
+            } > "$comment"
+          else
+            echo "The registration verified, but opening the pull request failed. A maintainer will look into it." > "$comment"
+          fi
+          gh issue comment "$ISSUE" --body-file "$comment"

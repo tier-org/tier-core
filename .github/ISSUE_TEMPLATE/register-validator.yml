@@ -1,0 +1,32 @@
+name: Register a validator
+description: Add your validator node to the public validator registry.
+title: "Validator registration"
+labels: ["validator-registration"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Registers a validator node in the public [validator registry](https://github.com/tier-org/tier-core/tree/main/validators).
+        See the [validator guide](https://github.com/tier-org/tier-core/blob/main/docs/validator.md) for the full setup.
+
+        If you opened this form from the link that `sudo tierctl validator-register` printed, the registration below is already filled in. Otherwise, run that command on the node and paste the registration it prints.
+
+        After you submit, a bot checks the registration and opens a pull request that adds it to the registry. It answers in this issue. A maintainer merges the pull request once the network's witnesses see your node reachable.
+  - type: textarea
+    id: registration
+    attributes:
+      label: Signed registration
+      description: The text `sudo tierctl validator-register` printed, from `network = ...` to `signature = ...`. Do not edit it; it is signed by the node key.
+      render: toml
+    validations:
+      required: true
+  - type: input
+    id: operator
+    attributes:
+      label: Operator
+      description: Optional and public. Your name, GitHub handle or organization (at most 128 characters).
+  - type: input
+    id: contact
+    attributes:
+      label: Contact
+      description: Optional and public. How to reach you about the node, for example an email address or a Matrix or Telegram handle (at most 128 characters).

@@ -19,14 +19,21 @@ node, for the network status page and for the future validator set.
 Run on the validator:
 
 ```sh
-tierctl validator-register
+sudo tierctl validator-register
 ```
 
 `tierd` signs the entry with the node key. The key never leaves the node. The
-command prints the file and a link. Open the link in a browser where you are
-signed in to GitHub: it opens the GitHub editor with the file already filled
-in. Optionally fill in `operator` and `contact`, then choose **Propose new
-file** and **Create pull request**. GitHub creates the fork for you.
+command prints the entry and a link. Open the link in a browser where you are
+signed in to GitHub: it opens the
+[registration form](https://github.com/tier-org/tier-core/issues/new?template=register-validator.yml)
+with the entry filled in. Optionally fill in Operator and Contact, then submit
+the issue.
+
+A workflow (`.github/workflows/validator-registration.yml`) checks the entry
+with `tierctl validator-verify` and answers in the issue. If the entry is
+valid, it opens a pull request that adds the file here, with Operator and
+Contact filled in from the form. Editing the issue re-runs the check and
+updates the pull request.
 
 See [docs/validator.md](../docs/validator.md) for the full setup.
 
@@ -46,14 +53,15 @@ contact = ""
 
 The fields from `network` to `signature` are signed by the node key. Editing
 any of them invalidates the file; to change them (for example after an address
-change), run `tierctl validator-register` again and propose the new file. The
+change), run `tierctl validator-register` again and submit the new entry. The
 public addresses come from the node itself, as its peers observe them. `operator`
 and `contact` are optional and are not signed: edit them freely. They are
 public.
 
 ## Checks
 
-CI runs `tierctl validator-verify validators` on every pull request. It checks:
+The registration workflow, and CI on every pull request, run
+`tierctl validator-verify validators`. It checks:
 
 - the file syntax;
 - that `node_id` is the SHA-256 of `public_key`;

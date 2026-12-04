@@ -606,10 +606,11 @@ int cmd_stream(const std::string& path, std::string_view user_hex) {
   return 0;
 }
 
-// Where validator registrations are proposed: the public registry directory
-// validators/<network>/ on the default branch of the tier-core repository.
+// Where validator registrations are proposed: an issue from the registration
+// form of the tier-core repository. A workflow there checks it and opens the
+// pull request that adds validators/<network>/<node_id>.toml.
 constexpr std::string_view kRegistryRepo = "https://github.com/tier-org/tier-core";
-constexpr std::string_view kRegistryBranch = "main";
+constexpr std::string_view kRegistryForm = "register-validator.yml";
 
 std::string percent_encode(std::string_view s) {
   static const char* const hex = "0123456789ABCDEF";
@@ -632,9 +633,9 @@ std::string percent_encode(std::string_view s) {
 }
 
 // validator-register: have tierd sign a registry entry, then print it and a
-// GitHub link that opens the web editor with the file filled in. A visitor
-// without write access gets a fork made for them and proposes the file as a
-// pull request - no git, no token on the server.
+// GitHub link that opens the registration issue form with the entry filled in.
+// Submitting the issue is all the operator does: no fork, no git, no token on
+// the server.
 int cmd_validator_register(const std::string& path) {
   std::vector<std::uint8_t> reply;
   if (!query(path, tier::core::AdminOp::validator_register, reply)) {
@@ -675,18 +676,24 @@ int cmd_validator_register(const std::string& path) {
     return 1;
   }
   const std::string id = full_id(tier::msg::registration_node_id(*reg));
-  std::string url(kRegistryRepo);
-  url += "/new/";
-  url += kRegistryBranch;
-  url += "/validators/" + reg->network + "?filename=" + id + ".toml&value=" +
-         percent_encode(res->text);
+  const std::string form =
+      std::string(kRegistryRepo) + "/issues/new?template=" +
+      std::string(kRegistryForm);
+  const std::string url =
+      form + "&title=" +
+      percent_encode("Validator registration: " + id.substr(0, 16) + " on " +
+                     reg->network) +
+      "&registration=" + percent_encode(res->text);
   std::printf(
       "%s\n"
       "To register this node, open the link below in a browser where you are\n"
-      "signed in to GitHub. Optionally fill in `operator` and `contact`, then\n"
-      "choose \"Propose new file\" and \"Create pull request\". The file above\n"
-      "is validators/%s/%s.toml.\n\n%s\n",
-      res->text.c_str(), reg->network.c_str(), id.c_str(), url.c_str());
+      "signed in to GitHub. It opens the registration form with the text above\n"
+      "filled in. Optionally fill in Operator and Contact, then submit the\n"
+      "issue. A bot checks the registration and answers in the issue.\n\n"
+      "%s\n\n"
+      "If the link does not open, open %s\n"
+      "and paste the text above into it.\n",
+      res->text.c_str(), url.c_str(), form.c_str());
   return 0;
 }
 

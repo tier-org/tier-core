@@ -393,9 +393,11 @@ class Node {
   // Dial known peers we have learned of but are not yet connected to, forming a
   // mesh out of transitive discovery.
   void autodial(std::chrono::steady_clock::time_point now);
-  // Re-dial the bootstrap seeds while we have no neighbors, with capped
-  // exponential backoff and jitter, so a node that started before its seed (or
-  // lost every connection) reconnects without a restart or a manual bootstrap.
+  // Re-dial the bootstrap seeds we are not connected to while we hold fewer
+  // backbone connections than the topology wants, with capped exponential
+  // backoff and jitter, so a node that started before its seed, lost its
+  // connections, or reattached to a peer that does not know the rest of the
+  // network yet recovers without a restart or a manual bootstrap.
   void retry_seeds(std::chrono::steady_clock::time_point now);
 
   tier::crypto::NodeIdentity identity_;

@@ -1874,14 +1874,41 @@ std::optional<std::string> Node::select_dial_candidate(
 }
 
 void Node::retry_seeds(std::chrono::steady_clock::time_point now) {
-  // Only retry while we have no live neighbor: once connected, anti-entropy and
-  // autodial over the learned membership take over. This is the recovery path
-  // for a node that outlived every connection or started before its seed.
-  if (!conn_by_peer_.empty()) {
+  // Keep going back to the seeds until we hold as many backbone connections as
+  // our topology wants (kClientFanout entry points for an edge node, the ring
+  // degree for backbone), not merely until we hold any connection. Gossip only
+  // teaches us what our neighbors know: a node that reattached to a single peer
+  // which itself has not found the rest of the network yet (say, the first
+  // backbone node back after a restart of the whole backbone) would otherwise
+  // never learn anybody else. Connections from edge clients do not count, so a
+  // backbone node that only has its clients back keeps looking for backbone.
+  const std::size_t wanted = tier::core::is_infrastructure(roles_)
+                                 ? kBackboneDegree
+                                 : kClientFanout;
+  std::size_t backbone = 0;
+  std::set<std::string> connected_addrs;
+  for (const auto& [id, conn] : conn_by_peer_) {
+    if (const auto remote = endpoint_.remote_address(conn)) {
+      connected_addrs.insert(*remote);
+    }
+    if (const auto rec = membership_.find(id)) {
+      if (tier::core::is_infrastructure(rec->roles)) {
+        ++backbone;
+      }
+      connected_addrs.insert(rec->addresses.begin(), rec->addresses.end());
+    }
+  }
+  if (backbone >= wanted) {
     return;
   }
   const auto self = membership_.find(self_id_);
   for (auto& [addr, state] : seed_retry_) {
+    if (connected_addrs.count(addr) != 0) {
+      // Connected to this seed: nothing to dial, and should the connection
+      // drop, retry it promptly rather than after a backoff grown long ago.
+      state.attempts = 0;
+      continue;
+    }
     if (now < state.next || !is_dialable(addr) || addr == self_address_) {
       continue;
     }

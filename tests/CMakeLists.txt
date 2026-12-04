@@ -148,7 +148,7 @@ set_tests_properties(gossip PROPERTIES TIMEOUT 60)
 add_executable(test_bootstrap test_bootstrap.cpp)
 target_link_libraries(test_bootstrap PRIVATE tier::net tier::core tier::crypto tier::options)
 add_test(NAME bootstrap COMMAND test_bootstrap)
-set_tests_properties(bootstrap PROPERTIES TIMEOUT 60)
+set_tests_properties(bootstrap PROPERTIES TIMEOUT 120)
 
 add_executable(test_network test_network.cpp)
 target_link_libraries(test_network PRIVATE tier::net tier::core tier::crypto tier::options)

@@ -228,8 +228,8 @@ same key on the network at once will conflict.
 ## Step 7. Register the node
 
 Registration adds your node to the public
-[validator registry](../validators/README.md) through a GitHub pull request.
-You need a GitHub account.
+[validator registry](../validators/README.md) through a GitHub issue. You need
+a GitHub account.
 
 On the server, once step 5 shows the node's public addresses, run:
 
@@ -241,20 +241,23 @@ The node signs a registry entry with its key: the network, the key and its
 public addresses. The command prints the entry and a link.
 
 Open the link in a browser where you are signed in to GitHub. It opens the
-GitHub editor with the file already filled in. Then:
-1. Optionally fill in `operator` (for example your GitHub handle or a name) and
-   `contact` (how to reach you about the node). Both are public. Do not change
-   anything above them: those fields are signed, and editing them invalidates
-   the file.
-2. Choose **Propose new file**, then **Create pull request**. GitHub creates a
-   fork for you.
+registration form with the entry already filled in. Then:
+1. Optionally fill in **Operator** (for example your GitHub handle or a name)
+   and **Contact** (how to reach you about the node). Both are public.
+2. Submit the issue.
 
-CI checks the file's signature and format. A maintainer merges the pull request
-once the network's witnesses see your node reachable at its registered
-addresses.
+If the link does not open, open the
+[registration form](https://github.com/tier-org/tier-core/issues/new?template=register-validator.yml)
+and paste the entry the command printed into it. Do not edit the entry: it is
+signed, and any change invalidates it.
+
+A bot checks the entry's signature and format and answers in the issue. If the
+entry is valid, the bot opens a pull request that adds it to the registry. A
+maintainer merges the pull request once the network's witnesses see your node
+reachable at its registered addresses.
 
 If your node's IP addresses change, run `sudo tierctl validator-register`
-again and propose the new file the same way; it replaces the old one.
+again and submit the new entry the same way; it replaces the old one.
 
 ## Step 8. Operate the node
 
