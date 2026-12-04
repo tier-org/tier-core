@@ -254,7 +254,8 @@ signed, and any change invalidates it.
 A bot checks the entry's signature and format and answers in the issue. If the
 entry is valid, the bot opens a pull request that adds it to the registry. A
 maintainer merges the pull request once the network's witnesses see your node
-reachable at its registered addresses.
+reachable at its registered addresses. You can watch that yourself on the
+network status page, [explorer.tier.org](https://explorer.tier.org).
 
 If your node's IP addresses change, run `sudo tierctl validator-register`
 again and submit the new entry the same way; it replaces the old one.
@@ -266,7 +267,8 @@ again and submit the new entry the same way; it replaces the old one.
   network.
 - **Keep the node up.** The network's witnesses check every validator once a
   minute over each registered address and record its uptime. Uptime is the
-  main criterion for the next phase.
+  main criterion for the next phase. Your node's reachability, per address, and
+  its uptime are on [explorer.tier.org](https://explorer.tier.org).
 - **Watch the disk and memory.** Usage is low today; it will grow when storage
   and the ledger arrive.
 - **Plan maintenance.** Reboots and upgrades are fine. For long downtime, a
