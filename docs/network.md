@@ -22,6 +22,33 @@ in configuration, but the corresponding payment, storage, and block-relay
 services are not implemented. In particular, setting a `validator` role does
 not grant payment authority.
 
+## Witnesses
+
+A **witness** is a network observer run by the foundation on its own nodes. It
+probes every infrastructure node once a minute: for each address the node
+advertises, it opens a short QUIC connection, checks that the node proves the
+expected identity, records the handshake time and closes the connection. The
+result is served as JSON over plain HTTP (`GET /status`), for a public status
+page.
+
+Only the node ids listed in the network's policy file (`witnesses` in
+`networks/<name>`) may be witnesses. Every node ignores the witness role on any
+other node. A listed node runs the witness only when it holds the role (the
+foundation's `ganesha` preset includes it) and its config has a `[witness]`
+section:
+
+```toml
+[witness]
+listen = "::"   # "::" or "0.0.0.0" for all interfaces, or one address
+port = 7776
+```
+
+Without that section the role stays off. The endpoint has no TLS and no access
+control: put it behind a reverse proxy and restrict it with a firewall.
+
+On a private network, `TIER_WITNESSES` (comma-separated 64-hex node ids)
+replaces the allowlist. On `mainnet` and `testnet` it is ignored.
+
 ## Network isolation
 
 A node joins exactly one network (cluster). The default is `mainnet`. Set a

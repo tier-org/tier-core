@@ -29,6 +29,10 @@ enum class AdminOp : std::uint8_t {
   send_as = 9,      // send from a local user to a user id (fans out to devices)
   subscribe = 10,   // stream messages/receipts for a local user (push mode)
   user_status = 11, // query a recipient user id's online status (presence)
+  // Sign a validator registration (the validator registry file) with the node
+  // key. Added without a version bump: older clients never send it, and an
+  // older tierd rejects the unknown op (the client then reports no answer).
+  validator_register = 12,
 };
 
 // Status of a send_as (user) send. `accepted` means sent or queued; `failed`
@@ -177,6 +181,26 @@ struct AdminId {
 // id response: [version:1][op:4][device_id:32]
 std::vector<std::uint8_t> encode_admin_id_reply(const AdminId& id);
 std::optional<AdminId> decode_admin_id_reply(std::span<const std::uint8_t> in);
+
+// Outcome of validator_register.
+enum class RegisterStatus : std::uint8_t {
+  ok = 0,
+  not_validator = 1,  // the node does not hold the validator role
+  no_address = 2,     // the node has not learned a public address yet
+};
+
+struct AdminRegistration {
+  RegisterStatus status = RegisterStatus::ok;
+  std::string network;
+  std::string text;  // the signed registry file (TOML); empty unless ok
+};
+
+// validator_register response:
+//   [version:1][op:12][status:1][net_len:1][network][len:4 BE][text]
+std::vector<std::uint8_t> encode_admin_register_reply(
+    const AdminRegistration& reg);
+std::optional<AdminRegistration> decode_admin_register_reply(
+    std::span<const std::uint8_t> in);
 
 // One received message as the inbox reports it. `sender_user` is set when the
 // message was a user message that authenticated the sending user; `recipient_user`

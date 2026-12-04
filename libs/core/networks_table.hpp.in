@@ -12,6 +12,7 @@ namespace tier::core::generated {
 struct NetworkPolicy {
   std::string_view name;
   std::string_view version_range;  // raw "min,max" spec; parsed by the caller
+  std::string_view witnesses;      // raw comma-separated witness ids (hex)
 };
 
 inline constexpr NetworkPolicy kNetworkPolicies[] = {

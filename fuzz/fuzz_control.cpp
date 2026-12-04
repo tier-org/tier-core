@@ -20,5 +20,6 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   static_cast<void>(tier::core::decode_admin_peers(in));
   static_cast<void>(tier::core::decode_admin_send_reply(in));
   static_cast<void>(tier::core::decode_admin_inbox(in));
+  static_cast<void>(tier::core::decode_admin_register_reply(in));
   return 0;
 }

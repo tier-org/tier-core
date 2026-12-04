@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -30,16 +31,21 @@
 #include "tier/core/seeds.hpp"
 #include "tier/core/version.hpp"
 #include "tier/core/version_range.hpp"
+#include "tier/core/witness.hpp"
+#include "tier/crypto/hash.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/crypto/primitives.hpp"
+#include "tier/msg/registration.hpp"
 #include "tier/msg/sealed.hpp"
 #include "tier/net/admin_listener.hpp"
 #include "tier/net/endpoint.hpp"
+#include "tier/net/http_listener.hpp"
 #include "tier/net/node.hpp"
 #include "tier/net/subscriber_hub.hpp"
 
 #include "config.hpp"
 #include "roles.hpp"
+#include "witness_json.hpp"
 
 namespace {
 
@@ -590,10 +596,53 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
                  "'%s' and ignoring 'roles'\n",
                  role_res.preset.c_str());
   }
-  const tier::core::RoleSet roles = role_res.roles;
   if (!role_res.preset.empty()) {
     std::printf("preset: %s\n", role_res.preset.c_str());
   }
+
+  // Witness (docs/network.md): runs only when the role is held (directly or via
+  // the ganesha preset), the config has a [witness] section and this node id is
+  // on the network's baked allowlist. Otherwise the witness bit is dropped from
+  // the advertised roles, so the record never claims a role the node does not
+  // perform.
+  std::vector<tier::core::PeerId> witness_allowlist =
+      tier::core::network_witnesses(network);
+  // TIER_WITNESSES replaces the allowlist on a private network only (tests,
+  // private clusters). A public network's list is governance and comes from
+  // the binary alone; the override is ignored there.
+  if (const char* const env = std::getenv("TIER_WITNESSES");
+      env != nullptr && *env != '\0') {
+    bool baked = false;
+    for (const auto& n : tier::core::baked_networks()) {
+      baked = baked || n.name == network;
+    }
+    if (baked) {
+      std::fprintf(stderr,
+                   "warning: TIER_WITNESSES ignored on public network %s\n",
+                   network.c_str());
+    } else {
+      auto list = tier::core::parse_witness_list(env);
+      if (!list) {
+        std::fprintf(stderr,
+                     "invalid TIER_WITNESSES (expected 64-hex node ids "
+                     "separated by commas)\n");
+        return 2;
+      }
+      witness_allowlist = std::move(*list);
+    }
+  }
+  const tier::core::WitnessActivation witness_act =
+      tier::core::witness_activation(role_res.roles, config->witness.has_value(),
+                                     witness_allowlist,
+                                     tier::crypto::sha256(identity.public_key()));
+  if (!witness_act.reason.empty()) {
+    std::printf("witness: disabled - %s\n", witness_act.reason.c_str());
+  } else if (config->witness &&
+             !tier::core::has_role(role_res.roles, tier::core::Role::witness)) {
+    std::printf("witness: [witness] section ignored - the witness role is not "
+                "held\n");
+  }
+  const tier::core::RoleSet roles = witness_act.roles;
   std::printf("roles: %s\n", tier::node::format_roles(roles).c_str());
 
   // Bind the IPv6 wildcard: the endpoint's socket is dual-stack, so "::" serves
@@ -636,7 +685,8 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
       });
 
   const tier::core::PeerId self = node.peer_id();
-  node.on_membership_change([self](const tier::core::PeerInfo& peer) {
+  node.on_membership_change([self, &witness_allowlist](
+                                const tier::core::PeerInfo& peer) {
     if (peer.id == self) {
       // Our own entry changed: we adopted a reachable address from a peer.
       std::printf("advertising addr=%s\n", join_addresses(peer.addresses).c_str());
@@ -648,13 +698,61 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
       std::printf("%02x", static_cast<unsigned>(b));
     }
     std::printf(" roles=%s addr=%s\n",
-                tier::node::format_roles(peer.roles).c_str(),
+                tier::node::format_roles(tier::core::effective_roles(
+                                             witness_allowlist, peer.id,
+                                             peer.roles))
+                    .c_str(),
                 join_addresses(peer.addresses).c_str());
     std::fflush(stdout);
   });
 
   print_hex("node id:  ", node.peer_id());
   std::printf("listening on [::]:%u\n", static_cast<unsigned>(node.local_port()));
+
+  // Witness: probe the backbone and serve the result as JSON over plain HTTP on
+  // the configured address (a reverse proxy in front terminates TLS and serves
+  // the public name). If the HTTP port cannot be bound the prober still runs;
+  // the node is not taken down over its status page.
+  std::optional<tier::net::HttpListener> witness_http;
+  tier::node::WitnessInfo witness_info;
+  // active implies a [witness] section (witness_activation checks it).
+  if (witness_act.active && config->witness) {
+    node.enable_witness();
+    witness_info.network = network;
+    witness_info.self = node.peer_id();
+    witness_info.version = std::string(tier::core::version());
+    witness_info.started_unix =
+        static_cast<std::uint64_t>(std::time(nullptr));
+    witness_info.allowlist = witness_allowlist;
+    const tier::node::WitnessConfig& wc = *config->witness;
+    try {
+      witness_http.emplace(wc.listen, wc.port);
+      const std::string host = wc.listen.find(':') != std::string::npos
+                                   ? "[" + wc.listen + "]"
+                                   : wc.listen;
+      std::printf("witness: enabled, status on http://%s:%u/status\n",
+                  host.c_str(),
+                  static_cast<unsigned>(witness_http->local_port()));
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "witness: enabled, status endpoint disabled (%s)\n",
+                   e.what());
+    }
+  }
+  const auto witness_handler =
+      [&node, &witness_info](
+          std::string_view path) -> tier::net::HttpListener::Response {
+    if (path != "/" && path != "/status") {
+      return {404, "application/json", "{\"error\":\"Not Found\"}\n"};
+    }
+    const tier::net::WitnessProber* const prober = node.witness();
+    if (prober == nullptr) {
+      return {503, "application/json", "{\"error\":\"witness not running\"}\n"};
+    }
+    return {200, "application/json",
+            tier::node::render_witness_status(
+                witness_info, static_cast<std::uint64_t>(std::time(nullptr)),
+                prober->options(), prober->status())};
+  };
 
   // Join via the preconfigured seeds baked into the binary. One reachable seed
   // is enough; the rest of the membership arrives by anti-entropy. A node that
@@ -700,7 +798,7 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   }
   std::fflush(stdout);
   const auto admin_handler =
-      [&node, &users_dir](
+      [&node, &users_dir, &witness_allowlist, &identity, roles](
           const tier::core::AdminRequest& req) -> std::vector<std::uint8_t> {
     switch (req.op) {
       case tier::core::AdminOp::id: {
@@ -708,25 +806,56 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
         id.device_id = node.peer_id();
         return tier::core::encode_admin_id_reply(id);
       }
+      case tier::core::AdminOp::validator_register: {
+        // Sign a validator registry entry with the node key: the network, the
+        // key and the public addresses this node advertises (as its peers
+        // observe them). The key never leaves the daemon.
+        tier::core::AdminRegistration out;
+        out.network = node.network();
+        if (!tier::core::has_role(roles, tier::core::Role::validator)) {
+          out.status = tier::core::RegisterStatus::not_validator;
+          return tier::core::encode_admin_register_reply(out);
+        }
+        std::vector<std::string> addresses;
+        if (const auto self_rec = node.membership().find(node.peer_id())) {
+          for (const std::string& a : self_rec->addresses) {
+            if (tier::msg::check_registration_address(a).empty()) {
+              addresses.push_back(a);
+            }
+          }
+        }
+        if (addresses.empty()) {
+          out.status = tier::core::RegisterStatus::no_address;
+          return tier::core::encode_admin_register_reply(out);
+        }
+        const auto reg = tier::msg::sign_registration(
+            identity, node.network(), std::move(addresses),
+            static_cast<std::uint64_t>(std::time(nullptr)));
+        out.text = tier::msg::render_registration(reg);
+        return tier::core::encode_admin_register_reply(out);
+      }
       case tier::core::AdminOp::peers: {
         const auto all_peers = node.membership().snapshot();
         auto connected = node.connected_peers();
         std::sort(connected.begin(), connected.end());
 
-        const auto client_role = tier::core::role_bit(tier::core::Role::client);
         std::uint32_t known_count = 0;
         std::uint32_t connected_count = 0;
         std::uint32_t client_only_known_count = 0;
         std::uint32_t client_only_connected_count = 0;
         std::vector<tier::core::PeerInfo> infrastructure_peers;
         std::vector<tier::core::PeerId> connected_infrastructure;
-        for (const auto& peer : all_peers) {
+        for (auto peer : all_peers) {
+          // Report roles as this node interprets them: an unlisted node's
+          // witness bit is not a witness (tier/core/witness.hpp).
+          peer.roles = tier::core::effective_roles(witness_allowlist, peer.id,
+                                                   peer.roles);
           ++known_count;
           const bool is_connected =
               std::binary_search(connected.begin(), connected.end(), peer.id);
           if (is_connected) ++connected_count;
 
-          if (peer.roles == client_role) {
+          if (!tier::core::is_infrastructure(peer.roles)) {
             ++client_only_known_count;
             if (is_connected) ++client_only_connected_count;
           } else {
@@ -862,6 +991,9 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
     dispatcher.drain(app_ctx);
     if (admin) {
       admin->serve(admin_handler, subscribe_hook);
+    }
+    if (witness_http) {
+      witness_http->serve(witness_handler);
     }
     const auto now = std::chrono::steady_clock::now();
     // Presence maintenance: a client that fully closed its connection makes its

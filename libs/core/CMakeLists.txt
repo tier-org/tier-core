@@ -14,17 +14,26 @@ foreach(_net_file ${TIER_NETWORK_FILES})
     message(FATAL_ERROR "networks/: invalid network name '${_net_name}' (expected [a-z0-9-])")
   endif()
   set(_net_range "")
+  set(_net_witnesses "")
   file(STRINGS "${_net_file}" _net_lines)
   foreach(_line ${_net_lines})
     if(_line MATCHES "^[ \t]*version_range[ \t]*=[ \t]*(.*)$")
       set(_net_range "${CMAKE_MATCH_1}")
       string(STRIP "${_net_range}" _net_range)
+    elseif(_line MATCHES "^[ \t]*witnesses[ \t]*=[ \t]*(.*)$")
+      set(_net_witnesses "${CMAKE_MATCH_1}")
+      string(STRIP "${_net_witnesses}" _net_witnesses)
     endif()
   endforeach()
   if(_net_range MATCHES "[\"\\\\]")
     message(FATAL_ERROR "networks/${_net_name}: version_range contains an illegal character")
   endif()
-  string(APPEND TIER_NETWORK_ENTRIES "    {\"${_net_name}\", \"${_net_range}\"},\n")
+  # The witness allowlist is hex ids, commas and blanks only; its full grammar
+  # (64 hex per id) is enforced by parse_witness_list and a build-time test.
+  if(NOT _net_witnesses MATCHES "^[0-9a-f, \t]*$")
+    message(FATAL_ERROR "networks/${_net_name}: witnesses must be lowercase hex ids separated by commas")
+  endif()
+  string(APPEND TIER_NETWORK_ENTRIES "    {\"${_net_name}\", \"${_net_range}\", \"${_net_witnesses}\"},\n")
 endforeach()
 set(TIER_NETWORKS_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 configure_file(networks_table.hpp.in
@@ -38,7 +47,8 @@ add_library(tier_core STATIC
   src/address.cpp
   src/control.cpp
   src/admin.cpp
-  src/swim.cpp)
+  src/swim.cpp
+  src/witness.cpp)
 add_library(tier::core ALIAS tier_core)
 
 target_include_directories(tier_core PUBLIC include)

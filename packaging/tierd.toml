@@ -16,8 +16,9 @@
 # update with NO edit to this file. Names:
 #   client     the default - a plain edge node (dial-out only)
 #   validator  client + validator + transmitter + communicator
-#   ganesha    EXPERIMENTAL - every role at once (operated by us to try new
-#              roles in mainnet); do not use for a normal node
+#   ganesha    the foundation's own nodes only - every role at once, so new
+#              roles run there before they reach "validator"; do not use it
+#              on your node
 # A preset is local config only; it resolves to roles and is never sent on the
 # wire. If both `preset` and `roles` are set, the preset WINS and `roles` is
 # ignored (a warning is logged) - so pick one.
@@ -29,7 +30,8 @@ preset = "client"
 
 # Roles this node holds - the explicit, advanced alternative to `preset`. Decides
 # its place in the network topology (see docs/network.md). Names from
-# client|validator|keeper|transmitter|communicator.
+# client|validator|keeper|transmitter|communicator|witness (witness runs only on
+# the network's allowlisted nodes - see the [witness] section at the end).
 # Unset means a plain client: an EDGE node that dials out to infrastructure and
 # is never dialed. Any other role makes the node reachable INFRASTRUCTURE
 # (backbone) that peers dial and that forms the mesh. A communicator serves the
@@ -63,3 +65,15 @@ preset = "client"
 # admitted. Cluster governance, not security (versions are self-reported), never
 # sent on the wire. Unset uses the baked per-network default.
 #version_range = "1.4.0,1.5.0"
+
+# Witness status endpoint (foundation nodes only). The witness probes every
+# backbone node and serves the result as JSON at http://<listen>:<port>/status.
+# It runs only when this section is present, the node holds the witness role
+# (the ganesha preset includes it) and the node id is on the network's baked
+# witness allowlist; otherwise it stays off and this section is ignored.
+# Plain HTTP with no access control: firewall it and publish it through a
+# reverse proxy. Keep this section at the END of the file - every key after a
+# [table] line belongs to that table.
+#[witness]
+#listen = "::"     # "::" or "0.0.0.0" = all interfaces, or one address
+#port = 7776

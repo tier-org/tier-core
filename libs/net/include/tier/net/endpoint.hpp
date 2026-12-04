@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -46,6 +47,34 @@ class Endpoint {
 
   // Begin a client connection to ip:port. Throws std::runtime_error on failure.
   void connect(const std::string& ip, std::uint16_t port);
+
+  // Reachability probe (the witness role). Dial ip:port like connect, but the
+  // connection never surfaces as a peer: it is left out of connections() and
+  // broadcast(), on_handshake is not called for it and anything the peer sends
+  // on it is discarded. Once its handshake completes the outcome is queued for
+  // take_probe_results and the connection is closed with a CONNECTION_CLOSE,
+  // so the probed node frees it at once instead of waiting for the idle
+  // timeout. A probe that never completes is abandoned by the caller with
+  // close(). Returns the probe's handle. Throws std::runtime_error on failure.
+  ConnId probe(const std::string& ip, std::uint16_t port);
+
+  struct ProbeOutcome {
+    ConnId conn = 0;
+    PeerId peer{};  // the identity the probed node proved in the handshake
+    // Time from the probe's first datagram to handshake completion (about 1-2
+    // RTT plus the key exchange), and the transport's smoothed RTT estimate at
+    // that point.
+    std::chrono::microseconds handshake{0};
+    std::chrono::microseconds rtt{0};
+  };
+
+  // Completed probes since the last call, oldest first.
+  [[nodiscard]] std::vector<ProbeOutcome> take_probe_results();
+
+  // Close a connection by handle: one whose handshake completed is closed with
+  // a CONNECTION_CLOSE on the next poll; one still handshaking is dropped. An
+  // unknown or already closed handle is ignored.
+  void close(ConnId conn);
 
   // Run one I/O cycle: wait up to timeout_ms for a datagram or a QUIC timer,
   // then process reads, flush writes and handle expiries.

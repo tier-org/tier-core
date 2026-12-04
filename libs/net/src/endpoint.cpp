@@ -189,6 +189,14 @@ struct Endpoint::Impl {
     bool server = false;
     bool handshake_done = false;
     bool closing = false;
+    // A witness reachability probe (Endpoint::probe): never surfaced as a peer.
+    bool probe = false;
+    // Send a CONNECTION_CLOSE on the next flush, then drop. Set where writing
+    // is not allowed (inside an ngtcp2 callback) or on request (close()).
+    bool close_requested = false;
+    // When the first datagram went out (probes time the handshake from here,
+    // not from probe(): the dial is only flushed on the next poll).
+    ngtcp2_tstamp started = 0;
     PeerId peer_id{};
 
     // Connection IDs this endpoint advertises for this connection (the initial
@@ -246,8 +254,10 @@ struct Endpoint::Impl {
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
 
-  void connect(const std::string& ip, std::uint16_t port);
+  ConnId connect(const std::string& ip, std::uint16_t port, bool probe);
   void poll(int timeout_ms);
+  void close(ConnId id);
+  void write_close(Connection& c);
 
   std::uint16_t local_port() const noexcept;
 
@@ -347,6 +357,7 @@ struct Endpoint::Impl {
   ConnId next_conn_id = 1;
   std::size_t completed = 0;
   std::string last_group;
+  std::vector<Endpoint::ProbeOutcome> probe_results;
 };
 
 namespace {
@@ -676,11 +687,13 @@ void Endpoint::Impl::setup_tls(Connection& c, bool server) {
   }
 }
 
-void Endpoint::Impl::connect(const std::string& ip, std::uint16_t port) {
+ConnId Endpoint::Impl::connect(const std::string& ip, std::uint16_t port,
+                               bool probe) {
   auto c = std::make_unique<Connection>();
   c->ep = this;
   c->id = next_conn_id++;
   c->server = false;
+  c->probe = probe;
   fill_sockaddr(c->remote, c->remotelen, ip, port);
 
   ngtcp2_cid dcid{};
@@ -714,7 +727,38 @@ void Endpoint::Impl::connect(const std::string& ip, std::uint16_t port) {
   setup_tls(*c, false);
   // Peers address their reply packets to our SCID; index it so they route back.
   register_cid(*c, scid.data, scid.datalen);
+  const ConnId id = c->id;
   conns.push_back(std::move(c));
+  return id;
+}
+
+void Endpoint::Impl::close(ConnId id) {
+  Connection* const c = find_by_id(id);
+  if (c == nullptr) {
+    return;
+  }
+  if (c->handshake_done) {
+    c->close_requested = true;  // written by the next flush_writes
+  } else {
+    c->closing = true;  // nothing established to close politely
+  }
+}
+
+void Endpoint::Impl::write_close(Connection& c) {
+  // Best effort: one CONNECTION_CLOSE datagram, then the connection is reaped.
+  // If it is lost the peer falls back to its idle timeout, as before.
+  ngtcp2_path_storage ps;
+  ngtcp2_path_storage_zero(&ps);
+  ngtcp2_ccerr ccerr;
+  ngtcp2_ccerr_default(&ccerr);
+  std::array<std::uint8_t, kMaxUdpPayload> buf{};
+  const ngtcp2_ssize nwrite = ngtcp2_conn_write_connection_close(
+      c.conn, &ps.path, nullptr, buf.data(), buf.size(), &ccerr, timestamp());
+  if (nwrite > 0 && !drop_datagram()) {
+    ::sendto(udp_fd, buf.data(), static_cast<std::size_t>(nwrite), 0,
+             reinterpret_cast<sockaddr*>(&c.remote), c.remotelen);
+  }
+  c.closing = true;
 }
 
 void Endpoint::Impl::register_cid(Connection& c, const std::uint8_t* cid,
@@ -858,6 +902,10 @@ void Endpoint::Impl::flush_writes() {
     if (c->closing) {
       continue;
     }
+    if (c->close_requested) {
+      write_close(*c);
+      continue;
+    }
     // Drop chunks ngtcp2 has fully acknowledged; it no longer references them.
     while (!c->out.empty() &&
            c->out.front().base + c->out.front().data.size() <= c->total_acked) {
@@ -907,6 +955,9 @@ void Endpoint::Impl::flush_writes() {
       ngtcp2_conn_update_pkt_tx_time(c->conn, timestamp());
       if (restricted_nat) {
         sent_to.insert(format_remote(c->remote));  // NAT mapping opens on egress
+      }
+      if (c->started == 0) {
+        c->started = timestamp();
       }
       if (drop_datagram()) {
         continue;  // simulated lossy link: outbound datagram lost (ngtcp2 retransmits)
@@ -974,6 +1025,25 @@ void Endpoint::Impl::note_handshake(Connection& c) {
     c.closing = true;
     return;
   }
+  if (c.probe) {
+    // A witness probe: record the outcome and close. Writing is not allowed
+    // inside this ngtcp2 callback, so the CONNECTION_CLOSE goes out on the next
+    // flush. The probe is not counted as a completed peer handshake.
+    ngtcp2_conn_info info{};
+    ngtcp2_conn_get_conn_info(c.conn, &info);
+    const ngtcp2_tstamp now = timestamp();
+    Endpoint::ProbeOutcome out;
+    out.conn = c.id;
+    out.peer = c.peer_id;
+    out.handshake = std::chrono::microseconds(
+        c.started != 0 && now > c.started
+            ? (now - c.started) / NGTCP2_MICROSECONDS
+            : 0);
+    out.rtt = std::chrono::microseconds(info.smoothed_rtt / NGTCP2_MICROSECONDS);
+    probe_results.push_back(out);
+    c.close_requested = true;
+    return;
+  }
   const char* const group = SSL_get0_group_name(c.ssl);
   last_group = group != nullptr ? group : "";
   ++completed;
@@ -984,6 +1054,9 @@ void Endpoint::Impl::note_handshake(Connection& c) {
 }
 
 void Endpoint::Impl::handle_message(Connection& c, std::span<const Byte> payload) {
+  if (c.probe) {
+    return;  // a probe carries no traffic; whatever the peer pushed is dropped
+  }
   if (on_message) {
     on_message(c.id, c.peer_id, payload);
   }
@@ -1088,7 +1161,7 @@ void Endpoint::Impl::send(ConnId id, std::span<const Byte> payload) {
 
 void Endpoint::Impl::broadcast(std::span<const Byte> payload) {
   for (auto& c : conns) {
-    if (!c->closing && c->handshake_done) {
+    if (!c->closing && c->handshake_done && !c->probe) {
       send(c->id, payload);
     }
   }
@@ -1097,7 +1170,7 @@ void Endpoint::Impl::broadcast(std::span<const Byte> payload) {
 std::vector<std::pair<ConnId, PeerId>> Endpoint::Impl::connections() const {
   std::vector<std::pair<ConnId, PeerId>> out;
   for (const auto& c : conns) {
-    if (!c->closing && c->handshake_done) {
+    if (!c->closing && c->handshake_done && !c->probe) {
       out.emplace_back(c->id, c->peer_id);
     }
   }
@@ -1146,8 +1219,20 @@ Endpoint::~Endpoint() = default;
 std::uint16_t Endpoint::local_port() const noexcept { return impl_->local_port(); }
 
 void Endpoint::connect(const std::string& ip, std::uint16_t port) {
-  impl_->connect(ip, port);
+  static_cast<void>(impl_->connect(ip, port, false));
 }
+
+ConnId Endpoint::probe(const std::string& ip, std::uint16_t port) {
+  return impl_->connect(ip, port, true);
+}
+
+std::vector<Endpoint::ProbeOutcome> Endpoint::take_probe_results() {
+  std::vector<ProbeOutcome> out;
+  out.swap(impl_->probe_results);
+  return out;
+}
+
+void Endpoint::close(ConnId conn) { impl_->close(conn); }
 
 void Endpoint::poll(int timeout_ms) { impl_->poll(timeout_ms); }
 

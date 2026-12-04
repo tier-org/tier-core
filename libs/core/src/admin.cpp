@@ -150,6 +150,7 @@ std::optional<AdminRequest> decode_admin_request(std::span<const std::uint8_t> i
     case AdminOp::inbox:
     case AdminOp::id:
     case AdminOp::user_list:
+    case AdminOp::validator_register:
       if (!r.at_end()) {
         return std::nullopt;
       }
@@ -417,6 +418,46 @@ std::optional<AdminId> decode_admin_id_reply(std::span<const std::uint8_t> in) {
   }
   AdminId out;
   std::copy(dev.begin(), dev.end(), out.device_id.begin());
+  return out;
+}
+
+std::vector<std::uint8_t> encode_admin_register_reply(
+    const AdminRegistration& reg) {
+  std::vector<std::uint8_t> out;
+  out.push_back(kAdminVersion);
+  out.push_back(static_cast<std::uint8_t>(AdminOp::validator_register));
+  out.push_back(static_cast<std::uint8_t>(reg.status));
+  const std::size_t net_len = std::min<std::size_t>(reg.network.size(), 255);
+  out.push_back(static_cast<std::uint8_t>(net_len));
+  out.insert(out.end(), reg.network.begin(),
+             reg.network.begin() + static_cast<std::ptrdiff_t>(net_len));
+  const std::size_t len = std::min<std::size_t>(reg.text.size(), 65536);
+  put_u32(out, static_cast<std::uint32_t>(len));
+  out.insert(out.end(), reg.text.begin(),
+             reg.text.begin() + static_cast<std::ptrdiff_t>(len));
+  return out;
+}
+
+std::optional<AdminRegistration> decode_admin_register_reply(
+    std::span<const std::uint8_t> in) {
+  Reader r(in);
+  std::uint8_t ver = 0;
+  std::uint8_t op = 0;
+  std::uint8_t status = 0;
+  std::uint8_t net_len = 0;
+  std::span<const std::uint8_t> net;
+  std::uint32_t len = 0;
+  std::span<const std::uint8_t> text;
+  if (!r.u8(ver) || ver != kAdminVersion || !r.u8(op) ||
+      op != static_cast<std::uint8_t>(AdminOp::validator_register) ||
+      !r.u8(status) || status > 2 || !r.u8(net_len) || !r.bytes(net_len, net) ||
+      !r.u32(len) || len > 65536 || !r.bytes(len, text) || !r.at_end()) {
+    return std::nullopt;
+  }
+  AdminRegistration out;
+  out.status = static_cast<RegisterStatus>(status);
+  out.network.assign(net.begin(), net.end());
+  out.text.assign(text.begin(), text.end());
   return out;
 }
 

@@ -24,8 +24,12 @@
 #include "tier/msg/relay.hpp"
 #include "tier/net/rendezvous.hpp"
 
+#include "host_port.hpp"
+
 namespace tier::net {
 namespace {
+
+using detail::split_host_port;
 
 // How many distinct peers must agree on our observed address before we adopt
 // it. One is enough to bootstrap from a single seed; raising it hardens against
@@ -134,35 +138,6 @@ constexpr auto kDemotionGossipWindow = std::chrono::seconds(30);
 // Split a dialable "ip:port" (IPv6 bracketed as "[::1]:443") into host and
 // port. Returns std::nullopt on anything malformed - these strings arrive over
 // gossip and are untrusted.
-std::optional<std::pair<std::string, std::uint16_t>> split_host_port(
-    const std::string& addr) {
-  std::string host;
-  std::string_view port_sv;
-  if (!addr.empty() && addr.front() == '[') {
-    const auto close = addr.find(']');
-    if (close == std::string::npos || close + 1 >= addr.size() ||
-        addr[close + 1] != ':') {
-      return std::nullopt;
-    }
-    host = addr.substr(1, close - 1);
-    port_sv = std::string_view(addr).substr(close + 2);
-  } else {
-    const auto colon = addr.rfind(':');
-    if (colon == std::string::npos || colon == 0) {
-      return std::nullopt;
-    }
-    host = addr.substr(0, colon);
-    port_sv = std::string_view(addr).substr(colon + 1);
-  }
-  unsigned value = 0;
-  const auto* const end = port_sv.data() + port_sv.size();
-  const auto res = std::from_chars(port_sv.data(), end, value);
-  if (res.ec != std::errc{} || res.ptr != end || value == 0 || value > 65535) {
-    return std::nullopt;
-  }
-  return std::make_pair(std::move(host), static_cast<std::uint16_t>(value));
-}
-
 // Addresses we never dial: unset, or a wildcard a peer has not yet corrected.
 bool is_dialable(const std::string& addr) {
   // A real dial string starts with a host: an IPv4 digit or a bracketed "[".
@@ -433,6 +408,17 @@ void Node::poll(int timeout_ms) {
   autodial(now);
   fd_.tick(now, neighbors);
 
+  // Witness role: hand completed probes to the prober, then let it refresh its
+  // targets and start the rounds that are due.
+  if (witness_) {
+    const std::uint64_t wnow = unix_now();
+    for (const auto& r : endpoint_.take_probe_results()) {
+      witness_->on_outcome(wnow, r.conn, tier::crypto::sha256(r.peer),
+                           r.handshake, r.rtt);
+    }
+    witness_->tick(now, wnow, [this] { return membership_.snapshot(); });
+  }
+
   // Client-to-client discovery (docs/network.md): publish our presence (if
   // an edge client), drive queued sends toward resolution/flush, and age out
   // expired registry entries (a no-op unless we are a communicator).
@@ -486,6 +472,20 @@ void Node::poll(int timeout_ms) {
     }
     last_full_sync_ = now;
   }
+}
+
+void Node::enable_witness(WitnessProber::Options options) {
+  WitnessProber::Transport transport;
+  transport.dial = [this](const std::string& ip,
+                          std::uint16_t port) -> std::optional<ConnId> {
+    return endpoint_.probe(ip, port);
+  };
+  transport.abandon = [this](ConnId conn) { endpoint_.close(conn); };
+  witness_.emplace(self_id_, options, std::move(transport));
+}
+
+const WitnessProber* Node::witness() const noexcept {
+  return witness_ ? &*witness_ : nullptr;
 }
 
 void Node::push_membership(ConnId conn) {

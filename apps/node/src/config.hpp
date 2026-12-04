@@ -1,6 +1,7 @@
 #ifndef TIER_NODE_CONFIG_HPP
 #define TIER_NODE_CONFIG_HPP
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -19,6 +20,15 @@
 //   roles = ["validator", "keeper"]  # inline array of strings
 //   seeds = ["[fd00::2]:7777", "10.0.0.2:7777"]
 //
+//   [witness]                      # a table: the keys below it belong to it
+//   listen = "::"                  # HTTP status bind address
+//   port = 7776                    # HTTP status port
+//
+// Top-level keys must come before the first table header, as in TOML. The only
+// table is [witness]; its presence is what enables the witness (see
+// tier::core::witness_activation), so an empty [witness] section enables it
+// with the defaults below.
+//
 // `preset` and `roles` are two ways to express the same setting; if both are
 // given the preset wins (see tier::node::resolve_role_set).
 //
@@ -31,12 +41,20 @@
 // file value and an env value mean exactly the same thing.
 namespace tier::node {
 
+// The [witness] table. Present (even empty) = the operator enabled the witness
+// on this node; the role and the allowlist still have to agree.
+struct WitnessConfig {
+  std::string listen = "::";  // "::" or "0.0.0.0" = all interfaces
+  std::uint16_t port = 7776;
+};
+
 struct Config {
   std::optional<std::string> network;
   std::optional<std::string> preset;
   std::optional<std::vector<std::string>> roles;
   std::optional<std::vector<std::string>> seeds;
   std::optional<std::string> version_range;
+  std::optional<WitnessConfig> witness;
 };
 
 namespace detail {
@@ -124,6 +142,24 @@ inline std::optional<std::vector<std::string>> parse_array(std::string_view v) {
   return out;
 }
 
+// A TCP port: decimal 1..65535, nothing else.
+inline std::optional<std::uint16_t> parse_port(std::string_view v) {
+  if (v.empty() || v.size() > 5) {
+    return std::nullopt;
+  }
+  unsigned value = 0;
+  for (const char c : v) {
+    if (c < '0' || c > '9') {
+      return std::nullopt;
+    }
+    value = (value * 10) + static_cast<unsigned>(c - '0');
+  }
+  if (value == 0 || value > 65535) {
+    return std::nullopt;
+  }
+  return static_cast<std::uint16_t>(value);
+}
+
 }  // namespace detail
 
 // Parse the config text. On success returns the Config; on a malformed line or
@@ -134,6 +170,10 @@ inline std::optional<Config> parse_config(std::string_view text,
   Config cfg;
   std::size_t line_no = 0;
   std::size_t pos = 0;
+  // The table the following keys belong to: empty = top level.
+  std::string table;
+  bool witness_listen_set = false;
+  bool witness_port_set = false;
   const auto fail = [&](const std::string& msg) -> std::optional<Config> {
     error = "line " + std::to_string(line_no) + ": " + msg;
     return std::nullopt;
@@ -149,6 +189,22 @@ inline std::optional<Config> parse_config(std::string_view text,
 
     const std::string_view line = detail::trim(raw);
     if (line.empty() || line.front() == '#') {
+      continue;
+    }
+    if (line.front() == '[') {
+      const std::string_view header = detail::strip_comment(line);
+      if (header.size() < 3 || header.back() != ']') {
+        return fail("malformed table header");
+      }
+      const std::string name(detail::trim(header.substr(1, header.size() - 2)));
+      if (name != "witness") {
+        return fail("unknown table [" + name + "]");
+      }
+      if (cfg.witness.has_value()) {
+        return fail("duplicate table [" + name + "]");
+      }
+      cfg.witness = WitnessConfig{};
+      table = name;
       continue;
     }
     const std::size_t eq = line.find('=');
@@ -205,6 +261,40 @@ inline std::optional<Config> parse_config(std::string_view text,
       }
       return Config{};
     };
+
+    if (table == "witness") {
+      if (is_array) {
+        return fail("key '" + std::string(key) + "' expects a scalar");
+      }
+      bool ok = false;
+      const std::string v = detail::parse_scalar(value, ok);
+      if (!ok) {
+        return fail("unterminated string");
+      }
+      if (key == "listen") {
+        if (witness_listen_set) {
+          return fail("duplicate key 'listen'");
+        }
+        if (v.empty()) {
+          return fail("'listen' must be an IP address");
+        }
+        cfg.witness->listen = v;
+        witness_listen_set = true;
+      } else if (key == "port") {
+        if (witness_port_set) {
+          return fail("duplicate key 'port'");
+        }
+        const auto port = detail::parse_port(v);
+        if (!port) {
+          return fail("'port' must be 1..65535");
+        }
+        cfg.witness->port = *port;
+        witness_port_set = true;
+      } else {
+        return fail("unknown key '" + std::string(key) + "' in [witness]");
+      }
+      continue;
+    }
 
     std::optional<Config> err;
     if (key == "network") {

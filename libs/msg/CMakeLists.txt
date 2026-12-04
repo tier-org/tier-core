@@ -7,7 +7,8 @@ add_library(tier_msg STATIC
   src/presence.cpp
   src/user.cpp
   src/holepunch.cpp
-  src/relay.cpp)
+  src/relay.cpp
+  src/registration.cpp)
 add_library(tier::msg ALIAS tier_msg)
 
 target_include_directories(tier_msg PUBLIC include)

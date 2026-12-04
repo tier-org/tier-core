@@ -5,13 +5,19 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <optional>
+#include <sstream>
 #include <random>
 #include <string>
 #include <string_view>
@@ -21,6 +27,7 @@
 #include "tier/core/admin.hpp"
 #include "tier/core/membership.hpp"
 #include "tier/core/version.hpp"
+#include "tier/msg/registration.hpp"
 
 namespace {
 
@@ -119,7 +126,8 @@ std::string roles_string(tier::core::RoleSet roles) {
                                {Role::validator, "validator"},
                                {Role::keeper, "keeper"},
                                {Role::transmitter, "transmitter"},
-                               {Role::communicator, "communicator"}};
+                               {Role::communicator, "communicator"},
+                               {Role::witness, "witness"}};
   std::string out;
   for (const Named& n : kAll) {
     if (tier::core::has_role(roles, n.r)) {
@@ -598,6 +606,163 @@ int cmd_stream(const std::string& path, std::string_view user_hex) {
   return 0;
 }
 
+// Where validator registrations are proposed: the public registry directory
+// validators/<network>/ on the default branch of the tier-core repository.
+constexpr std::string_view kRegistryRepo = "https://github.com/tier-org/tier-core";
+constexpr std::string_view kRegistryBranch = "main";
+
+std::string percent_encode(std::string_view s) {
+  static const char* const hex = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(s.size() * 3);
+  for (const char ch : s) {
+    const auto c = static_cast<unsigned char>(ch);
+    const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                            (c >= '0' && c <= '9') || c == '-' || c == '.' ||
+                            c == '_' || c == '~';
+    if (unreserved) {
+      out += static_cast<char>(c);
+    } else {
+      out += '%';
+      out += hex[c >> 4];
+      out += hex[c & 0x0F];
+    }
+  }
+  return out;
+}
+
+// validator-register: have tierd sign a registry entry, then print it and a
+// GitHub link that opens the web editor with the file filled in. A visitor
+// without write access gets a fork made for them and proposes the file as a
+// pull request - no git, no token on the server.
+int cmd_validator_register(const std::string& path) {
+  std::vector<std::uint8_t> reply;
+  if (!query(path, tier::core::AdminOp::validator_register, reply)) {
+    return 1;
+  }
+  const auto res = tier::core::decode_admin_register_reply(reply);
+  if (!res) {
+    std::fprintf(stderr,
+                 "no valid answer from tierd (is tierd at least as new as "
+                 "tierctl?)\n");
+    return 1;
+  }
+  if (res->status == tier::core::RegisterStatus::not_validator) {
+    std::fprintf(stderr,
+                 "this node is not a validator: set preset = \"validator\" in "
+                 "/etc/tier/tierd.toml, restart tierd and retry\n");
+    return 1;
+  }
+  if (res->status == tier::core::RegisterStatus::no_address) {
+    std::fprintf(stderr,
+                 "the node has not learned a public address yet: check that "
+                 "UDP port 7777 is open and that `tierctl peers` lists peers, "
+                 "then retry in a minute\n");
+    return 1;
+  }
+  std::string error;
+  const auto reg = tier::msg::parse_registration(res->text, error);
+  if (!reg) {
+    std::fprintf(stderr, "tierd returned a malformed registration: %s\n",
+                 error.c_str());
+    return 1;
+  }
+  if (const std::string bad = tier::msg::verify_registration(
+          *reg, static_cast<std::uint64_t>(std::time(nullptr)));
+      !bad.empty()) {
+    std::fprintf(stderr, "tierd returned an invalid registration: %s\n",
+                 bad.c_str());
+    return 1;
+  }
+  const std::string id = full_id(tier::msg::registration_node_id(*reg));
+  std::string url(kRegistryRepo);
+  url += "/new/";
+  url += kRegistryBranch;
+  url += "/validators/" + reg->network + "?filename=" + id + ".toml&value=" +
+         percent_encode(res->text);
+  std::printf(
+      "%s\n"
+      "To register this node, open the link below in a browser where you are\n"
+      "signed in to GitHub. Optionally fill in `operator` and `contact`, then\n"
+      "choose \"Propose new file\" and \"Create pull request\". The file above\n"
+      "is validators/%s/%s.toml.\n\n%s\n",
+      res->text.c_str(), reg->network.c_str(), id.c_str(), url.c_str());
+  return 0;
+}
+
+// validator-verify: check registry files - each one's syntax, addresses and
+// signature, that it is named <node_id>.toml inside a directory named after its
+// network, and that no address is registered twice. Directories are searched
+// recursively for *.toml. Used by CI on the repository's validators/ tree.
+int cmd_validator_verify(const std::vector<std::string_view>& args) {
+  namespace fs = std::filesystem;
+  std::vector<fs::path> files;
+  for (const std::string_view a : args) {
+    const fs::path p{std::string(a)};
+    std::error_code ec;
+    if (fs::is_directory(p, ec)) {
+      for (const auto& e : fs::recursive_directory_iterator(p, ec)) {
+        if (e.is_regular_file() && e.path().extension() == ".toml") {
+          files.push_back(e.path());
+        }
+      }
+    } else if (fs::is_regular_file(p, ec)) {
+      files.push_back(p);
+    } else {
+      std::fprintf(stderr, "FAIL %s: no such file or directory\n",
+                   p.string().c_str());
+      return 1;
+    }
+  }
+  std::sort(files.begin(), files.end());
+  const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+  std::map<std::string, std::string> address_owner;  // "net/address" -> file
+  int failures = 0;
+  for (const fs::path& f : files) {
+    std::ifstream in(f, std::ios::binary);
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string reason;
+    std::string error;
+    // Where the file sits and whether its addresses are already taken.
+    const auto placement =
+        [&f, &address_owner](
+            const tier::msg::ValidatorRegistration& reg) -> std::string {
+      const std::string id = full_id(tier::msg::registration_node_id(reg));
+      if (f.filename().string() != id + ".toml") {
+        return "file must be named " + id + ".toml";
+      }
+      if (f.parent_path().filename().string() != reg.network) {
+        return "file must be in a directory named " + reg.network;
+      }
+      for (const std::string& a : reg.addresses) {
+        const auto [it, fresh] =
+            address_owner.emplace(reg.network + "/" + a, f.string());
+        if (!fresh) {
+          return "address " + a + " is already registered by " + it->second;
+        }
+      }
+      return {};
+    };
+    if (const auto reg = tier::msg::parse_registration(buf.str(), error)) {
+      reason = tier::msg::verify_registration(*reg, now);
+      if (reason.empty()) {
+        reason = placement(*reg);
+      }
+    } else {
+      reason = error;
+    }
+    if (reason.empty()) {
+      std::printf("ok   %s\n", f.string().c_str());
+    } else {
+      std::printf("FAIL %s: %s\n", f.string().c_str(), reason.c_str());
+      ++failures;
+    }
+  }
+  std::printf("%zu registration(s), %d failed\n", files.size(), failures);
+  return failures == 0 ? 0 : 1;
+}
+
 int usage() {
   std::fputs(
       "usage: tierctl [--sock <path>] <command>\n"
@@ -620,6 +785,12 @@ int usage() {
       "  status <user-id>           print a user's online status "
       "(online|offline|unknown)\n"
       "  inbox                      print and drain received node messages\n"
+      "  validator-register         sign this validator's registry entry and "
+      "print\n"
+      "                             a GitHub link to propose it\n"
+      "  validator-verify <path>... check registry files (or directories of "
+      "them);\n"
+      "                             works offline, no tierd needed\n"
       "\n"
       "The socket defaults to " "/run/tierd/tierd.sock"
       ", or $TIER_ADMIN_SOCK.\n",
@@ -657,6 +828,19 @@ int main(int argc, char** argv) {
 
   if (command == "id") {
     return cmd_id(path);
+  }
+  if (command == "validator-register") {
+    if (positional.size() != 1) {
+      return usage();
+    }
+    return cmd_validator_register(path);
+  }
+  if (command == "validator-verify") {
+    if (positional.size() < 2) {
+      return usage();
+    }
+    return cmd_validator_verify(
+        std::vector<std::string_view>(positional.begin() + 1, positional.end()));
   }
   if (command == "peers") {
     return cmd_peers(path);

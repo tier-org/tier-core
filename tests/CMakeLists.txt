@@ -228,3 +228,48 @@ foreach(_version_target IN ITEMS
         -P "${CMAKE_CURRENT_SOURCE_DIR}/check_version.cmake")
   endif()
 endforeach()
+
+# Witness role: allowlist/activation (tier::core), the prober on a fake
+# transport, the [witness] config table and JSON document (apps/node/src
+# headers) and HTTP framing; then the same over live nodes and a real socket.
+add_executable(test_witness test_witness.cpp)
+target_link_libraries(test_witness PRIVATE tier::net tier::core tier::options)
+target_include_directories(test_witness PRIVATE
+  "${CMAKE_SOURCE_DIR}/apps/node/src")
+add_test(NAME witness COMMAND test_witness)
+
+add_executable(test_witness_net test_witness_net.cpp)
+target_link_libraries(test_witness_net
+  PRIVATE tier::net tier::core tier::crypto tier::options)
+add_test(NAME witness_net COMMAND test_witness_net)
+set_tests_properties(witness_net PROPERTIES TIMEOUT 60)
+
+# Validator registry entries (tier::msg) and the admin reply that carries them.
+add_executable(test_registration test_registration.cpp)
+target_link_libraries(test_registration
+  PRIVATE tier::msg tier::crypto tier::core tier::options)
+add_test(NAME registration COMMAND test_registration)
+
+# tierctl validator-verify on a generated fixture registry: the good tree
+# passes, each bad tree (wrong file name, wrong network directory, tampered
+# signed field, address registered twice) fails.
+if(TARGET tierctl)
+  set(_registry_fixtures "${CMAKE_CURRENT_BINARY_DIR}/registry-fixtures")
+  add_test(NAME registry_fixtures
+    COMMAND test_registration "${_registry_fixtures}")
+  set_tests_properties(registry_fixtures PROPERTIES FIXTURES_SETUP registry)
+  add_test(NAME registry_verify_good
+    COMMAND tierctl validator-verify "${_registry_fixtures}/good")
+  set_tests_properties(registry_verify_good PROPERTIES FIXTURES_REQUIRED registry)
+  foreach(_bad IN ITEMS name network signature duplicate)
+    add_test(NAME registry_verify_bad_${_bad}
+      COMMAND tierctl validator-verify "${_registry_fixtures}/bad-${_bad}")
+    set_tests_properties(registry_verify_bad_${_bad} PROPERTIES
+      FIXTURES_REQUIRED registry WILL_FAIL TRUE)
+  endforeach()
+
+  # The repository's own validator registry (validators/<network>/*.toml):
+  # every registration proposed by pull request is checked here.
+  add_test(NAME validator_registry
+    COMMAND tierctl validator-verify "${CMAKE_SOURCE_DIR}/validators")
+endif()

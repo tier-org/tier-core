@@ -7,3 +7,7 @@
 # Unconstrained for now; governance sets a window here once testnet is pinned
 # (this is the file that tooling watches to admit new test releases).
 version_range =
+
+# witnesses: node ids allowed to hold the witness role here (see
+# networks/mainnet for the format). None yet.
+witnesses =

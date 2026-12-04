@@ -13,7 +13,7 @@ results=${3:?}
 logs=${4:?}
 artifact_prefix=${5:-}
 
-targets="fuzz_frame fuzz_membership fuzz_control fuzz_semver fuzz_sealed fuzz_presence fuzz_user fuzz_holepunch fuzz_app"
+targets="fuzz_frame fuzz_membership fuzz_control fuzz_semver fuzz_sealed fuzz_presence fuzz_user fuzz_holepunch fuzz_app fuzz_registration"
 mkdir -p "$corpus_root" "$logs" "$(dirname "$results")"
 : > "$results"
 

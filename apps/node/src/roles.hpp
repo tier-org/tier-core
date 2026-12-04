@@ -27,6 +27,8 @@ inline const char* role_name(tier::core::Role role) {
       return "transmitter";
     case tier::core::Role::communicator:
       return "communicator";
+    case tier::core::Role::witness:
+      return "witness";
   }
   return "?";
 }
@@ -37,7 +39,7 @@ inline std::string format_roles(tier::core::RoleSet roles) {
   for (const tier::core::Role r :
        {tier::core::Role::client, tier::core::Role::validator,
         tier::core::Role::keeper, tier::core::Role::transmitter,
-        tier::core::Role::communicator}) {
+        tier::core::Role::communicator, tier::core::Role::witness}) {
     if (tier::core::has_role(roles, r)) {
       if (!out.empty()) {
         out += '|';
@@ -67,7 +69,7 @@ inline std::optional<tier::core::RoleSet> parse_roles(const char* spec) {
     for (const tier::core::Role r :
          {tier::core::Role::client, tier::core::Role::validator,
           tier::core::Role::keeper, tier::core::Role::transmitter,
-          tier::core::Role::communicator}) {
+          tier::core::Role::communicator, tier::core::Role::witness}) {
       if (token == role_name(r)) {
         roles |= tier::core::role_bit(r);
         matched = true;
@@ -167,7 +169,7 @@ inline RoleResolution resolve_role_set(
   if (!resolved) {
     out.error = "invalid roles '" + *roles_spec +
                 "' (expected names from "
-                "client|validator|keeper|transmitter|communicator, e.g. "
+                "client|validator|keeper|transmitter|communicator|witness, e.g. "
                 "\"transmitter\" or \"validator|keeper\")";
     return out;
   }

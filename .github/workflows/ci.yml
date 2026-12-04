@@ -205,7 +205,7 @@ jobs:
       - name: Build fuzz targets
         run: |
           cmake --build build-fuzz -j \
-            --target fuzz_frame fuzz_membership fuzz_control fuzz_semver fuzz_sealed fuzz_presence fuzz_user fuzz_holepunch fuzz_app
+            --target fuzz_frame fuzz_membership fuzz_control fuzz_semver fuzz_sealed fuzz_presence fuzz_user fuzz_holepunch fuzz_app fuzz_registration
 
       - name: Restore fuzz corpus
         uses: actions/cache@v6

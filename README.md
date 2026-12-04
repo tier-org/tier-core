@@ -21,7 +21,8 @@ are available.
 
 For supported Ubuntu packages and update instructions, see
 [Install](docs/install.md). For configuring or understanding a node, start with
-[The Tier network](docs/network.md).
+[The Tier network](docs/network.md). To run a validator for the network, follow
+[Running an early validator](docs/validator.md).
 
 Application guides:
 

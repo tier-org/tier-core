@@ -46,6 +46,12 @@ target_link_libraries(fuzz_presence PRIVATE tier::msg tier::crypto tier::core ti
 target_compile_options(fuzz_presence PRIVATE -fsanitize=fuzzer)
 target_link_options(fuzz_presence PRIVATE -fsanitize=fuzzer)
 
+# Parser and verifier of validator registry files (untrusted pull requests).
+add_executable(fuzz_registration fuzz_registration.cpp)
+target_link_libraries(fuzz_registration PRIVATE tier::msg tier::crypto tier::core tier::options)
+target_compile_options(fuzz_registration PRIVATE -fsanitize=fuzzer)
+target_link_options(fuzz_registration PRIVATE -fsanitize=fuzzer)
+
 add_executable(fuzz_user fuzz_user.cpp)
 target_link_libraries(fuzz_user PRIVATE tier::msg tier::crypto tier::core tier::options)
 target_compile_options(fuzz_user PRIVATE -fsanitize=fuzzer)

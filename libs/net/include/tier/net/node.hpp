@@ -23,6 +23,7 @@
 #include "tier/net/presence_registry.hpp"
 #include "tier/net/rendezvous.hpp"
 #include "tier/net/user_directory.hpp"
+#include "tier/net/witness_prober.hpp"
 
 namespace tier::net {
 
@@ -195,6 +196,15 @@ class Node {
 
   // Invoked whenever a membership entry is newly learned or updated by a merge.
   void on_membership_change(std::function<void(const tier::core::PeerInfo&)> cb);
+
+  // Witness role: start probing every backbone node's addresses each poll (see
+  // WitnessProber). Whether this node may do so (allowlist, config) is the
+  // caller's decision - see tier::core::witness_activation. Calling it again
+  // restarts the prober with fresh counters.
+  void enable_witness(WitnessProber::Options options = {});
+
+  // The running prober, or nullptr when the witness is not enabled.
+  [[nodiscard]] const WitnessProber* witness() const noexcept;
 
   // Dial policy for one peer's candidate addresses (static and pure, exposed
   // for testing). Returns the address to attempt next, or std::nullopt when
@@ -548,6 +558,8 @@ class Node {
   // (see merge_message). Unconstrained by default.
   tier::core::VersionRange version_range_;
   tier::core::FailureDetector fd_;
+  // Witness role only (enable_witness); empty otherwise.
+  std::optional<WitnessProber> witness_;
 };
 
 }  // namespace tier::net

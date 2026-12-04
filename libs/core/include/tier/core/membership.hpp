@@ -24,7 +24,12 @@ enum class Role : std::uint8_t {
   // Reachable infrastructure that serves the presence registry and (M2)
   // hole-punch signaling for client-to-client messaging. See
   // docs/network.md.
-  communicator
+  communicator,
+  // Network observer run on the foundation's own nodes: it probes every
+  // backbone node's advertised addresses and serves the result as JSON. Only
+  // the ids baked into the network's witness allowlist (networks/<name>) may
+  // hold it; any other node's witness bit is ignored (see tier/core/witness.hpp).
+  witness
 };
 
 // A node may hold several roles at once (e.g. a validator that is also a
@@ -47,7 +52,7 @@ using RoleSet = std::uint8_t;
 inline constexpr RoleSet kAllRoles = static_cast<RoleSet>(
     role_bit(Role::client) | role_bit(Role::validator) |
     role_bit(Role::keeper) | role_bit(Role::transmitter) |
-    role_bit(Role::communicator));
+    role_bit(Role::communicator) | role_bit(Role::witness));
 
 // Roles that make a node reachable infrastructure (the "backbone"): every role
 // except a plain client. A node holding any of these accepts inbound
@@ -55,8 +60,13 @@ inline constexpr RoleSet kAllRoles = static_cast<RoleSet>(
 // holds only the client role is an edge node: it dials out to infrastructure
 // and is reached over the connection it opened, never dialed. This is the
 // topology boundary used by autodial - see docs/network.md.
-inline constexpr RoleSet kInfrastructureRoles =
-    static_cast<RoleSet>(kAllRoles & ~role_bit(Role::client));
+//
+// witness is not a topology role: it is an observer function layered on a node
+// that is already infrastructure (our ganesha nodes). Leaving it out means a
+// witness bit alone never turns a node into a dial target, and older builds,
+// which do not know the bit, classify the node the same way.
+inline constexpr RoleSet kInfrastructureRoles = static_cast<RoleSet>(
+    kAllRoles & ~role_bit(Role::client) & ~role_bit(Role::witness));
 
 [[nodiscard]] constexpr bool is_infrastructure(RoleSet set) noexcept {
   return (set & kInfrastructureRoles) != 0;
@@ -71,9 +81,10 @@ inline constexpr RoleSet kInfrastructureRoles =
 //
 //   client    -> {client}                            (default; edge node)
 //   validator -> {client, validator, transmitter, communicator}
-//   ganesha   -> kAllRoles  (experimental: every role, auto-growing with the
-//                Role enum; our own nodes use it to exercise new roles in
-//                mainnet without pinning a preset for each)
+//   ganesha   -> kAllRoles  (the foundation's own nodes: every role,
+//                auto-growing with the Role enum, so new roles are exercised
+//                in mainnet before they reach the validator preset; not
+//                offered to third-party operators)
 //
 // Returns std::nullopt for an unknown name so the caller can fail fast.
 [[nodiscard]] std::optional<RoleSet> preset_roles(std::string_view name) noexcept;

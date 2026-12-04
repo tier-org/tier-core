@@ -6,7 +6,9 @@ add_library(tier_net STATIC
   src/subscriber_hub.cpp
   src/rendezvous.cpp
   src/presence_registry.cpp
-  src/user_directory.cpp)
+  src/user_directory.cpp
+  src/witness_prober.cpp
+  src/http_listener.cpp)
 add_library(tier::net ALIAS tier_net)
 
 target_include_directories(tier_net PUBLIC include)
