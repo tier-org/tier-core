@@ -4,11 +4,11 @@
 network = "mainnet"
 node_id = "eed357cc7b045653225040a4be8027fccd4db52aa0559e070143602577e802e7"
 public_key = "7d904aeb4c5165ae3c98690e3a71daf4fc401280fe06a843d13d35df7e3e87d0"
-addresses = ["[2a0b:8c40:3::147]:7777"]
-signed_at = 1796411799
-signature = "9caf451b323e7a5e588879c7cc10c12f05470031658783d8ae5c61ba7648fd1f922e9cb3de0a5efb42f2c419b08989a0cec70e9c9e96bf656380c375bd467507"
+addresses = ["5.255.64.140:7777", "[2a0b:8c40:3::147]:7777"]
+signed_at = 1796473549
+signature = "e6afc70a1f70da6e7677c706306b12619a033145dc0c94528249b242eae396b1a9531edc0539da25b3e21d423fd655471aa4a3c198a4f0feab8cc8103d392c05"
 
 # Optional: who runs this node (e.g. your GitHub handle) and how to
 # reach you. Public.
-operator = "Geek Foundation"
+operator = ""
 contact = ""
