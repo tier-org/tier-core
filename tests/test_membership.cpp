@@ -176,6 +176,32 @@ int main() {
     check(f.size() == 2, "A3: update did not change the table size");
   }
 
+  // Rumor batches are collapsed to the newest record per peer (field incident
+  // 2026-12-06): the last queued version of each id wins, in first-seen order.
+  {
+    using tier::core::Liveness;
+    const auto kClient = tier::core::role_bit(tier::core::Role::client);
+    std::vector<tier::core::PeerInfo> batch = {
+        indexed(1, kClient, Liveness::alive, 1),
+        indexed(2, kClient, Liveness::alive, 1),
+        indexed(1, kClient, Liveness::suspect, 1),
+        indexed(3, kClient, Liveness::alive, 4),
+        indexed(1, kClient, Liveness::alive, 2),
+        indexed(2, kClient, Liveness::dead, 1),
+    };
+    const auto out = tier::core::latest_per_id(batch);
+    check(out.size() == 3, "collapse: one record per distinct id");
+    check(out.size() == 3 && out[0].id == batch[0].id && out[1].id == batch[1].id &&
+              out[2].id == batch[3].id,
+          "collapse: ids keep their first-seen order");
+    check(out.size() == 3 && out[0].incarnation == 2 &&
+              out[0].liveness == Liveness::alive,
+          "collapse: the last queued version of an id wins");
+    check(out.size() == 3 && out[1].liveness == Liveness::dead,
+          "collapse: a later liveness change wins");
+    check(tier::core::latest_per_id({}).empty(), "collapse: empty stays empty");
+  }
+
   if (g_failures == 0) {
     std::puts("ok");
     return 0;

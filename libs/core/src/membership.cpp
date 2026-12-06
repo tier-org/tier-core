@@ -148,4 +148,19 @@ std::optional<RoleSet> preset_roles(std::string_view name) noexcept {
 
 std::string_view preset_names() noexcept { return "client|validator|ganesha"; }
 
+std::vector<PeerInfo> latest_per_id(std::vector<PeerInfo> records) {
+  std::vector<PeerInfo> out;
+  out.reserve(records.size());
+  std::map<PeerId, std::size_t> slot;  // id -> index in `out`
+  for (PeerInfo& p : records) {
+    const auto [it, inserted] = slot.try_emplace(p.id, out.size());
+    if (inserted) {
+      out.push_back(std::move(p));
+    } else {
+      out[it->second] = std::move(p);
+    }
+  }
+  return out;
+}
+
 }  // namespace tier::core
