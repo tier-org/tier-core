@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <map>
 #include <set>
@@ -9,6 +10,7 @@
 #include "tier/core/semver.hpp"
 #include "tier/core/version.hpp"
 #include "tier/core/version_range.hpp"
+#include "tier/crypto/hash.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/net/endpoint.hpp"
 #include "tier/net/node.hpp"
@@ -200,6 +202,105 @@ int main() {
           "forgery: victim not marked dead by the forged record");
     check(self.has_value() && self->incarnation != 1000,
           "forgery: forged incarnation value did not become ours");
+  }
+
+  // Unchanged records are not re-verified (field incident 2026-12-06: every
+  // anti-entropy round and liveness rumor re-checked the signature of every
+  // record, ~7k Ed25519 verifications a second on a ganesha, which saturated
+  // the event loop, made SWIM probes late and fed back into more rumors). A
+  // record whose signed content equals the one held is accepted without a new
+  // check; anything else is still verified, and a forgery is still dropped.
+  {
+    using tier::core::Liveness;
+    using tier::core::Role;
+
+    tier::net::Node node(tier::crypto::NodeIdentity::generate(),
+                         tier::core::role_bit(Role::client), "127.0.0.1", 0,
+                         {}, "review");
+    tier::net::Endpoint relay(tier::crypto::NodeIdentity::generate(),
+                              "127.0.0.1", 0, "review");
+    tier::net::ConnId conn = 0;
+    bool handshook = false;
+    relay.on_handshake([&](tier::net::ConnId c, bool, const tier::net::PeerId&) {
+      conn = c;
+      handshook = true;
+    });
+    relay.connect("127.0.0.1", node.local_port());
+    for (int i = 0; i < 4000 && !handshook; ++i) {
+      relay.poll(2);
+      node.poll(2);
+    }
+    check(handshook, "reverify: relay completes the handshake");
+
+    // A third party's validly signed record (a client, no addresses, so the
+    // node neither dials it nor gossips it on).
+    const auto other = tier::crypto::NodeIdentity::generate();
+    tier::core::PeerInfo rec;
+    rec.id = tier::crypto::sha256(other.public_key());
+    const auto& pk = other.public_key();
+    std::copy(pk.begin(), pk.end(), rec.public_key.begin());
+    rec.roles = tier::core::role_bit(Role::client);
+    rec.version = std::string(tier::core::version());
+    rec.incarnation = 7;
+    rec.liveness = Liveness::alive;
+    rec.signature =
+        other.signer().sign(tier::core::membership_signing_payload("review", rec));
+
+    const auto deliver = [&](const tier::core::PeerInfo& p, int rounds) {
+      const auto msg = tier::core::encode_membership_message({p});
+      for (int i = 0; i < rounds; ++i) {
+        relay.send(conn, msg);
+        relay.poll(2);
+        node.poll(2);
+      }
+    };
+
+    deliver(rec, 1);
+    for (int i = 0; i < 200 && !node.membership().find(rec.id); ++i) {
+      relay.poll(2);
+      node.poll(2);
+    }
+    check(node.membership().find(rec.id).has_value(),
+          "reverify: a validly signed record is merged");
+    const std::uint64_t after_first = node.signature_checks();
+    check(after_first >= 1, "reverify: the first copy is verified");
+
+    // The same signed record, again and with other liveness values (what
+    // anti-entropy and SWIM rumors carry): no further checks.
+    deliver(rec, 50);
+    tier::core::PeerInfo suspect = rec;
+    suspect.liveness = Liveness::suspect;
+    deliver(suspect, 50);
+    check(node.signature_checks() == after_first,
+          "reverify: an unchanged record is not verified again");
+    const auto held = node.membership().find(rec.id);
+    check(held.has_value() && held->liveness == Liveness::suspect,
+          "reverify: the liveness change still applies");
+
+    // Same key and signature, but a changed signed field: verified, and
+    // rejected because the signature does not cover the new value.
+    tier::core::PeerInfo tampered = rec;
+    tampered.roles = tier::core::role_bit(Role::validator);
+    tampered.incarnation = 8;  // would supersede if it were accepted
+    deliver(tampered, 5);
+    check(node.signature_checks() > after_first,
+          "reverify: a changed record is verified");
+    const auto still = node.membership().find(rec.id);
+    check(still.has_value() && still->incarnation == 7 &&
+              still->roles == tier::core::role_bit(Role::client),
+          "reverify: the tampered record is rejected");
+
+    // Same signed fields, different signature bytes: verified and rejected.
+    const std::uint64_t before_sig = node.signature_checks();
+    tier::core::PeerInfo bad_sig = rec;
+    bad_sig.signature[0] ^= 0x01;
+    bad_sig.liveness = Liveness::dead;
+    deliver(bad_sig, 5);
+    check(node.signature_checks() > before_sig,
+          "reverify: a record with other signature bytes is verified");
+    const auto after_bad = node.membership().find(rec.id);
+    check(after_bad.has_value() && after_bad->liveness != Liveness::dead,
+          "reverify: a record with a bad signature does not apply");
   }
 
   // Self-record authority across restart (A1 regression). A neighbor relays a
