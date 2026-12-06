@@ -69,6 +69,11 @@ class Node {
   void poll(int timeout_ms);
 
   [[nodiscard]] const tier::core::Membership& membership() const noexcept;
+  // Owner-signature checks run on gossiped membership records so far
+  // (diagnostics and tests: unchanged records must not be re-checked).
+  [[nodiscard]] std::uint64_t signature_checks() const noexcept {
+    return signature_checks_;
+  }
 
   // Peers this node currently holds a live connection to (handshake complete).
   [[nodiscard]] std::vector<tier::core::PeerId> connected_peers() const;
@@ -284,6 +289,14 @@ class Node {
   // merged, so no peer can forge another's roles, version, addresses or
   // incarnation. Liveness is not signed (it is a third-party SWIM assertion).
   [[nodiscard]] bool verify_owner(const tier::core::PeerInfo& p) const;
+  // True when `p` carries exactly the owner-signed content (key, signature and
+  // signed fields) of the record we already hold for its id. That record was
+  // verified when it was merged, and the only field `p` can still differ in is
+  // liveness, which is unsigned anyway, so its signature need not be checked
+  // again. This keeps periodic anti-entropy and liveness rumors (the same
+  // signed record with a new liveness) from costing a signature check per
+  // record per message.
+  [[nodiscard]] bool already_verified(const tier::core::PeerInfo& p) const;
   // Record a peer's report of the address it observes us at; adopt it as our
   // advertised address once enough peers agree.
   void handle_observed(const tier::core::PeerId& from,
@@ -417,6 +430,8 @@ class Node {
   // driven by rumor-push on change; this full resync is the infrequent safety
   // net that heals anything a rumor missed.
   std::chrono::steady_clock::time_point last_full_sync_{};
+  // Counted in verify_owner (const), hence mutable.
+  mutable std::uint64_t signature_checks_ = 0;
   // Records changed this poll, flushed as a single rumor message to neighbors at
   // the end of poll() and then cleared.
   std::vector<tier::core::PeerInfo> rumor_queue_;

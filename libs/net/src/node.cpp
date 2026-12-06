@@ -540,8 +540,10 @@ void Node::merge_message(std::span<const tier::crypto::Byte> payload) {
     // fields for this network. This is the security boundary - a peer that
     // relays membership cannot forge another peer's roles, version, addresses or
     // incarnation, including the receiver's own record. An unverifiable record
-    // is dropped, never merged.
-    if (!verify_owner(peer)) {
+    // is dropped, never merged. A record identical in its signed content to
+    // the one we hold was already verified when we merged it, so it is not
+    // checked again (see already_verified).
+    if (!already_verified(peer) && !verify_owner(peer)) {
       continue;
     }
     // Our own record is never merged from gossip: a relayed copy (necessarily
@@ -661,7 +663,23 @@ void Node::seal_self(tier::core::PeerInfo& me) const {
       identity_.signer().sign(tier::core::membership_signing_payload(network_, me));
 }
 
+bool Node::already_verified(const tier::core::PeerInfo& p) const {
+  if (p.signature.empty()) {
+    return false;  // unsigned: never trusted, whatever we hold
+  }
+  const auto known = membership_.find(p.id);
+  if (!known || known->public_key != p.public_key ||
+      known->signature != p.signature) {
+    return false;
+  }
+  // Same key and signature: the signed fields must match too. Compare the exact
+  // bytes the signature covers, so no field can slip through.
+  return tier::core::membership_signing_payload(network_, *known) ==
+         tier::core::membership_signing_payload(network_, p);
+}
+
 bool Node::verify_owner(const tier::core::PeerInfo& p) const {
+  ++signature_checks_;
   // The id must be the hash of the key the record carries, or the key is not
   // the owner's and the signature below would be meaningless.
   const tier::core::PeerId derived = tier::crypto::sha256(p.public_key);
