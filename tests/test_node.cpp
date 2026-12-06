@@ -301,6 +301,77 @@ int main() {
     const auto after_bad = node.membership().find(rec.id);
     check(after_bad.has_value() && after_bad->liveness != Liveness::dead,
           "reverify: a record with a bad signature does not apply");
+
+    // An older, validly signed version (what lagging neighbors relay back
+    // during churn) is verified once, then served from the cache: it is not
+    // the record held, so already_verified alone would re-check every copy.
+    tier::core::PeerInfo older = rec;
+    older.incarnation = 6;
+    older.signature =
+        other.signer().sign(tier::core::membership_signing_payload("review", older));
+    const std::uint64_t before_old = node.signature_checks();
+    deliver(older, 1);
+    const std::uint64_t after_old = node.signature_checks();
+    check(after_old == before_old + 1, "reverify: an older version is verified once");
+    deliver(older, 50);
+    check(node.signature_checks() == after_old,
+          "reverify: copies of a verified older version are not verified again");
+    const auto kept = node.membership().find(rec.id);
+    check(kept.has_value() && kept->incarnation == 7,
+          "reverify: the older version does not replace the newer one");
+    // A forgery is never cached: each copy is checked and dropped again.
+    const std::uint64_t before_forged = node.signature_checks();
+    deliver(bad_sig, 10);
+    check(node.signature_checks() >= before_forged + 10,
+          "reverify: a forgery is verified on every copy");
+
+    // Stale copies of a backbone record are answered with our newer copy at
+    // most once per interval, not once per copy (field incident 2026-12-06:
+    // every client relaying a stale version triggered a broadcast of ours).
+    const auto bb = tier::crypto::NodeIdentity::generate();
+    const auto make_bb = [&](std::uint64_t inc) {
+      tier::core::PeerInfo r;
+      r.id = tier::crypto::sha256(bb.public_key());
+      const auto& bpk = bb.public_key();
+      std::copy(bpk.begin(), bpk.end(), r.public_key.begin());
+      r.roles = tier::core::role_bit(Role::validator);
+      r.version = std::string(tier::core::version());
+      r.incarnation = inc;
+      r.liveness = Liveness::alive;
+      r.signature =
+          bb.signer().sign(tier::core::membership_signing_payload("review", r));
+      return r;
+    };
+    const auto bb_new = make_bb(3);
+    const auto bb_old = make_bb(2);
+    int bb_sent = 0;
+    relay.on_message([&](tier::net::ConnId, const tier::net::PeerId&,
+                         std::span<const tier::crypto::Byte> payload) {
+      const auto peers = tier::core::decode_membership_message(payload);
+      if (!peers) {
+        return;
+      }
+      for (const auto& p : *peers) {
+        if (p.id == bb_new.id) {
+          ++bb_sent;
+        }
+      }
+    });
+    deliver(bb_new, 1);
+    for (int i = 0; i < 50; ++i) {
+      relay.poll(2);
+      node.poll(2);
+    }
+    check(node.membership().find(bb_new.id).has_value(),
+          "pushback: the backbone record is merged");
+    bb_sent = 0;
+    deliver(bb_old, 50);
+    for (int i = 0; i < 20; ++i) {
+      relay.poll(2);
+      node.poll(2);
+    }
+    check(bb_sent >= 1, "pushback: a stale copy is answered with ours");
+    check(bb_sent <= 3, "pushback: 50 stale copies do not trigger 50 pushbacks");
   }
 
   // Self-record authority across restart (A1 regression). A neighbor relays a

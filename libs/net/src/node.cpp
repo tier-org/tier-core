@@ -134,6 +134,13 @@ constexpr std::size_t kClientFanout = 3;
 // Assumes a node is not partitioned away for longer than this window across a
 // role downgrade; a longer outage falls back to the record going client-local.
 constexpr auto kDemotionGossipWindow = std::chrono::seconds(30);
+// Bound of the verified-signature cache (Node::verify_cached). A record version
+// is ~200 bytes of signed content; a few thousand covers several versions of
+// every peer a node holds, for 32 bytes each.
+constexpr std::size_t kVerifiedCacheSize = 8192;
+// Minimum spacing of pushbacks of our newer copy of a record per id
+// (Node::pushback_due). Anti-entropy resends it every second anyway.
+constexpr auto kPushbackInterval = std::chrono::seconds(1);
 
 // Split a dialable "ip:port" (IPv6 bracketed as "[::1]:443") into host and
 // port. Returns std::nullopt on anything malformed - these strings arrive over
@@ -444,6 +451,13 @@ void Node::poll(int timeout_ms) {
       ++it;
     }
   }
+  for (auto it = pushed_back_at_.begin(); it != pushed_back_at_.end();) {
+    if (now - it->second >= kPushbackInterval) {
+      it = pushed_back_at_.erase(it);
+    } else {
+      ++it;
+    }
+  }
 
   // Dissemination (docs/network.md, Phase 3b). Timely propagation is driven by
   // rumor-push: records changed during this poll (new peers, incarnation bumps,
@@ -451,9 +465,12 @@ void Node::poll(int timeout_ms) {
   // as one small message to every neighbor. Each node forwards a given version
   // once (apply() reports only genuinely newer records), so a change floods the
   // backbone in O(log N) rounds without resending the whole table every tick.
+  // Several versions of one record may have been queued during this poll (a
+  // liveness change, then a refutation); only the newest is worth sending, so
+  // the batch is collapsed to one record per peer first.
   if (!rumor_queue_.empty()) {
-    for (const auto& msg :
-         tier::core::encode_membership_messages(rumor_queue_)) {
+    for (const auto& msg : tier::core::encode_membership_messages(
+             tier::core::latest_per_id(std::move(rumor_queue_)))) {
       endpoint_.broadcast(msg);
     }
     rumor_queue_.clear();
@@ -541,9 +558,9 @@ void Node::merge_message(std::span<const tier::crypto::Byte> payload) {
     // relays membership cannot forge another peer's roles, version, addresses or
     // incarnation, including the receiver's own record. An unverifiable record
     // is dropped, never merged. A record identical in its signed content to
-    // the one we hold was already verified when we merged it, so it is not
-    // checked again (see already_verified).
-    if (!already_verified(peer) && !verify_owner(peer)) {
+    // the one we hold, or to any version verified recently, is not checked
+    // again (see already_verified and verify_cached).
+    if (!already_verified(peer) && !verify_cached(peer)) {
       continue;
     }
     // Our own record is never merged from gossip: a relayed copy (necessarily
@@ -595,7 +612,8 @@ void Node::merge_message(std::span<const tier::crypto::Byte> payload) {
       // silently dropping the stale one and leaving the sender to keep dialing a
       // now-demoted peer as backbone.
       const auto cur = membership_.find(peer.id);
-      if (cur && cur->incarnation > peer.incarnation) {
+      if (cur && cur->incarnation > peer.incarnation &&
+          pushback_due(peer.id, std::chrono::steady_clock::now())) {
         const bool peer_infra = tier::core::is_infrastructure(peer.roles);
         const bool cur_infra = tier::core::is_infrastructure(cur->roles);
         if (peer_infra && !cur_infra) {
@@ -678,7 +696,8 @@ bool Node::already_verified(const tier::core::PeerInfo& p) const {
          tier::core::membership_signing_payload(network_, p);
 }
 
-bool Node::verify_owner(const tier::core::PeerInfo& p) const {
+bool Node::verify_owner(const tier::core::PeerInfo& p,
+                        std::span<const std::uint8_t> payload) const {
   ++signature_checks_;
   // The id must be the hash of the key the record carries, or the key is not
   // the owner's and the signature below would be meaningless.
@@ -687,8 +706,46 @@ bool Node::verify_owner(const tier::core::PeerInfo& p) const {
     return false;
   }
   const tier::crypto::Ed25519Verifier verifier(p.public_key);
-  const auto payload = tier::core::membership_signing_payload(network_, p);
   return verifier.verify(payload, p.signature);
+}
+
+bool Node::verify_cached(const tier::core::PeerInfo& p) {
+  if (p.signature.empty()) {
+    return false;  // unsigned: never trusted
+  }
+  // The payload covers id, key and every owner-signed field; digesting it with
+  // the signature identifies exactly one signed content, so a hit means this
+  // very content passed verify_owner before (id/key binding included).
+  const auto payload = tier::core::membership_signing_payload(network_, p);
+  std::vector<std::uint8_t> keyed(payload.begin(), payload.end());
+  keyed.insert(keyed.end(), p.signature.begin(), p.signature.end());
+  const tier::crypto::Digest256 digest = tier::crypto::sha256(keyed);
+  if (verified_.count(digest) != 0) {
+    return true;
+  }
+  if (!verify_owner(p, payload)) {
+    return false;  // never cached: a forgery is checked (and dropped) each time
+  }
+  verified_.insert(digest);
+  verified_order_.push_back(digest);
+  if (verified_order_.size() > kVerifiedCacheSize) {
+    verified_.erase(verified_order_.front());
+    verified_order_.pop_front();
+  }
+  return true;
+}
+
+bool Node::pushback_due(const tier::core::PeerId& id,
+                        std::chrono::steady_clock::time_point now) {
+  const auto [it, inserted] = pushed_back_at_.try_emplace(id, now);
+  if (inserted) {
+    return true;
+  }
+  if (now - it->second < kPushbackInterval) {
+    return false;
+  }
+  it->second = now;
+  return true;
 }
 
 std::vector<std::string> Node::confirmed_addresses(

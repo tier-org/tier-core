@@ -198,4 +198,14 @@ class Membership {
   std::optional<PeerId> pinned_;
 };
 
+// Collapse a batch of membership records to one per id: the last one for each
+// id wins (in a rumor batch the records are queued in the order they were
+// applied, so the last is the newest), kept at the position of the id's first
+// appearance. Used before sending queued rumors, so a batch never carries more
+// records than there are distinct peers, however many versions of a record
+// were applied during one poll (field incident 2026-12-06: un-collapsed
+// batches grew to ~300 records of ~45 peers under load and fed back into more
+// load on every neighbor).
+[[nodiscard]] std::vector<PeerInfo> latest_per_id(std::vector<PeerInfo> records);
+
 }  // namespace tier::core

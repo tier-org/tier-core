@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <optional>
@@ -288,7 +289,21 @@ class Node {
   // against that key for this network. A record that fails is dropped, not
   // merged, so no peer can forge another's roles, version, addresses or
   // incarnation. Liveness is not signed (it is a third-party SWIM assertion).
-  [[nodiscard]] bool verify_owner(const tier::core::PeerInfo& p) const;
+  [[nodiscard]] bool verify_owner(const tier::core::PeerInfo& p,
+                                  std::span<const std::uint8_t> payload) const;
+  // verify_owner behind a bounded cache of signed contents already found valid
+  // (a digest of the signed payload and the signature). A copy of any record
+  // version verified before - including an older version than the one held, or
+  // one of a peer no longer in the table - is accepted without a new check.
+  // Under churn most gossiped copies are such repeats (field incident
+  // 2026-12-06: stale versions relayed back by every client cost ~7k Ed25519
+  // verifications a second even with already_verified in place).
+  [[nodiscard]] bool verify_cached(const tier::core::PeerInfo& p);
+  // Whether a stale record for `id` may be answered by pushing our newer copy
+  // now: at most once per kPushbackInterval per id, so N neighbors relaying the
+  // same stale version do not trigger N broadcasts of ours.
+  [[nodiscard]] bool pushback_due(const tier::core::PeerId& id,
+                                  std::chrono::steady_clock::time_point now);
   // True when `p` carries exactly the owner-signed content (key, signature and
   // signed fields) of the record we already hold for its id. That record was
   // verified when it was merged, and the only field `p` can still differ in is
@@ -432,6 +447,14 @@ class Node {
   std::chrono::steady_clock::time_point last_full_sync_{};
   // Counted in verify_owner (const), hence mutable.
   mutable std::uint64_t signature_checks_ = 0;
+  // Digests of signed record contents already verified (see verify_cached),
+  // bounded FIFO: the set answers lookups, the deque evicts the oldest.
+  std::set<tier::crypto::Digest256> verified_;
+  std::deque<tier::crypto::Digest256> verified_order_;
+  // Last time a stale record for an id was answered with our newer copy (see
+  // pushback_due); entries older than the interval are pruned each poll.
+  std::map<tier::core::PeerId, std::chrono::steady_clock::time_point>
+      pushed_back_at_;
   // Records changed this poll, flushed as a single rumor message to neighbors at
   // the end of poll() and then cleared.
   std::vector<tier::core::PeerInfo> rumor_queue_;
