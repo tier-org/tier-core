@@ -6,7 +6,11 @@ add_library(tier_codec STATIC
   src/encoder.cpp
   src/decoder.cpp
   src/hash.cpp
-  src/committee.cpp)
+  src/committee.cpp
+  src/coin.cpp
+  src/vote.cpp
+  src/certificate.cpp
+  src/transfer.cpp)
 add_library(tier::codec ALIAS tier_codec)
 
 target_include_directories(tier_codec PUBLIC include)

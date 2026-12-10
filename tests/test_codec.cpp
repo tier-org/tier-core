@@ -9,10 +9,14 @@
 #include <optional>
 #include <vector>
 
+#include "tier/codec/certificate.hpp"
+#include "tier/codec/coin.hpp"
 #include "tier/codec/committee.hpp"
 #include "tier/codec/decoder.hpp"
 #include "tier/codec/encoder.hpp"
 #include "tier/codec/hash.hpp"
+#include "tier/codec/transfer.hpp"
+#include "tier/codec/vote.hpp"
 #include "tier/crypto/hash.hpp"
 
 namespace {
@@ -290,6 +294,246 @@ void test_committee_rejections() {
         "decode rejects zero members");
 }
 
+void test_coin() {
+  tier::crypto::Digest256 source{};
+  source.fill(0x33);
+  const auto id0 = tier::codec::compute_coin_id(source, 0);
+  const auto id0_again = tier::codec::compute_coin_id(source, 0);
+  const auto id1 = tier::codec::compute_coin_id(source, 1);
+  check(id0 == id0_again, "coin_id deterministic");
+  check(id0 != id1, "coin_id depends on output index");
+
+  tier::codec::Owner owner;
+  owner.kind = 1;
+  owner.id.fill(0xAB);
+  tier::codec::Encoder e;
+  tier::codec::encode_owner(e, owner);
+  check(e.size() == 1 + 32, "owner encodes to kind + 32-byte id");
+  tier::codec::Decoder d(e.bytes());
+  const auto got = tier::codec::decode_owner(d);
+  check(got.kind == owner.kind && got.id == owner.id, "owner round-trip");
+  check(throws_codec_error([&] { d.expect_end(); }) == false,
+        "owner fully consumed");
+}
+
+void test_vote() {
+  tier::codec::Vote v;
+  v.member_key.fill(0x01);
+  v.signature.fill(0x02);
+  const auto enc = tier::codec::encode_vote(v);
+  check(enc.size() == 1 + 32 + 64, "vote encodes to version + key + sig");
+  const auto dec = tier::codec::decode_vote(enc);
+  check(dec.has_value(), "vote decodes");
+  if (dec) {
+    check(dec->member_key == v.member_key && dec->signature == v.signature,
+          "vote round-trip");
+  }
+
+  // Unknown version, trailing, truncation.
+  auto bad = enc;
+  bad[0] = 0x02;
+  check(!tier::codec::decode_vote(bad).has_value(), "vote unknown version");
+  auto trailing = enc;
+  trailing.push_back(0x00);
+  check(!tier::codec::decode_vote(trailing).has_value(), "vote trailing byte");
+  const std::vector<tier::codec::Byte> truncated(enc.begin(), enc.end() - 1);
+  check(!tier::codec::decode_vote(truncated).has_value(), "vote truncated");
+
+  // Signing input: tag || 0x00 || network_id || committee_hash || tx_hash.
+  tier::crypto::Digest256 net{}, comm{}, tx{};
+  net.fill(0x11);
+  comm.fill(0x22);
+  tx.fill(0x33);
+  const auto si = tier::codec::vote_signing_input(net, comm, tx);
+  check(si.size() == tier::codec::kVoteDomain.size() + 1 + std::size_t{32} * 3,
+        "vote_signing_input length");
+  bool prefix_ok = si.size() > tier::codec::kVoteDomain.size() &&
+                   si[tier::codec::kVoteDomain.size()] == 0x00;
+  for (std::size_t i = 0; i < tier::codec::kVoteDomain.size(); ++i) {
+    prefix_ok = prefix_ok &&
+                si[i] == static_cast<tier::codec::Byte>(
+                             tier::codec::kVoteDomain[i]);
+  }
+  check(prefix_ok, "vote_signing_input prefix is domain || 0x00");
+}
+
+tier::codec::Certificate sample_certificate() {
+  tier::codec::Certificate c;
+  c.committee_number = 5;
+  c.committee_hash.fill(0x44);
+  c.tx_hash.fill(0x55);
+  c.signer_bitmap = 0b111;  // members 0,1,2
+  tier::codec::Signature s0{}, s1{}, s2{};
+  s0.fill(0x10);
+  s1.fill(0x20);
+  s2.fill(0x30);
+  c.signatures = {s0, s1, s2};
+  return c;
+}
+
+void test_certificate() {
+  const auto c = sample_certificate();
+  const auto enc = tier::codec::encode_certificate(c);
+  const auto dec = tier::codec::decode_certificate(enc);
+  check(dec.has_value(), "certificate decodes");
+  if (dec) {
+    check(dec->committee_number == c.committee_number &&
+              dec->committee_hash == c.committee_hash &&
+              dec->tx_hash == c.tx_hash &&
+              dec->signer_bitmap == c.signer_bitmap &&
+              dec->signatures.size() == 3,
+          "certificate round-trip");
+    check(tier::codec::encode_certificate(*dec) == enc,
+          "certificate re-encode identical");
+  }
+
+  // Unknown version.
+  auto bad_version = enc;
+  bad_version[0] = 0x02;
+  check(!tier::codec::decode_certificate(bad_version).has_value(),
+        "certificate unknown version");
+
+  // Trailing byte.
+  auto trailing = enc;
+  trailing.push_back(0x00);
+  check(!tier::codec::decode_certificate(trailing).has_value(),
+        "certificate trailing byte");
+
+  // Count that disagrees with the bitmap: flip the top bitmap byte to add a set
+  // bit (popcount 4) while sig_count stays 3. The bitmap is the 8 bytes after
+  // format(1) + committee_number(8) + committee_hash(32) + tx_hash(32) = 73.
+  auto inconsistent = enc;
+  inconsistent[73] = 0x01;  // most-significant byte of the u64 bitmap
+  check(!tier::codec::decode_certificate(inconsistent).has_value(),
+        "certificate rejects sig_count != popcount(bitmap)");
+
+  // Encoder refuses a mismatched certificate.
+  tier::codec::Certificate mismatch = c;
+  mismatch.signatures.pop_back();  // 2 sigs, bitmap still popcount 3
+  check(throws_codec_error(
+            [&] { (void)tier::codec::encode_certificate(mismatch); }),
+        "encode rejects count != popcount");
+}
+
+tier::codec::TransferBody sample_transfer() {
+  tier::codec::TransferBody body;
+  body.network_id.fill(0x11);
+  body.committee_hash.fill(0x22);
+
+  tier::codec::InputRef in0;  // genesis input
+  in0.coin_id.fill(0x01);
+  in0.owner_pub.fill(0xA0);
+  in0.source = tier::codec::InputSource::genesis;
+  in0.genesis_index = 3;
+
+  tier::codec::InputRef in1;  // transaction input
+  in1.coin_id.fill(0x02);
+  in1.owner_pub.fill(0xA1);
+  in1.source = tier::codec::InputSource::transaction;
+  in1.parent_tx_hash.fill(0xBB);
+  in1.output_index = 1;
+
+  body.inputs = {in0, in1};
+
+  tier::codec::Output out;
+  out.owner.kind = 1;
+  out.owner.id.fill(0xCC);
+  out.asset_id = 0;
+  out.amount = 1000;
+  body.outputs = {out};
+
+  body.fee = 7;
+  body.memo_hash.fill(0);  // none
+  return body;
+}
+
+bool transfer_equal(const tier::codec::TransferBody& x,
+                    const tier::codec::TransferBody& y) {
+  if (x.network_id != y.network_id || x.committee_hash != y.committee_hash ||
+      x.fee != y.fee || x.memo_hash != y.memo_hash ||
+      x.inputs.size() != y.inputs.size() ||
+      x.outputs.size() != y.outputs.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < x.inputs.size(); ++i) {
+    const auto& a = x.inputs[i];
+    const auto& b = y.inputs[i];
+    if (a.coin_id != b.coin_id || a.owner_pub != b.owner_pub ||
+        a.source != b.source || a.genesis_index != b.genesis_index ||
+        a.parent_tx_hash != b.parent_tx_hash ||
+        a.output_index != b.output_index) {
+      return false;
+    }
+  }
+  for (std::size_t i = 0; i < x.outputs.size(); ++i) {
+    const auto& a = x.outputs[i];
+    const auto& b = y.outputs[i];
+    if (a.owner.kind != b.owner.kind || a.owner.id != b.owner.id ||
+        a.asset_id != b.asset_id || a.amount != b.amount) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void test_transfer() {
+  const auto body = sample_transfer();
+  const auto enc = tier::codec::encode_transfer_body(body);
+  const auto dec = tier::codec::decode_transfer_body(enc);
+  check(dec.has_value(), "transfer body decodes");
+  if (dec) {
+    check(transfer_equal(*dec, body), "transfer body round-trip");
+    check(tier::codec::encode_transfer_body(*dec) == enc,
+          "transfer re-encode identical");
+  }
+
+  // tx_hash deterministic and tag-bound.
+  const auto h1 = tier::codec::transfer_tx_hash(body);
+  const auto manual = tier::codec::tagged_hash(tier::codec::kTransferDomain, enc);
+  check(h1 == manual, "tx_hash == tagged_hash(domain, body)");
+
+  // Unknown version.
+  auto bad_version = enc;
+  bad_version[0] = 0x02;
+  check(!tier::codec::decode_transfer_body(bad_version).has_value(),
+        "transfer unknown version");
+
+  // Trailing byte.
+  auto trailing = enc;
+  trailing.push_back(0x00);
+  check(!tier::codec::decode_transfer_body(trailing).has_value(),
+        "transfer trailing byte");
+
+  // Zero output amount rejected (encode throws, decode nullopt).
+  tier::codec::TransferBody zero_amt = body;
+  zero_amt.outputs[0].amount = 0;
+  check(throws_codec_error(
+            [&] { (void)tier::codec::encode_transfer_body(zero_amt); }),
+        "encode rejects zero output amount");
+
+  // Duplicate input coin_id rejected.
+  tier::codec::TransferBody dup = body;
+  dup.inputs[1].coin_id = dup.inputs[0].coin_id;
+  check(throws_codec_error(
+            [&] { (void)tier::codec::encode_transfer_body(dup); }),
+        "encode rejects duplicate input coin_id");
+
+  // Empty inputs rejected.
+  tier::codec::TransferBody no_in = body;
+  no_in.inputs.clear();
+  check(throws_codec_error(
+            [&] { (void)tier::codec::encode_transfer_body(no_in); }),
+        "encode rejects empty inputs");
+
+  // Unknown input source tag: flip the source byte of the first input. Layout:
+  // format(1)+network(32)+committee(32)+input_count(1) = 66, then
+  // coin_id(32)+owner_pub(32) = 64, so source tag at offset 66+64 = 130.
+  auto bad_tag = enc;
+  bad_tag[130] = 0x09;
+  check(!tier::codec::decode_transfer_body(bad_tag).has_value(),
+        "transfer unknown input source tag");
+}
+
 }  // namespace
 
 int main() {
@@ -300,6 +544,10 @@ int main() {
   test_strict_rejections();
   test_committee_round_trip();
   test_committee_rejections();
+  test_coin();
+  test_vote();
+  test_certificate();
+  test_transfer();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d codec check(s) failed\n", g_failures);
     return 1;
