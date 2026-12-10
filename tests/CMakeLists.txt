@@ -26,6 +26,10 @@ add_executable(test_ledger_store test_ledger_store.cpp)
 target_link_libraries(test_ledger_store PRIVATE tier::ledger tier::crypto tier::options)
 add_test(NAME ledger_store COMMAND test_ledger_store)
 
+add_executable(test_ledger_spend test_ledger_spend.cpp)
+target_link_libraries(test_ledger_spend PRIVATE tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME ledger_spend COMMAND test_ledger_spend)
+
 add_executable(test_sealed test_sealed.cpp)
 target_link_libraries(test_sealed PRIVATE tier::msg tier::crypto tier::core tier::options)
 add_test(NAME sealed COMMAND test_sealed)

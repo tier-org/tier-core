@@ -1,0 +1,263 @@
+#include "tier/ledger/spend.hpp"
+
+#include <cstdint>
+#include <limits>
+#include <map>
+
+#include "tier/codec/coin.hpp"
+#include "tier/codec/decoder.hpp"
+#include "tier/codec/encoder.hpp"
+#include "tier/ledger/quorum.hpp"
+#include "tier/crypto/ed25519.hpp"
+#include "tier/crypto/hash.hpp"
+
+namespace tier::ledger {
+namespace {
+
+using tier::codec::InputRef;
+using tier::codec::InputSource;
+
+// Generous per-sub-object cap for the wrapper decode (a body or certificate is
+// at most a few KiB); guards against a hostile length prefix.
+constexpr std::size_t kMaxBlob = std::size_t{1} << 20;
+
+std::size_t transaction_input_count(const TransferBody& body) {
+  std::size_t n = 0;
+  for (const auto& in : body.inputs) {
+    if (in.source == InputSource::transaction) {
+      ++n;
+    }
+  }
+  return n;
+}
+
+ValidateResult reject(const char* reason) { return ValidateResult{false, reason}; }
+
+// Add v to acc in place, returning false on u64 overflow. Legitimate totals fit
+// in u64 (total supply does, per the decimals/supply policy), so an overflow can
+// only come from adversarial amounts and is treated as invalid.
+[[nodiscard]] bool add_checked(std::uint64_t& acc, std::uint64_t v) {
+  if (acc > std::numeric_limits<std::uint64_t>::max() - v) {
+    return false;
+  }
+  acc += v;
+  return true;
+}
+
+}  // namespace
+
+std::vector<tier::crypto::Byte> encode_transfer(const Transfer& t) {
+  tier::codec::Encoder e;
+  e.bytes_u32(tier::codec::encode_transfer_body(t.body));
+  for (const auto& w : t.witnesses) {
+    e.fixed(w);
+  }
+  for (const auto& p : t.input_proofs) {
+    e.bytes_u32(tier::codec::encode_transfer_body(p.parent));
+    e.bytes_u32(tier::codec::encode_certificate(p.cert));
+  }
+  return e.take();
+}
+
+std::optional<Transfer> decode_transfer(tier::crypto::ByteSpan input) {
+  try {
+    tier::codec::Decoder d(input);
+    const auto body_bytes = d.bytes_u32(kMaxBlob);
+    auto body = tier::codec::decode_transfer_body(body_bytes);
+    if (!body) {
+      return std::nullopt;
+    }
+    Transfer t;
+    t.body = std::move(*body);
+
+    t.witnesses.reserve(t.body.inputs.size());
+    for (std::size_t i = 0; i < t.body.inputs.size(); ++i) {
+      t.witnesses.push_back(d.fixed<tier::crypto::kEd25519SignatureSize>());
+    }
+
+    const std::size_t n_proof = transaction_input_count(t.body);
+    t.input_proofs.reserve(n_proof);
+    for (std::size_t j = 0; j < n_proof; ++j) {
+      const auto parent_bytes = d.bytes_u32(kMaxBlob);
+      auto parent = tier::codec::decode_transfer_body(parent_bytes);
+      if (!parent) {
+        return std::nullopt;
+      }
+      const auto cert_bytes = d.bytes_u32(kMaxBlob);
+      auto cert = tier::codec::decode_certificate(cert_bytes);
+      if (!cert) {
+        return std::nullopt;
+      }
+      t.input_proofs.push_back(InputProof{std::move(*parent), std::move(*cert)});
+    }
+    d.expect_end();
+    return t;
+  } catch (const tier::codec::CodecError&) {
+    return std::nullopt;
+  }
+}
+
+Digest256 transfer_hash(const Transfer& transfer) {
+  return tier::codec::transfer_tx_hash(transfer.body);
+}
+
+std::vector<Digest256> transfer_input_ids(const Transfer& transfer) {
+  std::vector<Digest256> ids;
+  ids.reserve(transfer.body.inputs.size());
+  for (const auto& in : transfer.body.inputs) {
+    ids.push_back(in.coin_id);
+  }
+  return ids;
+}
+
+ValidateResult validate_transfer(const Transfer& transfer,
+                                 const CommitteeSet& committees,
+                                 const GenesisCoins& genesis,
+                                 std::uint32_t fee_asset_id,
+                                 const Digest256& expected_network_id) {
+  const TransferBody& body = transfer.body;
+
+  if (body.network_id != expected_network_id) {
+    return reject("wrong network");
+  }
+  if (transfer.witnesses.size() != body.inputs.size()) {
+    return reject("witness count mismatch");
+  }
+  if (transfer.input_proofs.size() != transaction_input_count(body)) {
+    return reject("input-proof count mismatch");
+  }
+
+  const Digest256 tx_hash = tier::codec::transfer_tx_hash(body);
+
+  std::map<std::uint32_t, std::uint64_t> in_sum;
+  std::map<std::uint32_t, std::uint64_t> out_sum;
+
+  std::size_t proof_idx = 0;
+  for (std::size_t i = 0; i < body.inputs.size(); ++i) {
+    const InputRef& in = body.inputs[i];
+    Output coin;  // the creating output: owner, asset_id, amount
+
+    if (in.source == InputSource::genesis) {
+      auto out = genesis.output(in.genesis_index);
+      if (!out) {
+        return reject("unknown genesis coin");
+      }
+      if (in.coin_id !=
+          tier::codec::compute_coin_id(body.network_id, in.genesis_index)) {
+        return reject("genesis coin_id mismatch");
+      }
+      coin = *out;
+    } else {
+      const InputProof& proof = transfer.input_proofs[proof_idx++];
+      if (tier::codec::transfer_tx_hash(proof.parent) != in.parent_tx_hash) {
+        return reject("parent tx_hash mismatch");
+      }
+      if (proof.cert.tx_hash != in.parent_tx_hash) {
+        return reject("certificate does not cover parent");
+      }
+      const CommitteeVersion* cv =
+          committees.find(proof.cert.committee_number, proof.cert.committee_hash);
+      if (cv == nullptr) {
+        return reject("unknown committee for parent cert");
+      }
+      if (!verify_certificate(proof.cert, *cv)) {
+        return reject("invalid parent certificate");
+      }
+      if (in.output_index >= proof.parent.outputs.size()) {
+        return reject("parent output index out of range");
+      }
+      if (in.coin_id !=
+          tier::codec::compute_coin_id(in.parent_tx_hash, in.output_index)) {
+        return reject("coin_id mismatch");
+      }
+      coin = proof.parent.outputs[in.output_index];
+    }
+
+    // Owner binding + witness. v0 supports only single-key owners (kind 1).
+    if (coin.owner.kind != 1) {
+      return reject("unsupported owner kind");
+    }
+    if (tier::crypto::sha256(in.owner_pub) != coin.owner.id) {
+      return reject("owner key does not match coin owner");
+    }
+    if (!tier::crypto::ed25519_verify_strict(in.owner_pub, tx_hash,
+                                             transfer.witnesses[i])) {
+      return reject("bad owner witness");
+    }
+
+    if (!add_checked(in_sum[coin.asset_id], coin.amount)) {
+      return reject("input amount overflow");
+    }
+  }
+
+  for (const auto& out : body.outputs) {
+    if (!add_checked(out_sum[out.asset_id], out.amount)) {
+      return reject("output amount overflow");
+    }
+  }
+  // The fee is burned/charged in fee_asset_id: it must be covered on the input
+  // side, i.e. counted with the outputs when balancing.
+  if (!add_checked(out_sum[fee_asset_id], body.fee)) {
+    return reject("fee amount overflow");
+  }
+
+  // Per-asset conservation: every asset must balance exactly (no minting, no
+  // burning beyond the fee).
+  for (const auto& [asset, amount] : in_sum) {
+    if (out_sum[asset] != amount) {
+      return reject("conservation violated");
+    }
+  }
+  for (const auto& [asset, amount] : out_sum) {
+    if (in_sum[asset] != amount) {
+      return reject("conservation violated");
+    }
+  }
+
+  return ValidateResult{true, "ok"};
+}
+
+VoteOutcome handle_vote(const Transfer& transfer, CoinStore& store,
+                        const CommitteeSet& committees, const GenesisCoins& genesis,
+                        std::uint32_t fee_asset_id,
+                        const Digest256& expected_network_id,
+                        const tier::crypto::Ed25519Signer& our_signer,
+                        const CommitteeVersion& our_committee) {
+  // The transfer must anchor to the committee this validator votes under.
+  if (transfer.body.committee_hash !=
+      tier::codec::committee_version_hash(our_committee)) {
+    return VoteOutcome{std::nullopt, "wrong committee anchor"};
+  }
+  const auto v = validate_transfer(transfer, committees, genesis, fee_asset_id,
+                                   expected_network_id);
+  if (!v.ok) {
+    return VoteOutcome{std::nullopt, v.reason};
+  }
+  const Digest256 tx = tier::codec::transfer_tx_hash(transfer.body);
+  if (!store.try_lock(transfer_input_ids(transfer), tx)) {
+    return VoteOutcome{std::nullopt, "input locked by a conflicting spend"};
+  }
+  return VoteOutcome{make_vote(our_signer, our_committee, tx), "ok"};
+}
+
+CommitOutcome handle_commit(const Transfer& transfer,
+                            const Certificate& certificate, CoinStore& store,
+                            const CommitteeSet& committees) {
+  const Digest256 tx = tier::codec::transfer_tx_hash(transfer.body);
+  if (certificate.tx_hash != tx) {
+    return CommitOutcome{false, false, "certificate does not match transfer"};
+  }
+  const CommitteeVersion* cv = committees.find(certificate.committee_number,
+                                               certificate.committee_hash);
+  if (cv == nullptr) {
+    return CommitOutcome{false, false, "unknown committee"};
+  }
+  if (!verify_certificate(certificate, *cv)) {
+    return CommitOutcome{false, false, "invalid certificate"};
+  }
+  const auto r = store.commit(transfer_input_ids(transfer), tx);
+  return CommitOutcome{r.committed, r.double_spend,
+                       r.double_spend ? "double spend detected" : "ok"};
+}
+
+}  // namespace tier::ledger
