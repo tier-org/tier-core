@@ -10,6 +10,10 @@ add_executable(test_crypto_primitives test_crypto_primitives.cpp)
 target_link_libraries(test_crypto_primitives PRIVATE tier::crypto tier::options)
 add_test(NAME crypto_primitives COMMAND test_crypto_primitives)
 
+add_executable(test_codec test_codec.cpp)
+target_link_libraries(test_codec PRIVATE tier::codec tier::crypto tier::options)
+add_test(NAME codec COMMAND test_codec)
+
 add_executable(test_sealed test_sealed.cpp)
 target_link_libraries(test_sealed PRIVATE tier::msg tier::crypto tier::core tier::options)
 add_test(NAME sealed COMMAND test_sealed)

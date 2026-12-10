@@ -15,6 +15,13 @@ target_include_directories(fuzz_frame PRIVATE
 target_compile_options(fuzz_frame PRIVATE -fsanitize=fuzzer)
 target_link_options(fuzz_frame PRIVATE -fsanitize=fuzzer)
 
+# Decoder of the canonical object codec (untrusted signed-object bytes). Asserts
+# the one-encoding invariant encode(decode(x)) == x on every accepted input.
+add_executable(fuzz_codec fuzz_codec.cpp)
+target_link_libraries(fuzz_codec PRIVATE tier::codec tier::crypto tier::options)
+target_compile_options(fuzz_codec PRIVATE -fsanitize=fuzzer)
+target_link_options(fuzz_codec PRIVATE -fsanitize=fuzzer)
+
 # Decoder of the membership control message (untrusted peer input).
 add_executable(fuzz_membership fuzz_membership.cpp)
 target_link_libraries(fuzz_membership PRIVATE tier::core tier::options)

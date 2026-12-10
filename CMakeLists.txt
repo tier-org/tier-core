@@ -79,6 +79,7 @@ enable_testing()
 
 add_subdirectory(libs/core)
 add_subdirectory(libs/crypto)
+add_subdirectory(libs/codec)
 add_subdirectory(libs/msg)
 add_subdirectory(libs/app)
 add_subdirectory(libs/net)
