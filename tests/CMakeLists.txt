@@ -10,9 +10,21 @@ add_executable(test_crypto_primitives test_crypto_primitives.cpp)
 target_link_libraries(test_crypto_primitives PRIVATE tier::crypto tier::options)
 add_test(NAME crypto_primitives COMMAND test_crypto_primitives)
 
+add_executable(test_ed25519_strict test_ed25519_strict.cpp)
+target_link_libraries(test_ed25519_strict PRIVATE tier::crypto tier::options)
+add_test(NAME ed25519_strict COMMAND test_ed25519_strict)
+
 add_executable(test_codec test_codec.cpp)
 target_link_libraries(test_codec PRIVATE tier::codec tier::crypto tier::options)
 add_test(NAME codec COMMAND test_codec)
+
+add_executable(test_ledger_quorum test_ledger_quorum.cpp)
+target_link_libraries(test_ledger_quorum PRIVATE tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME ledger_quorum COMMAND test_ledger_quorum)
+
+add_executable(test_ledger_store test_ledger_store.cpp)
+target_link_libraries(test_ledger_store PRIVATE tier::ledger tier::crypto tier::options)
+add_test(NAME ledger_store COMMAND test_ledger_store)
 
 add_executable(test_sealed test_sealed.cpp)
 target_link_libraries(test_sealed PRIVATE tier::msg tier::crypto tier::core tier::options)
