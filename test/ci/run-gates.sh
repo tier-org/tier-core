@@ -46,7 +46,7 @@ record unit "$outcome" "$detail"
 echo '== e2e =='
 outcome="$(gate e2e run-e2e)"
 [ "$outcome" = success ] || failed=1
-record e2e "$outcome" '5 mesh gates'
+record e2e "$outcome" '6 mesh gates'
 
 echo '== fuzz =='
 outcome="$(gate fuzz run-fuzz)"

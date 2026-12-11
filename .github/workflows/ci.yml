@@ -153,6 +153,13 @@ jobs:
           TIER_AGENT_BIN: ${{ github.workspace }}/build/apps/agent/tier-agent
         run: ./test/net/e2e-agent.sh
 
+      - name: E2E payments spend + double-spend gate
+        id: e2e_payments
+        env:
+          TIERD_BIN: ${{ github.workspace }}/build/apps/node/tierd
+          TIERCTL_BIN: ${{ github.workspace }}/build/apps/cli/tierctl
+        run: ./test/net/e2e-payments.sh
+
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
@@ -164,6 +171,7 @@ jobs:
               'multi ${{ steps.e2e_multi.outcome }} -' \
               'allroles ${{ steps.e2e_allroles.outcome }} -' \
               'agent ${{ steps.e2e_agent.outcome }} -' \
+              'payments ${{ steps.e2e_payments.outcome }} -' \
               | bash test/ci/summary-gates.sh
           } >> "$GITHUB_STEP_SUMMARY"
 

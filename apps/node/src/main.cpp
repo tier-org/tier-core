@@ -15,6 +15,8 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <memory>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -27,6 +29,7 @@
 #include "tier/app/frame.hpp"
 #include "tier/app/handler.hpp"
 #include "tier/core/admin.hpp"
+#include "tier/core/genesis_path.hpp"
 #include "tier/core/membership.hpp"
 #include "tier/core/seeds.hpp"
 #include "tier/core/version.hpp"
@@ -35,6 +38,10 @@
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/crypto/primitives.hpp"
+#include "tier/ledger/genesis.hpp"
+#include "tier/ledger/lmdb_coin_store.hpp"
+#include "tier/ledger/payment_wire.hpp"
+#include "tier/ledger/spend.hpp"
 #include "tier/msg/registration.hpp"
 #include "tier/msg/sealed.hpp"
 #include "tier/net/admin_listener.hpp"
@@ -486,6 +493,126 @@ int run_networks() {
   return 0;
 }
 
+// Owned-object payment state a validator node keeps live for the duration of
+// the run: the durable coin store, committee 0 (and the set it resolves), and
+// the genesis coins. The Node vote/commit hooks capture a reference to this, so
+// it must outlive the poll loop.
+struct PaymentState {
+  std::unique_ptr<tier::ledger::LmdbCoinStore> store;
+  std::optional<tier::ledger::VectorCommitteeSet> committees;
+  std::optional<tier::ledger::VectorGenesisCoins> genesis_coins;
+  tier::codec::CommitteeVersion committee0;
+};
+
+// Load the payment layer (if [payments] is set and the validator role is held),
+// open the store, and register the vote/commit hooks on `node`, filling `state`.
+// Returns 0 on success or an intentional skip (wrong role, or no genesis for
+// this network - the node still runs), nonzero on a fatal misconfiguration (a
+// configured genesis that cannot be read/decoded, or a store that will not
+// open).
+int wire_payments(const tier::node::Config& config,
+                  const tier::core::RoleSet& roles, const std::string& network,
+                  const tier::crypto::NodeIdentity& identity,
+                  tier::net::Node& node, PaymentState& state) {
+  if (!config.payments) {
+    return 0;
+  }
+  if (!tier::core::has_role(roles, tier::core::Role::validator)) {
+    std::printf(
+        "payments: [payments] section ignored - the validator role is not "
+        "held\n");
+    return 0;
+  }
+  const auto genesis_path = tier::core::genesis_path_for(network);
+  if (!genesis_path) {
+    // Not an error: this network simply has no genesis yet (public networks,
+    // until the committee bootstrap is baked). The node keeps running.
+    std::printf("payments: no genesis for network %s - payment layer off (set "
+                "TIER_GENESIS for a private/test network)\n",
+                network.c_str());
+    return 0;
+  }
+
+  std::vector<tier::crypto::Byte> raw;
+  {
+    std::ifstream in(*genesis_path, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "payments: cannot open genesis file %s\n",
+                   genesis_path->c_str());
+      return 2;
+    }
+    raw.assign(std::istreambuf_iterator<char>(in),
+               std::istreambuf_iterator<char>());
+  }
+  auto gen = tier::ledger::decode_genesis(raw);
+  if (!gen) {
+    std::fprintf(stderr, "payments: malformed genesis file %s\n",
+                 genesis_path->c_str());
+    return 2;
+  }
+  state.committee0 = gen->committee;
+  try {
+    state.store = tier::ledger::LmdbCoinStore::open(config.payments->store);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "payments: cannot open coin store %s (%s)\n",
+                 config.payments->store.c_str(), e.what());
+    return 2;
+  }
+  {
+    std::vector<tier::codec::CommitteeVersion> versions;
+    versions.push_back(state.committee0);
+    state.committees.emplace(std::move(versions));
+  }
+  state.genesis_coins.emplace(gen->outputs);
+
+  // We can only vote if our node key is a member of committee 0.
+  const auto& our_key = identity.public_key();
+  bool is_member = false;
+  for (const auto& m : state.committee0.members) {
+    if (m.node_key == our_key) {
+      is_member = true;
+      break;
+    }
+  }
+  if (!is_member) {
+    std::printf(
+        "payments: node key not in committee 0 - store open, not voting\n");
+    return 0;
+  }
+
+  const tier::crypto::Digest256 network_id = state.committee0.network_id;
+  node.on_transfer_submit(
+      [&state, &identity, network_id](
+          const tier::core::PeerId& /*from*/,
+          std::span<const tier::crypto::Byte> payload)
+          -> std::optional<std::vector<tier::crypto::Byte>> {
+        const auto transfer = tier::ledger::decode_transfer_submit(payload);
+        if (!transfer) {
+          return std::nullopt;
+        }
+        const tier::ledger::VoteOutcome outcome = tier::ledger::handle_vote(
+            *transfer, *state.store, *state.committees, *state.genesis_coins,
+            /*fee_asset_id=*/0, network_id, identity.signer(), state.committee0);
+        if (!outcome.vote) {
+          return std::nullopt;
+        }
+        return tier::ledger::encode_transfer_vote(*outcome.vote);
+      });
+  node.on_transfer_commit(
+      [&state](const tier::core::PeerId& /*from*/,
+               std::span<const tier::crypto::Byte> payload) {
+        const auto msg = tier::ledger::decode_transfer_commit(payload);
+        if (!msg) {
+          return;
+        }
+        (void)tier::ledger::handle_commit(msg->transfer, msg->cert, *state.store,
+                                          *state.committees);
+      });
+  std::printf("payments: validator active (store=%s, committee 0 members=%zu)\n",
+              config.payments->store.c_str(), state.committee0.members.size());
+  return 0;
+}
+
 // Long-lived participant: gossips membership and logs every peer it learns of.
 int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
              const char* seed_ip, std::uint16_t seed_port, bool has_seed) {
@@ -705,6 +832,17 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
                 join_addresses(peer.addresses).c_str());
     std::fflush(stdout);
   });
+
+  // Owned-object payment layer: if configured, load committee 0 + genesis coins
+  // for this network, open the coin store, and register the validator
+  // vote/commit hooks. The state must outlive the poll loop below (the hooks
+  // capture it). See wire_payments and payments-v0-design.md 4.1.1.
+  PaymentState payments;
+  if (const int rc =
+          wire_payments(*config, roles, network, identity, node, payments);
+      rc != 0) {
+    return rc;
+  }
 
   print_hex("node id:  ", node.peer_id());
   std::printf("listening on [::]:%u\n", static_cast<unsigned>(node.local_port()));

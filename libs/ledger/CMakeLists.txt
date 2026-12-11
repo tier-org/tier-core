@@ -4,9 +4,14 @@
 add_library(tier_ledger STATIC
   src/quorum.cpp
   src/coin_store.cpp
-  src/spend.cpp)
+  src/lmdb_coin_store.cpp
+  src/spend.cpp
+  src/payment_wire.cpp
+  src/genesis.cpp
+  src/payment_client.cpp)
 add_library(tier::ledger ALIAS tier_ledger)
 
 target_include_directories(tier_ledger PUBLIC include)
 target_link_libraries(tier_ledger
-  PUBLIC tier::options tier::codec tier::crypto)
+  PUBLIC tier::options tier::codec tier::crypto
+  PRIVATE tier::lmdb tier::core)

@@ -83,6 +83,38 @@ int main() {
     check(cfg.seeds && cfg.seeds->empty(), "empty array parsed");
   }
 
+  // The [payments] table: the coin-store path (genesis is resolved by network,
+  // not configured here).
+  {
+    const auto cfg = parse_ok(
+        "network = \"testnet\"\n"
+        "roles = [\"validator\"]\n"
+        "[payments]\n"
+        "store = \"/var/lib/tier/coins\"   # LMDB\n");
+    check(cfg.payments.has_value(), "payments table present");
+    check(cfg.payments && cfg.payments->store == "/var/lib/tier/coins",
+          "payments store parsed");
+  }
+
+  // No [payments] table = payments stays unset.
+  {
+    const auto cfg = parse_ok("network = \"testnet\"\n");
+    check(!cfg.payments.has_value(), "payments absent stays unset");
+  }
+
+  // Payment error cases.
+  check(parse_fails("[payments]\nstore = \"a\"\nstore = \"b\"\n"),
+        "duplicate payments key rejected");
+  check(parse_fails("[payments]\ngenesis = \"a\"\n"),
+        "genesis key rejected (resolved by network, not configured)");
+  check(parse_fails("[payments]\nbogus = \"a\"\n"),
+        "unknown payments key rejected");
+  check(parse_fails("[payments]\nstore = \"\"\n"),
+        "empty payments path rejected");
+  check(parse_fails("[payments]\nstore = [\"a\"]\n"),
+        "payments key given array rejected");
+  check(parse_fails("[payments]\n[payments]\n"), "duplicate payments table rejected");
+
   // Error cases, each fails closed with a diagnostic.
   check(parse_fails("bogus = 1\n"), "unknown key rejected");
   check(parse_fails("network\n"), "line without '=' rejected");

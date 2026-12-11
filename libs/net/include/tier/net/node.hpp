@@ -203,6 +203,42 @@ class Node {
   // Invoked whenever a membership entry is newly learned or updated by a merge.
   void on_membership_change(std::function<void(const tier::core::PeerInfo&)> cb);
 
+  // Owned-object payments (see docs-internal/payments-v0-design.md). A node
+  // acting as a payment-committee member registers these; libs/net stays free
+  // of the ledger - all coin logic lives in the callback (apps/node). The
+  // caller decides whether to register based on role/config.
+  //   on_transfer_submit - invoked for a received transfer_submit; returns the
+  //     bytes to send back on the same connection (a serialized transfer_vote),
+  //     or std::nullopt to stay silent (a refused, conflicting, or invalid
+  //     transfer). The node handles the reply; the callback never sees the
+  //     connection.
+  //   on_transfer_commit - invoked for a received transfer_commit to finalize
+  //     the spend. Sends nothing.
+  void on_transfer_submit(
+      std::function<std::optional<std::vector<tier::crypto::Byte>>(
+          const tier::core::PeerId& from,
+          std::span<const tier::crypto::Byte> payload)>
+          cb);
+  void on_transfer_commit(
+      std::function<void(const tier::core::PeerId& from,
+                         std::span<const tier::crypto::Byte> payload)>
+          cb);
+  //   on_transfer_vote - the client side: invoked when a transfer_vote arrives
+  //     (a validator's reply to a submit this node sent). The payload is the
+  //     serialized vote; the ledger lives in the callback, not in libs/net.
+  void on_transfer_vote(
+      std::function<void(const tier::core::PeerId& from,
+                         std::span<const tier::crypto::Byte> payload)>
+          cb);
+
+  // Send pre-encoded control-plane bytes to a connected peer (the client uses
+  // this to push a transfer_submit or transfer_commit; the bytes are opaque to
+  // libs/net). Returns false if there is no live connection to `peer` - the
+  // caller must have connected first. Not for sealed user/device messages
+  // (use send_message / send_as_user).
+  [[nodiscard]] bool send_control(const tier::core::PeerId& peer,
+                                  std::span<const tier::crypto::Byte> bytes);
+
   // Witness role: start probing every backbone node's addresses each poll (see
   // WitnessProber). Whether this node may do so (allowlist, config) is the
   // caller's decision - see tier::core::witness_activation. Calling it again
@@ -413,6 +449,15 @@ class Node {
   // handler serves both the forwarding hop and the terminal delivery.
   void handle_relay_data(const tier::core::PeerId& from,
                          std::span<const tier::crypto::Byte> payload);
+  // Payments validator side: run the registered submit callback and, if it
+  // returns a vote, send it back on `conn`; run the commit callback. Both are
+  // no-ops when the corresponding callback is not registered.
+  void handle_transfer_submit(ConnId conn, const tier::core::PeerId& from,
+                              std::span<const tier::crypto::Byte> payload);
+  void handle_transfer_vote(const tier::core::PeerId& from,
+                            std::span<const tier::crypto::Byte> payload);
+  void handle_transfer_commit(const tier::core::PeerId& from,
+                              std::span<const tier::crypto::Byte> payload);
   // Seal `plaintext` to `to` and send it through a responsible communicator as a
   // relay frame, used when a direct connection and a hole punch both failed.
   // Best-effort: returns whether a relay frame was handed to a communicator.
@@ -577,6 +622,17 @@ class Node {
   // Decrypted messages received and not yet drained by take_inbox().
   std::vector<ReceivedMessage> inbox_;
   std::function<void(const ReceivedMessage&)> on_message_received_;
+  // Payments validator callbacks (owned-object layer); unset on a non-validator.
+  std::function<std::optional<std::vector<tier::crypto::Byte>>(
+      const tier::core::PeerId&, std::span<const tier::crypto::Byte>)>
+      on_transfer_submit_;
+  std::function<void(const tier::core::PeerId&,
+                     std::span<const tier::crypto::Byte>)>
+      on_transfer_commit_;
+  // Client side: a validator's vote reply to a transfer_submit we sent.
+  std::function<void(const tier::core::PeerId&,
+                     std::span<const tier::crypto::Byte>)>
+      on_transfer_vote_;
   // Per reporting peer, the set of addresses it has observed us at
   // (observed_addr). A peer that has connected to us over both IPv4 and IPv6
   // reports each, so this accumulates rather than overwrites.

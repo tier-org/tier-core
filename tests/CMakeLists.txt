@@ -30,6 +30,26 @@ add_executable(test_ledger_spend test_ledger_spend.cpp)
 target_link_libraries(test_ledger_spend PRIVATE tier::ledger tier::codec tier::crypto tier::options)
 add_test(NAME ledger_spend COMMAND test_ledger_spend)
 
+add_executable(test_ledger_lmdb test_ledger_lmdb.cpp)
+target_link_libraries(test_ledger_lmdb PRIVATE tier::ledger tier::crypto tier::options)
+add_test(NAME ledger_lmdb COMMAND test_ledger_lmdb)
+
+add_executable(test_ledger_integration test_ledger_integration.cpp)
+target_link_libraries(test_ledger_integration PRIVATE tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME ledger_integration COMMAND test_ledger_integration)
+
+add_executable(test_ledger_payment_wire test_ledger_payment_wire.cpp)
+target_link_libraries(test_ledger_payment_wire PRIVATE tier::ledger tier::codec tier::crypto tier::core tier::options)
+add_test(NAME ledger_payment_wire COMMAND test_ledger_payment_wire)
+
+add_executable(test_ledger_genesis test_ledger_genesis.cpp)
+target_link_libraries(test_ledger_genesis PRIVATE tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME ledger_genesis COMMAND test_ledger_genesis)
+
+add_executable(test_ledger_payment_client test_ledger_payment_client.cpp)
+target_link_libraries(test_ledger_payment_client PRIVATE tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME ledger_payment_client COMMAND test_ledger_payment_client)
+
 add_executable(test_sealed test_sealed.cpp)
 target_link_libraries(test_sealed PRIVATE tier::msg tier::crypto tier::core tier::options)
 add_test(NAME sealed COMMAND test_sealed)

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -15,8 +16,11 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <random>
 #include <string>
@@ -24,10 +28,21 @@
 #include <vector>
 
 #include "tier/app/frame.hpp"
+#include "tier/codec/hash.hpp"
 #include "tier/core/admin.hpp"
+#include "tier/core/genesis_path.hpp"
 #include "tier/core/membership.hpp"
+#include "tier/core/seeds.hpp"
 #include "tier/core/version.hpp"
+#include "tier/crypto/hash.hpp"
+#include "tier/crypto/identity.hpp"
+#include "tier/ledger/genesis.hpp"
+#include "tier/ledger/payment_client.hpp"
+#include "tier/ledger/payment_wire.hpp"
+#include "tier/ledger/quorum.hpp"
+#include "tier/ledger/spend.hpp"
 #include "tier/msg/registration.hpp"
+#include "tier/net/node.hpp"
 
 namespace {
 
@@ -770,6 +785,452 @@ int cmd_validator_verify(const std::vector<std::string_view>& args) {
   return failures == 0 ? 0 : 1;
 }
 
+// ---- pay: build a transfer, gather votes into a certificate, commit ----
+
+int usage();  // defined below; cmd_pay reports it on a bad invocation
+
+std::optional<std::array<tier::crypto::Byte, 32>> parse_hex32(std::string_view s) {
+  if (s.size() != 64) {
+    return std::nullopt;
+  }
+  const auto nib = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  std::array<tier::crypto::Byte, 32> out{};
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    const int hi = nib(s[2 * i]);
+    const int lo = nib(s[2 * i + 1]);
+    if (hi < 0 || lo < 0) {
+      return std::nullopt;
+    }
+    out[i] = static_cast<tier::crypto::Byte>((hi << 4) | lo);
+  }
+  return out;
+}
+
+std::optional<std::uint64_t> parse_u64(std::string_view s) {
+  if (s.empty() || s.size() > 20) {
+    return std::nullopt;
+  }
+  std::uint64_t v = 0;
+  for (const char c : s) {
+    if (c < '0' || c > '9') {
+      return std::nullopt;
+    }
+    const std::uint64_t d = static_cast<std::uint64_t>(c - '0');
+    if (v > (std::numeric_limits<std::uint64_t>::max() - d) / 10) {
+      return std::nullopt;  // overflow
+    }
+    v = v * 10 + d;
+  }
+  return v;
+}
+
+// Split "host:port", stripping [..] around an IPv6 literal. Port is 1..65535.
+std::optional<std::pair<std::string, std::uint16_t>> parse_ip_port(
+    std::string_view s) {
+  const std::size_t colon = s.rfind(':');
+  if (colon == std::string_view::npos || colon + 1 >= s.size()) {
+    return std::nullopt;
+  }
+  std::string_view host = s.substr(0, colon);
+  const std::string_view port_str = s.substr(colon + 1);
+  if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+    host = host.substr(1, host.size() - 2);
+  }
+  const auto port = parse_u64(port_str);
+  if (host.empty() || !port || *port == 0 || *port > 65535) {
+    return std::nullopt;
+  }
+  return std::make_pair(std::string(host), static_cast<std::uint16_t>(*port));
+}
+
+// tierctl pay --key <seed> --coin <genesis-index> --to <pubkey-hex>
+//             --amount <n> [--fee <n>] --validator <ip:port> [--validator ...]
+// The genesis (committee 0 + coins) is resolved by network, not passed in.
+int cmd_pay(const std::vector<std::string_view>& args) {
+  std::string key_file;
+  std::string to_hex;
+  std::vector<std::string> validators;
+  std::optional<std::uint64_t> amount;
+  std::uint64_t fee = 0;
+  std::optional<std::uint64_t> coin_index;
+
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const auto need = [&](std::string_view& dst) -> bool {
+      if (i + 1 >= args.size()) {
+        return false;
+      }
+      dst = args[++i];
+      return true;
+    };
+    std::string_view v;
+    if (args[i] == "--key") {
+      if (!need(v)) return usage();
+      key_file = std::string(v);
+    } else if (args[i] == "--to") {
+      if (!need(v)) return usage();
+      to_hex = std::string(v);
+    } else if (args[i] == "--validator") {
+      if (!need(v)) return usage();
+      validators.emplace_back(v);
+    } else if (args[i] == "--amount") {
+      if (!need(v)) return usage();
+      amount = parse_u64(v);
+      if (!amount) { std::fputs("pay: bad --amount\n", stderr); return 2; }
+    } else if (args[i] == "--fee") {
+      if (!need(v)) return usage();
+      const auto f = parse_u64(v);
+      if (!f) { std::fputs("pay: bad --fee\n", stderr); return 2; }
+      fee = *f;
+    } else if (args[i] == "--coin") {
+      if (!need(v)) return usage();
+      coin_index = parse_u64(v);
+      if (!coin_index || *coin_index > 0xFFFF) {
+        std::fputs("pay: bad --coin (genesis index 0..65535)\n", stderr);
+        return 2;
+      }
+    } else {
+      return usage();
+    }
+  }
+  if (key_file.empty() || to_hex.empty() || !amount || !coin_index ||
+      validators.empty()) {
+    return usage();
+  }
+
+  const std::string network = [] {
+    const char* const env = std::getenv("TIER_NETWORK");
+    return (env != nullptr && *env != '\0')
+               ? std::string(env)
+               : std::string(tier::core::kDefaultNetwork);
+  }();
+
+  const auto genesis_path = tier::core::genesis_path_for(network);
+  if (!genesis_path) {
+    std::fprintf(stderr,
+                 "pay: no genesis for network %s (set TIER_GENESIS)\n",
+                 network.c_str());
+    return 2;
+  }
+  std::vector<tier::crypto::Byte> raw;
+  {
+    std::ifstream in(*genesis_path, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "pay: cannot open genesis %s\n",
+                   genesis_path->c_str());
+      return 2;
+    }
+    raw.assign(std::istreambuf_iterator<char>(in),
+               std::istreambuf_iterator<char>());
+  }
+  const auto gen = tier::ledger::decode_genesis(raw);
+  if (!gen) {
+    std::fprintf(stderr, "pay: malformed genesis %s\n", genesis_path->c_str());
+    return 2;
+  }
+  if (*coin_index >= gen->outputs.size()) {
+    std::fprintf(stderr, "pay: coin index %llu out of range (%zu genesis coins)\n",
+                 static_cast<unsigned long long>(*coin_index),
+                 gen->outputs.size());
+    return 2;
+  }
+  const tier::codec::Output coin = gen->outputs[*coin_index];
+
+  // The owner key (the coin's owner) from a 32-byte seed file.
+  std::vector<tier::crypto::Byte> seed_bytes;
+  {
+    std::ifstream in(key_file, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "pay: cannot open key file %s\n", key_file.c_str());
+      return 2;
+    }
+    seed_bytes.assign(std::istreambuf_iterator<char>(in),
+                      std::istreambuf_iterator<char>());
+  }
+  if (seed_bytes.size() != tier::crypto::kEd25519SeedSize) {
+    std::fprintf(stderr, "pay: key file must be a %zu-byte Ed25519 seed\n",
+                 static_cast<std::size_t>(tier::crypto::kEd25519SeedSize));
+    return 2;
+  }
+  tier::crypto::NodeIdentity owner = tier::crypto::NodeIdentity::from_seed(
+      tier::crypto::ByteSpan(seed_bytes.data(), seed_bytes.size()));
+
+  const auto to_pub = parse_hex32(to_hex);
+  if (!to_pub) {
+    std::fputs("pay: --to must be a 64-hex Ed25519 public key\n", stderr);
+    return 2;
+  }
+  const tier::ledger::Owner recipient{
+      1, tier::crypto::sha256(
+             tier::crypto::ByteSpan(to_pub->data(), to_pub->size()))};
+
+  const auto transfer = tier::ledger::build_genesis_spend(
+      gen->committee, owner.signer(), static_cast<std::uint16_t>(*coin_index),
+      coin, recipient, *amount, fee);
+  if (!transfer) {
+    std::fputs("pay: cannot build transfer (check that the key owns the coin "
+               "and amount+fee <= coin value)\n",
+               stderr);
+    return 2;
+  }
+  const tier::crypto::Digest256 tx_hash = tier::ledger::transfer_hash(*transfer);
+  const auto submit = tier::ledger::encode_transfer_submit(*transfer);
+
+  // Bring up an ephemeral client node (the transport identity is unrelated to
+  // the coin owner; the spend is authorized by the owner witness in the body).
+  tier::net::Node node(tier::crypto::NodeIdentity::generate(),
+                       tier::core::role_bit(tier::core::Role::client), "::", 0,
+                       {}, network, {});
+  std::vector<tier::codec::Vote> votes;
+  node.on_transfer_vote(
+      [&votes](const tier::core::PeerId& /*from*/,
+               std::span<const tier::crypto::Byte> payload) {
+        if (auto vote = tier::ledger::decode_transfer_vote(payload)) {
+          votes.push_back(*vote);
+        }
+      });
+
+  for (const auto& addr : validators) {
+    const auto hp = parse_ip_port(addr);
+    if (!hp) {
+      std::fprintf(stderr, "pay: bad --validator address %s\n", addr.c_str());
+      return 2;
+    }
+    node.connect(hp->first, hp->second);
+  }
+
+  // Submit to each validator as it connects, gather votes, and assemble a
+  // certificate as soon as quorum is reached, or give up after the deadline.
+  std::set<tier::core::PeerId> submitted_to;
+  std::optional<tier::codec::Certificate> cert;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    node.poll(100);
+    for (const auto& p : node.connected_peers()) {
+      if (submitted_to.insert(p).second) {
+        (void)node.send_control(p, submit);
+      }
+    }
+    if (!submitted_to.empty()) {
+      if (auto c = tier::ledger::assemble_certificate(votes, gen->committee,
+                                                      tx_hash)) {
+        cert = std::move(c);
+        break;
+      }
+    }
+  }
+
+  if (!cert) {
+    std::fprintf(stderr,
+                 "pay: no quorum - %zu vote(s) from %zu connected validator(s)\n",
+                 votes.size(), submitted_to.size());
+    return 1;
+  }
+
+  // Commit: hand the certificate to every validator we reached.
+  const auto commit = tier::ledger::encode_transfer_commit(*transfer, *cert);
+  for (const auto& p : node.connected_peers()) {
+    (void)node.send_control(p, commit);
+  }
+  const auto flush_until =
+      std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (std::chrono::steady_clock::now() < flush_until) {
+    node.poll(100);
+  }
+
+  std::fputs("committed tx ", stdout);
+  for (const auto b : tx_hash) {
+    std::printf("%02x", static_cast<unsigned>(b));
+  }
+  std::printf("\n  %zu vote(s), %zu validator(s)\n", votes.size(),
+              submitted_to.size());
+  return 0;
+}
+
+// tierctl keygen <seed-out>
+// Generate a fresh Ed25519 identity, write its 32-byte seed to <seed-out>
+// (mode 0600), and print the 64-hex public key on stdout. The public key is
+// what a committee-member entry (gen-genesis --validator) and a payee address
+// (pay --to) use; the seed file is what a validator loads as its node identity
+// and what `pay --key` spends with. Offline: touches no tierd and no network.
+int cmd_keygen(const std::vector<std::string_view>& args) {
+  if (args.size() != 1) {
+    return usage();
+  }
+  const std::string out_path(args[0]);
+  const auto identity = tier::crypto::NodeIdentity::generate();
+  const auto& seed = identity.seed();
+  {
+    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      std::fprintf(stderr, "keygen: cannot write %s\n", out_path.c_str());
+      return 2;
+    }
+    out.write(reinterpret_cast<const char*>(seed.data()),
+              static_cast<std::streamsize>(seed.size()));
+    if (!out) {
+      std::fprintf(stderr, "keygen: write failed %s\n", out_path.c_str());
+      return 2;
+    }
+  }
+  std::error_code ec;
+  std::filesystem::permissions(
+      out_path,
+      std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+      std::filesystem::perm_options::replace, ec);
+
+  const auto& pub = identity.public_key();
+  for (const auto b : pub) {
+    std::printf("%02x", static_cast<unsigned>(b));
+  }
+  std::printf("\n");
+  return 0;
+}
+
+// tierctl gen-genesis --out <file> [--network <name>]
+//     --validator <pubkey-hex> [--validator ...]
+//     --coin <owner-pubkey-hex>:<amount> [--coin ...]
+// Build the per-network bootstrap file offline: committee version 0 (one member
+// per --validator, equal weight 1) plus the genesis coins (one asset-0 Output
+// per --coin, owned by sha256(owner-pubkey)). The network_id is derived from the
+// network name, so tierd/tierctl must run with the same TIER_NETWORK for coin
+// ids and vote inputs to match. Touches no tierd and no network.
+int cmd_gen_genesis(const std::vector<std::string_view>& args) {
+  std::string out_path;
+  std::string network(tier::core::kDefaultNetwork);
+  std::vector<std::string_view> validator_hex;
+  std::vector<std::string_view> coin_specs;
+
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const auto need = [&](std::string_view& dst) -> bool {
+      if (i + 1 >= args.size()) {
+        return false;
+      }
+      dst = args[++i];
+      return true;
+    };
+    std::string_view v;
+    if (args[i] == "--out") {
+      if (!need(v)) return usage();
+      out_path = std::string(v);
+    } else if (args[i] == "--network") {
+      if (!need(v)) return usage();
+      network = std::string(v);
+    } else if (args[i] == "--validator") {
+      if (!need(v)) return usage();
+      validator_hex.push_back(v);
+    } else if (args[i] == "--coin") {
+      if (!need(v)) return usage();
+      coin_specs.push_back(v);
+    } else {
+      return usage();
+    }
+  }
+  if (out_path.empty() || validator_hex.empty() || coin_specs.empty()) {
+    return usage();
+  }
+
+  tier::codec::CommitteeVersion committee;
+  committee.network_id = tier::codec::tagged_hash(
+      "tier-network-v1",
+      tier::crypto::ByteSpan(
+          reinterpret_cast<const tier::crypto::Byte*>(network.data()),
+          network.size()));
+  committee.number = 0;
+  committee.prev_hash = {};
+  for (const auto& h : validator_hex) {
+    const auto pub = parse_hex32(h);
+    if (!pub) {
+      std::fprintf(stderr, "gen-genesis: bad --validator key %.*s\n",
+                   static_cast<int>(h.size()), h.data());
+      return 2;
+    }
+    tier::codec::CommitteeMember member;
+    member.node_key = *pub;
+    member.weight = 1;
+    committee.members.push_back(member);
+  }
+  // encode_committee_version requires members strictly ascending by node_key.
+  std::sort(committee.members.begin(), committee.members.end(),
+            [](const tier::codec::CommitteeMember& a,
+               const tier::codec::CommitteeMember& b) {
+              return a.node_key < b.node_key;
+            });
+  for (std::size_t i = 1; i < committee.members.size(); ++i) {
+    if (committee.members[i].node_key == committee.members[i - 1].node_key) {
+      std::fputs("gen-genesis: duplicate --validator key\n", stderr);
+      return 2;
+    }
+  }
+
+  std::vector<tier::codec::Output> outputs;
+  for (const auto& spec : coin_specs) {
+    const std::size_t colon = spec.rfind(':');
+    if (colon == std::string_view::npos) {
+      std::fputs("gen-genesis: --coin must be <owner-pubkey-hex>:<amount>\n",
+                 stderr);
+      return 2;
+    }
+    const auto pub = parse_hex32(spec.substr(0, colon));
+    const auto amount = parse_u64(spec.substr(colon + 1));
+    if (!pub || !amount || *amount == 0) {
+      std::fputs(
+          "gen-genesis: bad --coin (need 64-hex owner key and amount > 0)\n",
+          stderr);
+      return 2;
+    }
+    tier::codec::Output out;
+    out.owner = tier::codec::Owner{
+        1,
+        tier::crypto::sha256(tier::crypto::ByteSpan(pub->data(), pub->size()))};
+    out.asset_id = 0;
+    out.amount = *amount;
+    outputs.push_back(out);
+  }
+  if (outputs.size() > tier::ledger::kMaxGenesisOutputs) {
+    std::fputs("gen-genesis: too many coins\n", stderr);
+    return 2;
+  }
+
+  std::vector<tier::crypto::Byte> encoded;
+  try {
+    encoded = tier::ledger::encode_genesis(
+        tier::ledger::GenesisFile{committee, outputs});
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "gen-genesis: cannot encode (%s)\n", e.what());
+    return 2;
+  }
+  {
+    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      std::fprintf(stderr, "gen-genesis: cannot write %s\n", out_path.c_str());
+      return 2;
+    }
+    out.write(reinterpret_cast<const char*>(encoded.data()),
+              static_cast<std::streamsize>(encoded.size()));
+    if (!out) {
+      std::fprintf(stderr, "gen-genesis: write failed %s\n", out_path.c_str());
+      return 2;
+    }
+  }
+
+  const auto hash = tier::codec::committee_version_hash(committee);
+  std::printf("wrote genesis %s\n  network=%s members=%zu coins=%zu\n"
+              "  committee-hash=",
+              out_path.c_str(), network.c_str(), committee.members.size(),
+              outputs.size());
+  for (const auto b : hash) {
+    std::printf("%02x", static_cast<unsigned>(b));
+  }
+  std::printf("\n");
+  return 0;
+}
+
 int usage() {
   std::fputs(
       "usage: tierctl [--sock <path>] <command>\n"
@@ -798,6 +1259,20 @@ int usage() {
       "  validator-verify <path>... check registry files (or directories of "
       "them);\n"
       "                             works offline, no tierd needed\n"
+      "  pay --key <seed> --coin <genesis-index> --to <pubkey-hex>\n"
+      "      --amount <n> [--fee <n>] --validator <ip:port> [--validator ...]\n"
+      "                             spend a genesis coin: build, gather votes, "
+      "commit\n"
+      "                             (network from TIER_NETWORK; genesis via "
+      "TIER_GENESIS)\n"
+      "  keygen <seed-out>          write a fresh 32-byte Ed25519 seed (0600) "
+      "and\n"
+      "                             print its 64-hex public key (offline)\n"
+      "  gen-genesis --out <file> [--network <name>]\n"
+      "      --validator <pubkey-hex> [--validator ...]\n"
+      "      --coin <owner-pubkey-hex>:<amount> [--coin ...]\n"
+      "                             build a bootstrap file (committee 0 + coins) "
+      "offline\n"
       "\n"
       "The socket defaults to " "/run/tierd/tierd.sock"
       ", or $TIER_ADMIN_SOCK.\n",
@@ -847,6 +1322,18 @@ int main(int argc, char** argv) {
       return usage();
     }
     return cmd_validator_verify(
+        std::vector<std::string_view>(positional.begin() + 1, positional.end()));
+  }
+  if (command == "pay") {
+    return cmd_pay(
+        std::vector<std::string_view>(positional.begin() + 1, positional.end()));
+  }
+  if (command == "keygen") {
+    return cmd_keygen(
+        std::vector<std::string_view>(positional.begin() + 1, positional.end()));
+  }
+  if (command == "gen-genesis") {
+    return cmd_gen_genesis(
         std::vector<std::string_view>(positional.begin() + 1, positional.end()));
   }
   if (command == "peers") {

@@ -300,6 +300,18 @@ Node::Node(tier::crypto::NodeIdentity identity, tier::core::RoleSet roles,
       handle_relay_data(from, payload);
       return;
     }
+    if (ctype == tier::core::ControlType::transfer_submit) {
+      handle_transfer_submit(conn, from, payload);
+      return;
+    }
+    if (ctype == tier::core::ControlType::transfer_vote) {
+      handle_transfer_vote(from, payload);
+      return;
+    }
+    if (ctype == tier::core::ControlType::transfer_commit) {
+      handle_transfer_commit(from, payload);
+      return;
+    }
     if (fd_.handle(std::chrono::steady_clock::now(), from, payload)) {
       return;  // consumed as a SWIM probe message
     }
@@ -1412,6 +1424,42 @@ void Node::handle_relay_data(const tier::core::PeerId& from,
   endpoint_.send(conn->second, payload);
 }
 
+void Node::handle_transfer_submit(ConnId conn, const tier::core::PeerId& from,
+                                  std::span<const tier::crypto::Byte> payload) {
+  if (!on_transfer_submit_) {
+    return;  // not a payment-committee member
+  }
+  // The callback (apps/node) validates, locks, and produces the vote; we send
+  // its reply back on the same connection. No reply means it refused.
+  if (auto reply = on_transfer_submit_(from, payload)) {
+    endpoint_.send(conn, *reply);
+  }
+}
+
+void Node::handle_transfer_vote(const tier::core::PeerId& from,
+                                std::span<const tier::crypto::Byte> payload) {
+  if (on_transfer_vote_) {
+    on_transfer_vote_(from, payload);
+  }
+}
+
+void Node::handle_transfer_commit(const tier::core::PeerId& from,
+                                  std::span<const tier::crypto::Byte> payload) {
+  if (on_transfer_commit_) {
+    on_transfer_commit_(from, payload);
+  }
+}
+
+bool Node::send_control(const tier::core::PeerId& peer,
+                        std::span<const tier::crypto::Byte> bytes) {
+  const auto it = conn_by_peer_.find(peer);
+  if (it == conn_by_peer_.end()) {
+    return false;  // not connected - the caller must connect first
+  }
+  endpoint_.send(it->second, bytes);
+  return true;
+}
+
 bool Node::relay_sealed(const tier::core::PeerId& to, tier::msg::Suite suite,
                         std::span<const tier::crypto::Byte> plaintext) {
   const auto keys = peer_enc_keys_.find(to);
@@ -1892,6 +1940,27 @@ std::vector<Node::ReceivedMessage> Node::take_inbox() {
 
 void Node::on_message_received(std::function<void(const ReceivedMessage&)> cb) {
   on_message_received_ = std::move(cb);
+}
+
+void Node::on_transfer_submit(
+    std::function<std::optional<std::vector<tier::crypto::Byte>>(
+        const tier::core::PeerId&, std::span<const tier::crypto::Byte>)>
+        cb) {
+  on_transfer_submit_ = std::move(cb);
+}
+
+void Node::on_transfer_commit(
+    std::function<void(const tier::core::PeerId&,
+                       std::span<const tier::crypto::Byte>)>
+        cb) {
+  on_transfer_commit_ = std::move(cb);
+}
+
+void Node::on_transfer_vote(
+    std::function<void(const tier::core::PeerId&,
+                       std::span<const tier::crypto::Byte>)>
+        cb) {
+  on_transfer_vote_ = std::move(cb);
 }
 
 std::optional<std::string> Node::select_dial_candidate(

@@ -71,6 +71,17 @@ enum class ControlType : std::uint8_t {
   // (authenticity is the inner end-to-end signature). Payload codec in tier::msg,
   // tag here. See docs/network.md, M-NAT.
   relay_data = 17,
+  // Owned-object payments (see docs-internal/payments-v0-design.md). Payload
+  // codec lives in tier::ledger; only the type tags are here, like enc_keys.
+  //   transfer_submit - client -> validator: a Transfer (body + owner witnesses
+  //                     + input existence proofs) offered for a vote.
+  //   transfer_vote   - validator -> client: the validator's signed Vote over
+  //                     the transfer's tx hash (absent if it refused).
+  //   transfer_commit - client -> validator: the Transfer plus a quorum
+  //                     Certificate, finalizing the spend.
+  transfer_submit = 18,
+  transfer_vote = 19,
+  transfer_commit = 20,
 };
 
 // Peek the control type of a received message without decoding it. Returns

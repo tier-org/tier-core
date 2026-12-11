@@ -74,6 +74,7 @@ include(cmake/Sanitizers.cmake)
 # third-party code.
 include(cmake/Openssl.cmake)
 include(cmake/Ngtcp2.cmake)
+include(cmake/Lmdb.cmake)
 
 enable_testing()
 

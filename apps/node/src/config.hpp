@@ -24,10 +24,15 @@
 //   listen = "::"                  # HTTP status bind address
 //   port = 7776                    # HTTP status port
 //
-// Top-level keys must come before the first table header, as in TOML. The only
-// table is [witness]; its presence is what enables the witness (see
-// tier::core::witness_activation), so an empty [witness] section enables it
-// with the defaults below.
+//   [payments]                     # the owned-object payment layer
+//   store = "/var/lib/tier/coins"  # durable coin store (LMDB) path
+//
+// Top-level keys must come before the first table header, as in TOML. The
+// tables are [witness] and [payments]. The presence of [witness] enables the
+// witness (see tier::core::witness_activation), so an empty [witness] section
+// enables it with the defaults above. [payments] declares the payment layer; it
+// still needs the validator role, a `store` path, and a genesis for the network
+// (resolved by tier::core::genesis_path_for), all checked at wiring time.
 //
 // `preset` and `roles` are two ways to express the same setting; if both are
 // given the preset wins (see tier::node::resolve_role_set).
@@ -48,6 +53,16 @@ struct WitnessConfig {
   std::uint16_t port = 7776;
 };
 
+// The [payments] table. Present = this node runs the owned-object payment layer
+// (it still needs the validator role and to be a member of committee 0). `store`
+// is the durable coin store path (LMDB) - a per-node operational path. The
+// bootstrap file (committee 0 + genesis coins) is NOT configured here: it is a
+// per-network artifact resolved by network name (tier::core::genesis_path_for,
+// TIER_GENESIS override), exactly like seeds.
+struct PaymentsConfig {
+  std::string store;  // LMDB coin-store path
+};
+
 struct Config {
   std::optional<std::string> network;
   std::optional<std::string> preset;
@@ -55,6 +70,7 @@ struct Config {
   std::optional<std::vector<std::string>> seeds;
   std::optional<std::string> version_range;
   std::optional<WitnessConfig> witness;
+  std::optional<PaymentsConfig> payments;
 };
 
 namespace detail {
@@ -174,6 +190,7 @@ inline std::optional<Config> parse_config(std::string_view text,
   std::string table;
   bool witness_listen_set = false;
   bool witness_port_set = false;
+  bool payments_store_set = false;
   const auto fail = [&](const std::string& msg) -> std::optional<Config> {
     error = "line " + std::to_string(line_no) + ": " + msg;
     return std::nullopt;
@@ -197,13 +214,18 @@ inline std::optional<Config> parse_config(std::string_view text,
         return fail("malformed table header");
       }
       const std::string name(detail::trim(header.substr(1, header.size() - 2)));
-      if (name != "witness") {
+      if (name != "witness" && name != "payments") {
         return fail("unknown table [" + name + "]");
       }
-      if (cfg.witness.has_value()) {
+      if ((name == "witness" && cfg.witness.has_value()) ||
+          (name == "payments" && cfg.payments.has_value())) {
         return fail("duplicate table [" + name + "]");
       }
-      cfg.witness = WitnessConfig{};
+      if (name == "witness") {
+        cfg.witness = WitnessConfig{};
+      } else {
+        cfg.payments = PaymentsConfig{};
+      }
       table = name;
       continue;
     }
@@ -292,6 +314,30 @@ inline std::optional<Config> parse_config(std::string_view text,
         witness_port_set = true;
       } else {
         return fail("unknown key '" + std::string(key) + "' in [witness]");
+      }
+      continue;
+    }
+
+    if (table == "payments") {
+      if (is_array) {
+        return fail("key '" + std::string(key) + "' expects a scalar");
+      }
+      bool ok = false;
+      const std::string v = detail::parse_scalar(value, ok);
+      if (!ok) {
+        return fail("unterminated string");
+      }
+      if (v.empty()) {
+        return fail("'" + std::string(key) + "' must be a path");
+      }
+      if (key == "store") {
+        if (payments_store_set) {
+          return fail("duplicate key 'store'");
+        }
+        cfg.payments->store = v;
+        payments_store_set = true;
+      } else {
+        return fail("unknown key '" + std::string(key) + "' in [payments]");
       }
       continue;
     }

@@ -376,6 +376,12 @@ std::optional<ControlType> peek_control_type(std::span<const std::uint8_t> in) {
       return ControlType::hole_punch_signal;
     case static_cast<std::uint8_t>(ControlType::relay_data):
       return ControlType::relay_data;
+    case static_cast<std::uint8_t>(ControlType::transfer_submit):
+      return ControlType::transfer_submit;
+    case static_cast<std::uint8_t>(ControlType::transfer_vote):
+      return ControlType::transfer_vote;
+    case static_cast<std::uint8_t>(ControlType::transfer_commit):
+      return ControlType::transfer_commit;
     default:
       return std::nullopt;
   }
