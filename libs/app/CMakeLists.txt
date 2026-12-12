@@ -7,7 +7,8 @@ add_library(tier_app STATIC
   src/dispatcher.cpp
   src/handlers/text.cpp
   src/handlers/receipt.cpp
-  src/handlers/telemetry.cpp)
+  src/handlers/telemetry.cpp
+  src/handlers/payment.cpp)
 add_library(tier::app ALIAS tier_app)
 
 target_include_directories(tier_app PUBLIC include)

@@ -1,0 +1,345 @@
+#include "wallet_store.hpp"
+
+#include <array>
+#include <cstdint>
+#include <utility>
+
+#include "sqlite3.h"
+
+namespace tier::cli {
+namespace {
+
+// SQLITE_TRANSIENT expands to a C-style cast, which the project's warning set
+// rejects. Capture it once (mirrors apps/messenger/src/store.cpp).
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
+// NOLINTNEXTLINE(performance-no-int-to-ptr)
+const sqlite3_destructor_type kTransient = SQLITE_TRANSIENT;
+#pragma GCC diagnostic pop
+
+// Schema, applied on open (idempotent). amount is an 8-byte big-endian blob so
+// the full u64 range round-trips (SQLite INTEGER is signed 64-bit).
+constexpr const char* kSchema =
+    "PRAGMA journal_mode=WAL;"
+    "CREATE TABLE IF NOT EXISTS meta("
+    "  key   TEXT PRIMARY KEY,"
+    "  value TEXT NOT NULL"
+    ");"
+    "CREATE TABLE IF NOT EXISTS coins("
+    "  coin_id       TEXT PRIMARY KEY,"
+    "  owner_id      TEXT NOT NULL,"
+    "  asset_id      INTEGER NOT NULL,"
+    "  amount        BLOB NOT NULL,"
+    "  source        INTEGER NOT NULL,"
+    "  genesis_index INTEGER,"
+    "  output_index  INTEGER,"
+    "  proof         BLOB,"
+    "  status        INTEGER NOT NULL DEFAULT 0,"
+    "  spent_tx      TEXT NOT NULL DEFAULT ''"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_coins_owner ON coins(owner_id, status);"
+    "CREATE TABLE IF NOT EXISTS outgoing("
+    "  msg_id    TEXT PRIMARY KEY,"
+    "  to_user   TEXT NOT NULL,"
+    "  parcel    BLOB NOT NULL,"
+    "  ts        INTEGER NOT NULL,"
+    "  delivered INTEGER NOT NULL DEFAULT 0"
+    ");";
+
+void bind_text(sqlite3_stmt* st, int idx, const std::string& s) {
+  sqlite3_bind_text(st, idx, s.data(), static_cast<int>(s.size()), kTransient);
+}
+
+std::array<std::uint8_t, 8> u64_to_be(std::uint64_t v) {
+  std::array<std::uint8_t, 8> b{};
+  for (int i = 7; i >= 0; --i) {
+    b[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(v & 0xFF);
+    v >>= 8;
+  }
+  return b;
+}
+
+std::uint64_t be_to_u64(const void* data, int len) {
+  std::uint64_t v = 0;
+  if (data == nullptr || len != 8) {
+    return 0;
+  }
+  const auto* p = static_cast<const std::uint8_t*>(data);
+  for (int i = 0; i < 8; ++i) {
+    v = (v << 8) | p[static_cast<std::size_t>(i)];
+  }
+  return v;
+}
+
+std::string column_text(sqlite3_stmt* st, int col) {
+  const auto* s = reinterpret_cast<const char*>(sqlite3_column_text(st, col));
+  return s != nullptr ? std::string(s) : std::string();
+}
+
+std::vector<std::uint8_t> column_blob(sqlite3_stmt* st, int col) {
+  const void* blob = sqlite3_column_blob(st, col);
+  const int len = sqlite3_column_bytes(st, col);
+  if (blob == nullptr || len <= 0) {
+    return {};
+  }
+  const auto* p = static_cast<const std::uint8_t*>(blob);
+  return std::vector<std::uint8_t>(p, p + len);
+}
+
+WalletCoin read_coin_row(sqlite3_stmt* st) {
+  WalletCoin c;
+  c.coin_id = column_text(st, 0);
+  c.owner_id = column_text(st, 1);
+  c.asset_id = static_cast<std::uint32_t>(sqlite3_column_int64(st, 2));
+  c.amount = be_to_u64(sqlite3_column_blob(st, 3), sqlite3_column_bytes(st, 3));
+  c.source = static_cast<std::uint8_t>(sqlite3_column_int(st, 4));
+  if (sqlite3_column_type(st, 5) != SQLITE_NULL) {
+    c.genesis_index = static_cast<std::uint16_t>(sqlite3_column_int(st, 5));
+  }
+  if (sqlite3_column_type(st, 6) != SQLITE_NULL) {
+    c.output_index = static_cast<std::uint16_t>(sqlite3_column_int(st, 6));
+  }
+  c.proof = column_blob(st, 7);
+  c.status = static_cast<std::uint8_t>(sqlite3_column_int(st, 8));
+  c.spent_tx = column_text(st, 9);
+  return c;
+}
+
+constexpr const char* kCoinCols =
+    "coin_id, owner_id, asset_id, amount, source, genesis_index, "
+    "output_index, proof, status, spent_tx";
+
+std::optional<std::string> get_meta(sqlite3* db, const std::string& key) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key=?1", -1, &st,
+                         nullptr) != SQLITE_OK) {
+    return std::nullopt;
+  }
+  bind_text(st, 1, key);
+  std::optional<std::string> out;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    out = column_text(st, 0);
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
+void set_meta(sqlite3* db, const std::string& key, const std::string& value) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db,
+                         "INSERT INTO meta(key, value) VALUES(?1, ?2) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return;
+  }
+  bind_text(st, 1, key);
+  bind_text(st, 2, value);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+}  // namespace
+
+std::optional<WalletStore> WalletStore::open(const std::string& path) {
+  sqlite3* db = nullptr;
+  if (sqlite3_open(path.c_str(), &db) != SQLITE_OK) {
+    if (db != nullptr) {
+      sqlite3_close(db);
+    }
+    return std::nullopt;
+  }
+  sqlite3_busy_timeout(db, 2000);
+  if (sqlite3_exec(db, kSchema, nullptr, nullptr, nullptr) != SQLITE_OK) {
+    sqlite3_close(db);
+    return std::nullopt;
+  }
+  return WalletStore(db);
+}
+
+WalletStore::WalletStore(WalletStore&& o) noexcept : db_(o.db_) {
+  o.db_ = nullptr;
+}
+
+WalletStore& WalletStore::operator=(WalletStore&& o) noexcept {
+  if (this != &o) {
+    if (db_ != nullptr) {
+      sqlite3_close(db_);
+    }
+    db_ = o.db_;
+    o.db_ = nullptr;
+  }
+  return *this;
+}
+
+WalletStore::~WalletStore() {
+  if (db_ != nullptr) {
+    sqlite3_close(db_);
+  }
+}
+
+bool WalletStore::bind_network(const std::string& network,
+                               const std::string& network_id_hex) {
+  const auto existing = get_meta(db_, "network_id");
+  if (existing.has_value()) {
+    return *existing == network_id_hex;
+  }
+  set_meta(db_, "network", network);
+  set_meta(db_, "network_id", network_id_hex);
+  return true;
+}
+
+void WalletStore::add_coin(const WalletCoin& c) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(
+          db_,
+          "INSERT OR IGNORE INTO coins(coin_id, owner_id, asset_id, amount, "
+          "source, genesis_index, output_index, proof, status, spent_tx) "
+          "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+          -1, &st, nullptr) != SQLITE_OK) {
+    return;
+  }
+  bind_text(st, 1, c.coin_id);
+  bind_text(st, 2, c.owner_id);
+  sqlite3_bind_int64(st, 3, c.asset_id);
+  const auto amt = u64_to_be(c.amount);
+  sqlite3_bind_blob(st, 4, amt.data(), static_cast<int>(amt.size()), kTransient);
+  sqlite3_bind_int(st, 5, c.source);
+  if (c.genesis_index.has_value()) {
+    sqlite3_bind_int(st, 6, *c.genesis_index);
+  } else {
+    sqlite3_bind_null(st, 6);
+  }
+  if (c.output_index.has_value()) {
+    sqlite3_bind_int(st, 7, *c.output_index);
+  } else {
+    sqlite3_bind_null(st, 7);
+  }
+  if (c.proof.empty()) {
+    sqlite3_bind_null(st, 8);
+  } else {
+    sqlite3_bind_blob(st, 8, c.proof.data(), static_cast<int>(c.proof.size()),
+                      kTransient);
+  }
+  sqlite3_bind_int(st, 9, c.status);
+  bind_text(st, 10, c.spent_tx);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+std::optional<WalletCoin> WalletStore::coin(const std::string& coin_id) const {
+  sqlite3_stmt* st = nullptr;
+  const std::string sql =
+      std::string("SELECT ") + kCoinCols + " FROM coins WHERE coin_id=?1";
+  if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+    return std::nullopt;
+  }
+  bind_text(st, 1, coin_id);
+  std::optional<WalletCoin> out;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    out = read_coin_row(st);
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
+std::vector<WalletCoin> WalletStore::coins() const {
+  std::vector<WalletCoin> out;
+  sqlite3_stmt* st = nullptr;
+  const std::string sql =
+      std::string("SELECT ") + kCoinCols + " FROM coins ORDER BY coin_id";
+  if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+    return out;
+  }
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    out.push_back(read_coin_row(st));
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
+std::vector<WalletCoin> WalletStore::spendable(
+    const std::string& owner_id) const {
+  std::vector<WalletCoin> out;
+  sqlite3_stmt* st = nullptr;
+  const std::string sql = std::string("SELECT ") + kCoinCols +
+                          " FROM coins WHERE owner_id=?1 AND status=0 "
+                          "ORDER BY amount, coin_id";
+  if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+    return out;
+  }
+  bind_text(st, 1, owner_id);
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    out.push_back(read_coin_row(st));
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
+void WalletStore::mark_spent(const std::string& coin_id,
+                             const std::string& tx_hex) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(
+          db_, "UPDATE coins SET status=2, spent_tx=?2 WHERE coin_id=?1", -1,
+          &st, nullptr) != SQLITE_OK) {
+    return;
+  }
+  bind_text(st, 1, coin_id);
+  bind_text(st, 2, tx_hex);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+void WalletStore::add_outgoing(const OutgoingParcel& p) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(
+          db_,
+          "INSERT OR REPLACE INTO outgoing(msg_id, to_user, parcel, ts, "
+          "delivered) VALUES(?1,?2,?3,?4,?5)",
+          -1, &st, nullptr) != SQLITE_OK) {
+    return;
+  }
+  bind_text(st, 1, p.msg_id);
+  bind_text(st, 2, p.to_user);
+  sqlite3_bind_blob(st, 3, p.parcel.data(), static_cast<int>(p.parcel.size()),
+                    kTransient);
+  sqlite3_bind_int64(st, 4, p.ts);
+  sqlite3_bind_int(st, 5, p.delivered ? 1 : 0);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+std::vector<OutgoingParcel> WalletStore::pending_outgoing() const {
+  std::vector<OutgoingParcel> out;
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "SELECT msg_id, to_user, parcel, ts, delivered FROM "
+                         "outgoing WHERE delivered=0 ORDER BY ts",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return out;
+  }
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    OutgoingParcel p;
+    p.msg_id = column_text(st, 0);
+    p.to_user = column_text(st, 1);
+    p.parcel = column_blob(st, 2);
+    p.ts = sqlite3_column_int64(st, 3);
+    p.delivered = sqlite3_column_int(st, 4) != 0;
+    out.push_back(std::move(p));
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
+void WalletStore::mark_delivered(const std::string& msg_id) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "UPDATE outgoing SET delivered=1 WHERE msg_id=?1", -1,
+                         &st, nullptr) != SQLITE_OK) {
+    return;
+  }
+  bind_text(st, 1, msg_id);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+}  // namespace tier::cli

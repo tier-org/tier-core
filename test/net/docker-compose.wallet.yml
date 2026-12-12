@@ -1,0 +1,139 @@
+# Owned-object WALLET mesh for the payment-delivery e2e (payments-v0 P3/P4).
+# Four validators hold committee version 0 and a durable coin store (as in the
+# payments safety gate), and they also carry the communicator role so the client
+# nodes can resolve each other's user identities for message delivery. Three
+# client nodes - payer, bob, carol - each run tierd so they can host a user and
+# subscribe; `tierctl wallet` does the spending (ephemeral client node straight
+# to the validators) and the delivery (payment parcel over the messaging path,
+# through the validators acting as communicators).
+#
+# Unlike the payments safety gate (where `tierctl pay` dials validators directly
+# and no gossip mesh is needed), delivery rides the messaging path, so the nodes
+# must actually form a connected mesh: every node carries TIER_SEEDS. The four
+# validators seed each other (connected communicator backbone), and each client
+# seeds to the validators so it can enroll and resolve users.
+#
+# The committed genesis (genesis/localnet.json) gives the payer four coins; bob
+# and carol are not in genesis - they receive coins over the wire. Same
+# isolation as the other harness composes: an internal dual-stack bridge and a
+# private TIER_NETWORK=localnet (must match the genesis "network" field).
+
+name: tier-localnet-wallet
+
+networks:
+  tiernet:
+    driver: bridge
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 10.79.1.0/24
+        - subnet: fd00:717a::/64
+
+services:
+  val1:
+    image: tier-localnet:latest
+    container_name: tier-wallet-val1
+    environment:
+      TIER_ROLES: "validator transmitter communicator"
+      TIER_ID_FILE: /boot/v1.seed
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
+      TIER_CONFIG: /boot/tierd.toml
+      TIER_SEEDS: "[fd00:717a::12]:7777 10.79.1.12:7777 [fd00:717a::13]:7777 10.79.1.13:7777 [fd00:717a::14]:7777 10.79.1.14:7777"
+    volumes:
+      - ./.work-wallet:/boot:ro
+    networks:
+      tiernet:
+        ipv4_address: 10.79.1.11
+        ipv6_address: fd00:717a::11
+  val2:
+    image: tier-localnet:latest
+    container_name: tier-wallet-val2
+    environment:
+      TIER_ROLES: "validator transmitter communicator"
+      TIER_ID_FILE: /boot/v2.seed
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
+      TIER_CONFIG: /boot/tierd.toml
+      TIER_SEEDS: "[fd00:717a::11]:7777 10.79.1.11:7777 [fd00:717a::13]:7777 10.79.1.13:7777 [fd00:717a::14]:7777 10.79.1.14:7777"
+    volumes:
+      - ./.work-wallet:/boot:ro
+    networks:
+      tiernet:
+        ipv4_address: 10.79.1.12
+        ipv6_address: fd00:717a::12
+  val3:
+    image: tier-localnet:latest
+    container_name: tier-wallet-val3
+    environment:
+      TIER_ROLES: "validator transmitter communicator"
+      TIER_ID_FILE: /boot/v3.seed
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
+      TIER_CONFIG: /boot/tierd.toml
+      TIER_SEEDS: "[fd00:717a::11]:7777 10.79.1.11:7777 [fd00:717a::12]:7777 10.79.1.12:7777 [fd00:717a::14]:7777 10.79.1.14:7777"
+    volumes:
+      - ./.work-wallet:/boot:ro
+    networks:
+      tiernet:
+        ipv4_address: 10.79.1.13
+        ipv6_address: fd00:717a::13
+  val4:
+    image: tier-localnet:latest
+    container_name: tier-wallet-val4
+    environment:
+      TIER_ROLES: "validator transmitter communicator"
+      TIER_ID_FILE: /boot/v4.seed
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
+      TIER_CONFIG: /boot/tierd.toml
+      TIER_SEEDS: "[fd00:717a::11]:7777 10.79.1.11:7777 [fd00:717a::12]:7777 10.79.1.12:7777 [fd00:717a::13]:7777 10.79.1.13:7777"
+    volumes:
+      - ./.work-wallet:/boot:ro
+    networks:
+      tiernet:
+        ipv4_address: 10.79.1.14
+        ipv6_address: fd00:717a::14
+  payer:
+    image: tier-localnet:latest
+    container_name: tier-wallet-payer
+    environment:
+      TIER_ROLES: client
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
+      TIER_SEEDS: "[fd00:717a::11]:7777 10.79.1.11:7777 [fd00:717a::12]:7777 10.79.1.12:7777 [fd00:717a::13]:7777 10.79.1.13:7777 [fd00:717a::14]:7777 10.79.1.14:7777"
+    volumes:
+      - ./.work-wallet:/boot:ro
+    networks:
+      tiernet:
+        ipv4_address: 10.79.1.31
+        ipv6_address: fd00:717a::31
+  bob:
+    image: tier-localnet:latest
+    container_name: tier-wallet-bob
+    environment:
+      TIER_ROLES: client
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
+      TIER_SEEDS: "[fd00:717a::11]:7777 10.79.1.11:7777 [fd00:717a::12]:7777 10.79.1.12:7777 [fd00:717a::13]:7777 10.79.1.13:7777 [fd00:717a::14]:7777 10.79.1.14:7777"
+    volumes:
+      - ./.work-wallet:/boot:ro
+    networks:
+      tiernet:
+        ipv4_address: 10.79.1.32
+        ipv6_address: fd00:717a::32
+  carol:
+    image: tier-localnet:latest
+    container_name: tier-wallet-carol
+    environment:
+      TIER_ROLES: client
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
+      TIER_SEEDS: "[fd00:717a::11]:7777 10.79.1.11:7777 [fd00:717a::12]:7777 10.79.1.12:7777 [fd00:717a::13]:7777 10.79.1.13:7777 [fd00:717a::14]:7777 10.79.1.14:7777"
+    volumes:
+      - ./.work-wallet:/boot:ro
+    networks:
+      tiernet:
+        ipv4_address: 10.79.1.33
+        ipv6_address: fd00:717a::33

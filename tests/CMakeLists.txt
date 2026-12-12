@@ -50,6 +50,13 @@ add_executable(test_ledger_payment_client test_ledger_payment_client.cpp)
 target_link_libraries(test_ledger_payment_client PRIVATE tier::ledger tier::codec tier::crypto tier::options)
 add_test(NAME ledger_payment_client COMMAND test_ledger_payment_client)
 
+# tierctl wallet store (SQLite), compiled straight from the CLI source.
+add_executable(test_cli_wallet test_cli_wallet.cpp
+  "${CMAKE_SOURCE_DIR}/apps/cli/src/wallet_store.cpp")
+target_include_directories(test_cli_wallet PRIVATE "${CMAKE_SOURCE_DIR}/apps/cli/src")
+target_link_libraries(test_cli_wallet PRIVATE tier::sqlite tier::options)
+add_test(NAME cli_wallet COMMAND test_cli_wallet)
+
 add_executable(test_sealed test_sealed.cpp)
 target_link_libraries(test_sealed PRIVATE tier::msg tier::crypto tier::core tier::options)
 add_test(NAME sealed COMMAND test_sealed)

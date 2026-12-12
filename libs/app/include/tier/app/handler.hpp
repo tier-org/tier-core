@@ -59,5 +59,6 @@ class AppMessageHandler {
 std::unique_ptr<AppMessageHandler> make_text_handler();
 std::unique_ptr<AppMessageHandler> make_receipt_handler();
 std::unique_ptr<AppMessageHandler> make_telemetry_handler();
+std::unique_ptr<AppMessageHandler> make_payment_handler();
 
 }  // namespace tier::app

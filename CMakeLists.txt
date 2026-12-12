@@ -85,6 +85,10 @@ add_subdirectory(libs/ledger)
 add_subdirectory(libs/msg)
 add_subdirectory(libs/app)
 add_subdirectory(libs/net)
+# SQLite (vendored amalgamation, always present - not a submodule). Built
+# unconditionally because tierctl's wallet uses it for its local store; the
+# messenger uses it too.
+add_subdirectory(vendor/sqlite)
 add_subdirectory(apps/node)
 add_subdirectory(apps/cli)
 add_subdirectory(apps/vanity)
@@ -107,7 +111,6 @@ if(TIER_MESSENGER)
   set(FTXUI_BUILD_DOCS OFF CACHE BOOL "" FORCE)
   set(FTXUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   set(FTXUI_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
-  add_subdirectory(vendor/sqlite)
   add_subdirectory(vendor/ftxui)
   add_subdirectory(apps/messenger)
 endif()
