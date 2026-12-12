@@ -39,6 +39,7 @@
 #include "tier/crypto/identity.hpp"
 #include "tier/crypto/primitives.hpp"
 #include "tier/ledger/genesis.hpp"
+#include "tier/ledger/genesis_json.hpp"
 #include "tier/ledger/lmdb_coin_store.hpp"
 #include "tier/ledger/payment_wire.hpp"
 #include "tier/ledger/spend.hpp"
@@ -533,7 +534,7 @@ int wire_payments(const tier::node::Config& config,
     return 0;
   }
 
-  std::vector<tier::crypto::Byte> raw;
+  std::string raw;
   {
     std::ifstream in(*genesis_path, std::ios::binary);
     if (!in) {
@@ -544,10 +545,11 @@ int wire_payments(const tier::node::Config& config,
     raw.assign(std::istreambuf_iterator<char>(in),
                std::istreambuf_iterator<char>());
   }
-  auto gen = tier::ledger::decode_genesis(raw);
+  std::string gen_error;
+  auto gen = tier::ledger::load_genesis_json(raw, network, &gen_error);
   if (!gen) {
-    std::fprintf(stderr, "payments: malformed genesis file %s\n",
-                 genesis_path->c_str());
+    std::fprintf(stderr, "payments: bad genesis file %s: %s\n",
+                 genesis_path->c_str(), gen_error.c_str());
     return 2;
   }
   state.committee0 = gen->committee;

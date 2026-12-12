@@ -28,6 +28,8 @@
 #include <vector>
 
 #include "tier/app/frame.hpp"
+#include "tier/codec/coin.hpp"
+#include "tier/codec/committee.hpp"
 #include "tier/codec/hash.hpp"
 #include "tier/core/admin.hpp"
 #include "tier/core/genesis_path.hpp"
@@ -37,6 +39,7 @@
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/ledger/genesis.hpp"
+#include "tier/ledger/genesis_json.hpp"
 #include "tier/ledger/payment_client.hpp"
 #include "tier/ledger/payment_wire.hpp"
 #include "tier/ledger/quorum.hpp"
@@ -916,7 +919,7 @@ int cmd_pay(const std::vector<std::string_view>& args) {
                  network.c_str());
     return 2;
   }
-  std::vector<tier::crypto::Byte> raw;
+  std::string raw;
   {
     std::ifstream in(*genesis_path, std::ios::binary);
     if (!in) {
@@ -927,9 +930,11 @@ int cmd_pay(const std::vector<std::string_view>& args) {
     raw.assign(std::istreambuf_iterator<char>(in),
                std::istreambuf_iterator<char>());
   }
-  const auto gen = tier::ledger::decode_genesis(raw);
+  std::string gen_error;
+  const auto gen = tier::ledger::load_genesis_json(raw, network, &gen_error);
   if (!gen) {
-    std::fprintf(stderr, "pay: malformed genesis %s\n", genesis_path->c_str());
+    std::fprintf(stderr, "pay: bad genesis %s: %s\n", genesis_path->c_str(),
+                 gen_error.c_str());
     return 2;
   }
   if (*coin_index >= gen->outputs.size()) {
@@ -1055,8 +1060,9 @@ int cmd_pay(const std::vector<std::string_view>& args) {
 // tierctl keygen <seed-out>
 // Generate a fresh Ed25519 identity, write its 32-byte seed to <seed-out>
 // (mode 0600), and print the 64-hex public key on stdout. The public key is
-// what a committee-member entry (gen-genesis --validator) and a payee address
-// (pay --to) use; the seed file is what a validator loads as its node identity
+// what a committee member (the "key" field in genesis/<network>.json) and a
+// payee address (pay --to) use; the seed file is what a validator loads as its
+// node identity
 // and what `pay --key` spends with. Offline: touches no tierd and no network.
 int cmd_keygen(const std::vector<std::string_view>& args) {
   if (args.size() != 1) {
@@ -1092,142 +1098,68 @@ int cmd_keygen(const std::vector<std::string_view>& args) {
   return 0;
 }
 
-// tierctl gen-genesis --out <file> [--network <name>]
-//     --validator <pubkey-hex> [--validator ...]
-//     --coin <owner-pubkey-hex>:<amount> [--coin ...]
-// Build the per-network bootstrap file offline: committee version 0 (one member
-// per --validator, equal weight 1) plus the genesis coins (one asset-0 Output
-// per --coin, owned by sha256(owner-pubkey)). The network_id is derived from the
-// network name, so tierd/tierctl must run with the same TIER_NETWORK for coin
-// ids and vote inputs to match. Touches no tierd and no network.
-int cmd_gen_genesis(const std::vector<std::string_view>& args) {
-  std::string out_path;
-  std::string network(tier::core::kDefaultNetwork);
-  std::vector<std::string_view> validator_hex;
-  std::vector<std::string_view> coin_specs;
-
+// tierctl genesis show <file> [--network <name>]
+// Parse a genesis JSON file (genesis/<network>.json) and print its derived
+// identity for inspection: network_id (computed from the content), the committee
+// hash, member/coin counts, and each coin's genesis_index -> coin_id. There is
+// no generator: a genesis file is authored by hand and committed to the repo as
+// the single source of truth. Offline: touches no tierd and no network. With
+// --network, the file's "network" field must match (same check tierd makes).
+int cmd_genesis_show(const std::vector<std::string_view>& args) {
+  std::string path;
+  std::string network;  // empty = do not cross-check the "network" field
   for (std::size_t i = 0; i < args.size(); ++i) {
-    const auto need = [&](std::string_view& dst) -> bool {
-      if (i + 1 >= args.size()) {
-        return false;
-      }
-      dst = args[++i];
-      return true;
-    };
-    std::string_view v;
-    if (args[i] == "--out") {
-      if (!need(v)) return usage();
-      out_path = std::string(v);
-    } else if (args[i] == "--network") {
-      if (!need(v)) return usage();
-      network = std::string(v);
-    } else if (args[i] == "--validator") {
-      if (!need(v)) return usage();
-      validator_hex.push_back(v);
-    } else if (args[i] == "--coin") {
-      if (!need(v)) return usage();
-      coin_specs.push_back(v);
+    if (args[i] == "--network") {
+      if (i + 1 >= args.size()) return usage();
+      network = std::string(args[++i]);
+    } else if (path.empty() && !args[i].empty() && args[i][0] != '-') {
+      path = std::string(args[i]);
     } else {
       return usage();
     }
   }
-  if (out_path.empty() || validator_hex.empty() || coin_specs.empty()) {
+  if (path.empty()) {
     return usage();
   }
 
-  tier::codec::CommitteeVersion committee;
-  committee.network_id = tier::codec::tagged_hash(
-      "tier-network-v1",
-      tier::crypto::ByteSpan(
-          reinterpret_cast<const tier::crypto::Byte*>(network.data()),
-          network.size()));
-  committee.number = 0;
-  committee.prev_hash = {};
-  for (const auto& h : validator_hex) {
-    const auto pub = parse_hex32(h);
-    if (!pub) {
-      std::fprintf(stderr, "gen-genesis: bad --validator key %.*s\n",
-                   static_cast<int>(h.size()), h.data());
-      return 2;
-    }
-    tier::codec::CommitteeMember member;
-    member.node_key = *pub;
-    member.weight = 1;
-    committee.members.push_back(member);
-  }
-  // encode_committee_version requires members strictly ascending by node_key.
-  std::sort(committee.members.begin(), committee.members.end(),
-            [](const tier::codec::CommitteeMember& a,
-               const tier::codec::CommitteeMember& b) {
-              return a.node_key < b.node_key;
-            });
-  for (std::size_t i = 1; i < committee.members.size(); ++i) {
-    if (committee.members[i].node_key == committee.members[i - 1].node_key) {
-      std::fputs("gen-genesis: duplicate --validator key\n", stderr);
-      return 2;
-    }
-  }
-
-  std::vector<tier::codec::Output> outputs;
-  for (const auto& spec : coin_specs) {
-    const std::size_t colon = spec.rfind(':');
-    if (colon == std::string_view::npos) {
-      std::fputs("gen-genesis: --coin must be <owner-pubkey-hex>:<amount>\n",
-                 stderr);
-      return 2;
-    }
-    const auto pub = parse_hex32(spec.substr(0, colon));
-    const auto amount = parse_u64(spec.substr(colon + 1));
-    if (!pub || !amount || *amount == 0) {
-      std::fputs(
-          "gen-genesis: bad --coin (need 64-hex owner key and amount > 0)\n",
-          stderr);
-      return 2;
-    }
-    tier::codec::Output out;
-    out.owner = tier::codec::Owner{
-        1,
-        tier::crypto::sha256(tier::crypto::ByteSpan(pub->data(), pub->size()))};
-    out.asset_id = 0;
-    out.amount = *amount;
-    outputs.push_back(out);
-  }
-  if (outputs.size() > tier::ledger::kMaxGenesisOutputs) {
-    std::fputs("gen-genesis: too many coins\n", stderr);
-    return 2;
-  }
-
-  std::vector<tier::crypto::Byte> encoded;
-  try {
-    encoded = tier::ledger::encode_genesis(
-        tier::ledger::GenesisFile{committee, outputs});
-  } catch (const std::exception& e) {
-    std::fprintf(stderr, "gen-genesis: cannot encode (%s)\n", e.what());
-    return 2;
-  }
+  std::string raw;
   {
-    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-      std::fprintf(stderr, "gen-genesis: cannot write %s\n", out_path.c_str());
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "genesis show: cannot open %s\n", path.c_str());
       return 2;
     }
-    out.write(reinterpret_cast<const char*>(encoded.data()),
-              static_cast<std::streamsize>(encoded.size()));
-    if (!out) {
-      std::fprintf(stderr, "gen-genesis: write failed %s\n", out_path.c_str());
-      return 2;
-    }
+    raw.assign(std::istreambuf_iterator<char>(in),
+               std::istreambuf_iterator<char>());
   }
+  std::string err;
+  const auto loaded = tier::ledger::load_genesis_json(raw, network, &err);
+  if (!loaded) {
+    std::fprintf(stderr, "genesis show: %s\n", err.c_str());
+    return 2;
+  }
+  const tier::ledger::GenesisFile& gen = *loaded;
 
-  const auto hash = tier::codec::committee_version_hash(committee);
-  std::printf("wrote genesis %s\n  network=%s members=%zu coins=%zu\n"
-              "  committee-hash=",
-              out_path.c_str(), network.c_str(), committee.members.size(),
-              outputs.size());
-  for (const auto b : hash) {
-    std::printf("%02x", static_cast<unsigned>(b));
-  }
+  const auto print_hex = [](const tier::crypto::Digest256& d) {
+    for (const auto b : d) {
+      std::printf("%02x", static_cast<unsigned>(b));
+    }
+  };
+  std::printf("genesis %s\n  members=%zu coins=%zu\n  network_id=", path.c_str(),
+              gen.committee.members.size(), gen.outputs.size());
+  print_hex(gen.committee.network_id);
+  std::printf("\n  committee_hash=");
+  print_hex(tier::codec::committee_version_hash(gen.committee));
   std::printf("\n");
+  for (std::size_t i = 0; i < gen.outputs.size(); ++i) {
+    const auto coin_id = tier::codec::compute_coin_id(
+        gen.committee.network_id, static_cast<std::uint16_t>(i));
+    std::printf("  coin[%zu] amount=%llu asset=%u coin_id=", i,
+                static_cast<unsigned long long>(gen.outputs[i].amount),
+                gen.outputs[i].asset_id);
+    print_hex(coin_id);
+    std::printf("\n");
+  }
   return 0;
 }
 
@@ -1268,11 +1200,10 @@ int usage() {
       "  keygen <seed-out>          write a fresh 32-byte Ed25519 seed (0600) "
       "and\n"
       "                             print its 64-hex public key (offline)\n"
-      "  gen-genesis --out <file> [--network <name>]\n"
-      "      --validator <pubkey-hex> [--validator ...]\n"
-      "      --coin <owner-pubkey-hex>:<amount> [--coin ...]\n"
-      "                             build a bootstrap file (committee 0 + coins) "
-      "offline\n"
+      "  genesis show <file> [--network <name>]\n"
+      "                             parse a genesis JSON file and print its "
+      "network_id,\n"
+      "                             committee hash and coin ids (offline)\n"
       "\n"
       "The socket defaults to " "/run/tierd/tierd.sock"
       ", or $TIER_ADMIN_SOCK.\n",
@@ -1332,9 +1263,12 @@ int main(int argc, char** argv) {
     return cmd_keygen(
         std::vector<std::string_view>(positional.begin() + 1, positional.end()));
   }
-  if (command == "gen-genesis") {
-    return cmd_gen_genesis(
-        std::vector<std::string_view>(positional.begin() + 1, positional.end()));
+  if (command == "genesis") {
+    if (positional.size() >= 2 && positional[1] == "show") {
+      return cmd_genesis_show(std::vector<std::string_view>(
+          positional.begin() + 2, positional.end()));
+    }
+    return usage();
   }
   if (command == "peers") {
     return cmd_peers(path);

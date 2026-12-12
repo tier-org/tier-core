@@ -16,9 +16,10 @@
 #
 # Same isolation as the other harness composes: an internal dual-stack bridge
 # (no route off it) and a private TIER_NETWORK, so nothing here can touch a
-# public network even if an address overlapped. The network name must match the
-# one gen-genesis derived the network_id from (localnet), or coin ids and vote
-# inputs would not line up.
+# public network even if an address overlapped. Every container runs with
+# TIER_NETWORK=localnet, which must match the committed genesis file's "network"
+# field (the loader cross-checks it and derives network_id from the content), or
+# the genesis would be rejected and coin ids / vote inputs would not line up.
 
 name: tier-localnet-payments
 
@@ -39,7 +40,8 @@ services:
     environment:
       TIER_ROLES: "validator transmitter communicator"
       TIER_ID_FILE: /boot/v1.seed
-      TIER_GENESIS: /boot/genesis
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
       TIER_CONFIG: /boot/tierd.toml
     volumes:
       - ./.work-payments:/boot:ro
@@ -53,7 +55,8 @@ services:
     environment:
       TIER_ROLES: "validator transmitter communicator"
       TIER_ID_FILE: /boot/v2.seed
-      TIER_GENESIS: /boot/genesis
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
       TIER_CONFIG: /boot/tierd.toml
     volumes:
       - ./.work-payments:/boot:ro
@@ -67,7 +70,8 @@ services:
     environment:
       TIER_ROLES: "validator transmitter communicator"
       TIER_ID_FILE: /boot/v3.seed
-      TIER_GENESIS: /boot/genesis
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
       TIER_CONFIG: /boot/tierd.toml
     volumes:
       - ./.work-payments:/boot:ro
@@ -81,7 +85,8 @@ services:
     environment:
       TIER_ROLES: "validator transmitter communicator"
       TIER_ID_FILE: /boot/v4.seed
-      TIER_GENESIS: /boot/genesis
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
       TIER_CONFIG: /boot/tierd.toml
     volumes:
       - ./.work-payments:/boot:ro
@@ -94,7 +99,8 @@ services:
     container_name: tier-pay-payer
     environment:
       TIER_ROLES: client
-      TIER_GENESIS: /boot/genesis
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
     volumes:
       - ./.work-payments:/boot:ro
     networks:

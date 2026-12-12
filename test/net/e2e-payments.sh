@@ -26,10 +26,12 @@
 # sequentially and concurrently, that the store is durable across a restart, and
 # that the committee tolerates one offline member.
 #
-# Keys and the genesis file are generated offline with `tierctl keygen` and
-# `tierctl gen-genesis` (the staged harness binary) into ./.work-payments, which
-# is bind-mounted read-only into every container at /boot. Non-zero exit means
-# a safety property did not hold.
+# The committee and payer are committed, fixed fixtures (test/net/fixtures/*.seed)
+# whose public keys are the ones in the committed genesis (genesis/localnet.json);
+# both are copied into ./.work-payments and bind-mounted read-only into every
+# container at /boot, so every run and every validator uses the identical
+# bootstrap. Only the payees (not part of genesis) are minted per run with
+# `tierctl keygen`. Non-zero exit means a safety property did not hold.
 #
 # Env:
 #   READY_TIMEOUT      seconds to wait for validators to go active (default 40).
@@ -55,29 +57,27 @@ trap cleanup EXIT
 "$here/build.sh"
 
 tierctl="$here/bin/tierctl"
-network="localnet"
-coin_value=1000000
+repo_root="$(cd "$here/../.." && pwd)"
 amount=400000
 
-echo "== generating validator keys, payer/payee keys, and the genesis file =="
+echo "== staging committed genesis + fixed committee/payer keys, minting payees =="
 rm -rf "$work"
 mkdir -p "$work"
 
-v1="$("$tierctl" keygen "$work/v1.seed")"
-v2="$("$tierctl" keygen "$work/v2.seed")"
-v3="$("$tierctl" keygen "$work/v3.seed")"
-v4="$("$tierctl" keygen "$work/v4.seed")"
-payer="$("$tierctl" keygen "$work/payer.seed")"
+# The committee and payer are fixed, committed fixtures whose public keys are
+# the ones in the committed genesis file - no key generation or genesis building
+# happens here, so every run (and every validator) uses the identical bootstrap,
+# exactly as a real network does.
+cp "$here/fixtures/v1.seed" "$here/fixtures/v2.seed" "$here/fixtures/v3.seed" \
+   "$here/fixtures/v4.seed" "$here/fixtures/payer.seed" "$work/"
+cp "$repo_root/genesis/localnet.json" "$work/genesis.json"
+
+# Recipients are not part of genesis (a coin can be sent to any key), so mint
+# fresh payee keys here. Four genesis coins (output indices 0..3), all owned by
+# the payer, one per independent test so the tests never contend for one coin.
 payee1="$("$tierctl" keygen "$work/payee1.seed")"
 payee2="$("$tierctl" keygen "$work/payee2.seed")"
 payee3="$("$tierctl" keygen "$work/payee3.seed")"
-
-# Four genesis coins, all owned by the payer (output indices 0..3), one per
-# independent test so the tests never contend for the same coin.
-"$tierctl" gen-genesis --out "$work/genesis" --network "$network" \
-  --validator "$v1" --validator "$v2" --validator "$v3" --validator "$v4" \
-  --coin "$payer:$coin_value" --coin "$payer:$coin_value" \
-  --coin "$payer:$coin_value" --coin "$payer:$coin_value"
 
 cat >"$work/tierd.toml" <<'EOF'
 # Validator payment layer: a durable coin store inside the container. Committee 0
