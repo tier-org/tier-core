@@ -114,7 +114,8 @@ ValidateResult validate_transfer(const Transfer& transfer,
                                  const CommitteeSet& committees,
                                  const GenesisCoins& genesis,
                                  std::uint32_t fee_asset_id,
-                                 const Digest256& expected_network_id) {
+                                 const Digest256& expected_network_id,
+                                 const ModuleAuthority* module_authority) {
   const TransferBody& body = transfer.body;
 
   if (body.network_id != expected_network_id) {
@@ -173,16 +174,31 @@ ValidateResult validate_transfer(const Transfer& transfer,
       coin = proof.parent.outputs[in.output_index];
     }
 
-    // Owner binding + witness. v0 supports only single-key owners (kind 1).
-    if (coin.owner.kind != 1) {
+    // Authorization. kind=1 (single key): the owner signs tx_hash. kind=module
+    // (MDA): keyless - the owning shard authorizes the spend under consensus, so
+    // the owner_pub and witness slots are unused (required zero for one canonical
+    // form) and the injected module authority must attest this tx_hash.
+    if (coin.owner.kind == tier::codec::kOwnerKindSingleKey) {
+      if (tier::crypto::sha256(in.owner_pub) != coin.owner.id) {
+        return reject("owner key does not match coin owner");
+      }
+      if (!tier::crypto::ed25519_verify_strict(in.owner_pub, tx_hash,
+                                               transfer.witnesses[i])) {
+        return reject("bad owner witness");
+      }
+    } else if (coin.owner.kind == tier::codec::kOwnerKindModule) {
+      if (in.owner_pub != tier::crypto::Ed25519PublicKey{}) {
+        return reject("module input owner_pub must be zero");
+      }
+      if (transfer.witnesses[i] != Signature{}) {
+        return reject("module input witness must be zero");
+      }
+      if (module_authority == nullptr ||
+          !module_authority->authorizes(coin.owner, tx_hash)) {
+        return reject("module spend not authorized");
+      }
+    } else {
       return reject("unsupported owner kind");
-    }
-    if (tier::crypto::sha256(in.owner_pub) != coin.owner.id) {
-      return reject("owner key does not match coin owner");
-    }
-    if (!tier::crypto::ed25519_verify_strict(in.owner_pub, tx_hash,
-                                             transfer.witnesses[i])) {
-      return reject("bad owner witness");
     }
 
     if (!add_checked(in_sum[coin.asset_id], coin.amount)) {
@@ -222,14 +238,15 @@ VoteOutcome handle_vote(const Transfer& transfer, CoinStore& store,
                         std::uint32_t fee_asset_id,
                         const Digest256& expected_network_id,
                         const tier::crypto::Ed25519Signer& our_signer,
-                        const CommitteeVersion& our_committee) {
+                        const CommitteeVersion& our_committee,
+                        const ModuleAuthority* module_authority) {
   // The transfer must anchor to the committee this validator votes under.
   if (transfer.body.committee_hash !=
       tier::codec::committee_version_hash(our_committee)) {
     return VoteOutcome{std::nullopt, "wrong committee anchor"};
   }
   const auto v = validate_transfer(transfer, committees, genesis, fee_asset_id,
-                                   expected_network_id);
+                                   expected_network_id, module_authority);
   if (!v.ok) {
     return VoteOutcome{std::nullopt, v.reason};
   }

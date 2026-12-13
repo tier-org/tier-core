@@ -26,4 +26,12 @@ tier::crypto::Digest256 compute_coin_id(
   return tagged_hash(kCoinDomain, e.bytes());
 }
 
+tier::crypto::Digest256 compute_module_address(std::uint16_t module_type,
+                                               ByteSpan seeds) {
+  Encoder e;
+  e.u16(module_type);
+  e.fixed(seeds);
+  return tagged_hash(kModuleAddressDomain, e.bytes());
+}
+
 }  // namespace tier::codec

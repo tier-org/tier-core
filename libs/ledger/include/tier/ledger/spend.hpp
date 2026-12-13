@@ -23,6 +23,7 @@ namespace tier::ledger {
 using tier::codec::Certificate;
 using tier::codec::CommitteeVersion;
 using tier::codec::Output;
+using tier::codec::Owner;
 using tier::codec::Signature;
 using tier::codec::TransferBody;
 using tier::crypto::Digest256;
@@ -74,6 +75,26 @@ class GenesisCoins {
       std::uint16_t genesis_index) const = 0;
 };
 
+// Authority oracle for kind=module (MDA-owned) input coins. A module coin has no
+// key, so its spend is authorized not by a signature but by the shard that runs
+// the module having decided, under consensus, to move the funds. The node wires
+// this to the owning shard's committed module state (for the multisig module,
+// its authorize-spend set keyed by the instance's MDA). Pure; no store. A null
+// authority (the default) means no module coin can be spent.
+class ModuleAuthority {
+ public:
+  ModuleAuthority() = default;
+  ModuleAuthority(const ModuleAuthority&) = delete;
+  ModuleAuthority& operator=(const ModuleAuthority&) = delete;
+  ModuleAuthority(ModuleAuthority&&) = delete;
+  ModuleAuthority& operator=(ModuleAuthority&&) = delete;
+  virtual ~ModuleAuthority() = default;
+  // Does the module instance owning `module_owner` (its MDA) authorize spending
+  // in the transaction identified by `tx_hash`?
+  [[nodiscard]] virtual bool authorizes(const Owner& module_owner,
+                                        const Digest256& tx_hash) const = 0;
+};
+
 struct ValidateResult {
   bool ok = false;
   const char* reason = "unchecked";  // static string, for diagnostics
@@ -81,13 +102,17 @@ struct ValidateResult {
 
 // Fully validate a transfer (pure, no store): body/network, witness and proof
 // counts, each input's existence proof (coin_id derivation, parent certificate,
-// owner binding), each owner witness over tx_hash, and per-asset conservation
-// sum(inputs) == sum(outputs) + fee (fee denominated in fee_asset_id). Does not
-// touch the double-spend guard - that is the spend handler (slice 3b).
+// owner binding), each input's authorization (kind=1: an owner Ed25519 witness
+// over tx_hash; kind=module: the shard's authorization via `module_authority`),
+// and per-asset conservation sum(inputs) == sum(outputs) + fee (fee denominated
+// in fee_asset_id). Does not touch the double-spend guard - that is the spend
+// handler (slice 3b). `module_authority` may be null when no module coins are
+// expected.
 [[nodiscard]] ValidateResult validate_transfer(
     const Transfer& transfer, const CommitteeSet& committees,
     const GenesisCoins& genesis, std::uint32_t fee_asset_id,
-    const Digest256& expected_network_id);
+    const Digest256& expected_network_id,
+    const ModuleAuthority* module_authority = nullptr);
 
 // The tx_hash of a transfer (what owners sign and the certificate certifies).
 [[nodiscard]] Digest256 transfer_hash(const Transfer& transfer);
@@ -120,7 +145,8 @@ struct CommitOutcome {
                                       std::uint32_t fee_asset_id,
                                       const Digest256& expected_network_id,
                                       const tier::crypto::Ed25519Signer& our_signer,
-                                      const CommitteeVersion& our_committee);
+                                      const CommitteeVersion& our_committee,
+                                      const ModuleAuthority* module_authority = nullptr);
 
 // The commit path: given a certificate for this transfer, verify it against the
 // committee it names and mark the transfer's inputs spent. The certificate is

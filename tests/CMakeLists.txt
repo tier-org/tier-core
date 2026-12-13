@@ -65,6 +65,12 @@ add_executable(test_pbft test_pbft.cpp)
 target_link_libraries(test_pbft PRIVATE tier::consensus tier::ledger tier::codec tier::crypto tier::options)
 add_test(NAME pbft COMMAND test_pbft)
 
+# M3/M4 end to end: multisig module under a PBFT shard authorizing an MDA-coin
+# spend, accepted by the ledger's validate_transfer.
+add_executable(test_shard_multisig_e2e test_shard_multisig_e2e.cpp)
+target_link_libraries(test_shard_multisig_e2e PRIVATE tier::consensus tier::module_multisig tier::state tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME shard_multisig_e2e COMMAND test_shard_multisig_e2e)
+
 # tierctl wallet store (SQLite), compiled straight from the CLI source.
 add_executable(test_cli_wallet test_cli_wallet.cpp
   "${CMAKE_SOURCE_DIR}/apps/cli/src/wallet_store.cpp")

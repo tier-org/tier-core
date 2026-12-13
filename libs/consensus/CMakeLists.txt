@@ -7,9 +7,10 @@
 # docs-internal/stateful-modules-shards-design.md section 2.
 add_library(tier_consensus STATIC
   src/pbft_messages.cpp
-  src/pbft.cpp)
+  src/pbft.cpp
+  src/shard.cpp)
 add_library(tier::consensus ALIAS tier_consensus)
 
 target_include_directories(tier_consensus PUBLIC include)
 target_link_libraries(tier_consensus
-  PUBLIC tier::codec tier::crypto tier::ledger)
+  PUBLIC tier::codec tier::crypto tier::ledger tier::state)
