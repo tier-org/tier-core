@@ -257,6 +257,29 @@ std::optional<tier::core::PeerId> parse_peer_id(std::string_view s) {
   return id;
 }
 
+std::optional<std::array<std::uint8_t, tier::app::kMsgIdLen>> parse_msg_id(
+    std::string_view s) {
+  if (s.size() != tier::app::kMsgIdLen * 2) {
+    return std::nullopt;
+  }
+  auto nib = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  std::array<std::uint8_t, tier::app::kMsgIdLen> id{};
+  for (std::size_t i = 0; i < id.size(); ++i) {
+    const int hi = nib(s[2 * i]);
+    const int lo = nib(s[2 * i + 1]);
+    if (hi < 0 || lo < 0) {
+      return std::nullopt;
+    }
+    id[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+  }
+  return id;
+}
+
 std::optional<std::uint8_t> parse_suite(std::string_view name) {
   if (name == "classical") return static_cast<std::uint8_t>(1);
   if (name == "hybrid") return static_cast<std::uint8_t>(2);
@@ -1471,6 +1494,40 @@ bool await_receipt(const std::string& path, const tier::core::PeerId& from_user,
   return got;
 }
 
+// Deliver a payment parcel to `to_id` on behalf of `from_user` over the admin
+// socket, correlating the delivery receipt by `msg_id`. Returns true iff a
+// receipt arrived within `window`. Best-effort: a false result means the parcel
+// is undelivered (recipient offline), to be retried later from the outgoing
+// queue.
+bool deliver_parcel(const std::string& sock, const tier::core::PeerId& from_user,
+                    const tier::crypto::Digest256& to_id,
+                    const std::array<std::uint8_t, tier::app::kMsgIdLen>& msg_id,
+                    const std::vector<std::uint8_t>& parcel,
+                    std::chrono::seconds window) {
+  tier::app::AppFrame frame;
+  frame.type = tier::app::AppType::payment;
+  frame.flags = tier::app::kFlagWantsReceipt;
+  frame.msg_id = msg_id;
+  frame.payload = parcel;
+  const auto framed = tier::app::encode_app_frame(frame);
+  if (framed.size() > tier::core::kMaxAdminMessageBytes) {
+    std::fputs("deliver: parcel too large for a single message\n", stderr);
+    return false;
+  }
+  constexpr std::uint8_t kHybrid = 2;
+  const auto req = tier::core::encode_admin_send_as(
+      from_user, to_id, kHybrid,
+      std::span<const std::uint8_t>(framed.data(), framed.size()));
+  std::vector<std::uint8_t> reply;
+  const bool sent = query_bytes(sock, req, reply) &&
+                    tier::core::decode_admin_send_as_reply(reply) ==
+                        tier::core::SendStatus::accepted;
+  if (!sent) {
+    return false;
+  }
+  return await_receipt(sock, from_user, msg_id, window);
+}
+
 // tierctl wallet pay --key <seed> --wallet <db> --from-user <user-id>
 //   --to <user-id> --amount <n> [--fee <n>] --validator <ip:port>... [--sock p]
 // Spends a coin the wallet owns (auto-selected), commits it with the validators,
@@ -1626,51 +1683,35 @@ int cmd_wallet_pay(const std::string& sock,
     store->add_coin(c);
   }
 
-  // Deliver the parcel to the recipient over the messaging path.
-  tier::app::AppFrame frame;
-  frame.type = tier::app::AppType::payment;
-  frame.flags = tier::app::kFlagWantsReceipt;
+  // Deliver the parcel to the recipient over the messaging path. Record it in
+  // the outgoing queue first so an undelivered parcel can be resent later
+  // (wallet resend) once the recipient comes online.
+  std::array<std::uint8_t, tier::app::kMsgIdLen> msg_id{};
   {
     std::random_device rd;
-    for (auto& b : frame.msg_id) {
+    for (auto& b : msg_id) {
       b = static_cast<std::uint8_t>(rd());
     }
   }
-  frame.payload = parcel;
-  const auto framed = tier::app::encode_app_frame(frame);
-  bool delivered = false;
-  if (framed.size() > tier::core::kMaxAdminMessageBytes) {
-    std::fputs("wallet pay: parcel too large for a single message\n", stderr);
-  } else {
-    constexpr std::uint8_t kHybrid = 2;
-    const auto req = tier::core::encode_admin_send_as(
-        from_user, to_id, kHybrid,
-        std::span<const std::uint8_t>(framed.data(), framed.size()));
-    std::vector<std::uint8_t> reply;
-    const bool sent = query_bytes(sock, req, reply) &&
-                      tier::core::decode_admin_send_as_reply(reply) ==
-                          tier::core::SendStatus::accepted;
-    tier::cli::OutgoingParcel op;
-    op.msg_id = hex_of(frame.msg_id);
-    op.to_user = to_hex;
-    op.parcel = parcel;
-    op.ts = static_cast<std::int64_t>(std::time(nullptr));
-    op.delivered = false;
-    store->add_outgoing(op);
-    if (sent) {
-      delivered = await_receipt(sock, from_user, frame.msg_id,
-                                std::chrono::seconds(5));
-      if (delivered) {
-        store->mark_delivered(op.msg_id);
-      }
-    }
+  tier::cli::OutgoingParcel op;
+  op.msg_id = hex_of(msg_id);
+  op.to_user = to_hex;
+  op.parcel = parcel;
+  op.ts = static_cast<std::int64_t>(std::time(nullptr));
+  op.delivered = false;
+  store->add_outgoing(op);
+  const bool delivered =
+      deliver_parcel(sock, from_user, to_id, msg_id, parcel,
+                     std::chrono::seconds(5));
+  if (delivered) {
+    store->mark_delivered(op.msg_id);
   }
 
   std::printf("committed tx %s\n  %zu vote(s), %zu validator(s); delivery %s\n",
               tx_hex.c_str(), n_votes, n_reached,
               delivered ? "confirmed"
-                        : "pending (recipient offline? re-run wallet pay or "
-                          "keep the wallet to resend)");
+                        : "pending (recipient offline? run wallet resend "
+                          "later to retry)");
   return 0;
 }
 
@@ -1818,6 +1859,56 @@ int cmd_wallet_receive(const std::string& sock,
   return 0;
 }
 
+// tierctl wallet resend --key <seed> --wallet <db> [--sock <path>]
+// Re-deliver every payment parcel still pending in the outgoing queue (the
+// recipient was offline when it was paid). A delivery receipt marks the parcel
+// delivered. In v0 the sender's user id equals its coin-owner id, so from_user
+// is the wallet owner id and no --from-user is needed.
+int cmd_wallet_resend(const std::string& sock,
+                      const std::vector<std::string_view>& args) {
+  WalletCommon common;
+  if (!parse_wallet_common(args, common)) {
+    return usage();
+  }
+  tier::crypto::NodeIdentity identity = tier::crypto::NodeIdentity::generate();
+  tier::ledger::GenesisFile gen;
+  tier::crypto::Digest256 owner_id{};
+  auto store = wallet_prologue(common.key_file, common.wallet_db,
+                               "wallet resend", identity, gen, owner_id);
+  if (!store) {
+    return 2;
+  }
+  const tier::core::PeerId from_user = owner_id;
+  const auto pending = store->pending_outgoing();
+  if (pending.empty()) {
+    std::printf("no pending parcels\n");
+    return 0;
+  }
+  std::size_t delivered_count = 0;
+  for (const auto& op : pending) {
+    const auto to_id_opt = parse_hex32(op.to_user);
+    const auto msg_id_opt = parse_msg_id(op.msg_id);
+    if (!to_id_opt || !msg_id_opt) {
+      std::fprintf(stderr, "wallet resend: skipping malformed parcel %s\n",
+                   op.msg_id.c_str());
+      continue;
+    }
+    const tier::crypto::Digest256 to_id = *to_id_opt;
+    const std::array<std::uint8_t, tier::app::kMsgIdLen> msg_id = *msg_id_opt;
+    const bool delivered = deliver_parcel(sock, from_user, to_id, msg_id,
+                                          op.parcel, std::chrono::seconds(5));
+    if (delivered) {
+      store->mark_delivered(op.msg_id);
+      ++delivered_count;
+    }
+    std::printf("parcel %s -> %s: %s\n", op.msg_id.c_str(), op.to_user.c_str(),
+                delivered ? "delivered" : "still pending");
+  }
+  std::printf("resend: %zu delivered, %zu still pending\n", delivered_count,
+              pending.size() - delivered_count);
+  return 0;
+}
+
 int cmd_wallet(const std::string& sock,
                const std::vector<std::string_view>& args) {
   if (args.empty()) {
@@ -1836,6 +1927,9 @@ int cmd_wallet(const std::string& sock,
   }
   if (sub == "receive") {
     return cmd_wallet_receive(sock, rest);
+  }
+  if (sub == "resend") {
+    return cmd_wallet_resend(sock, rest);
   }
   return usage();
 }
@@ -1893,6 +1987,9 @@ int usage() {
       "                             subscribe and ingest incoming payments\n"
       "                             (network from TIER_NETWORK; genesis via "
       "TIER_GENESIS)\n"
+      "  wallet resend --key <seed> --wallet <db>\n"
+      "                             re-deliver payment parcels still pending "
+      "(recipient was offline)\n"
       "\n"
       "The socket defaults to " "/run/tierd/tierd.sock"
       ", or $TIER_ADMIN_SOCK.\n",

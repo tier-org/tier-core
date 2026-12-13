@@ -12,6 +12,9 @@
 #      received coin again; the validators reject it - the coin is already spent
 #      (DOUBLE-SPEND of a received coin is refused, same guard as the safety
 #      gate, now reached through the wallet).
+#   4. bob pays carol again while carol is OFFLINE; the parcel is dropped on the
+#      wire (no keeper/queue in v0) and held in bob's outgoing queue. carol comes
+#      back online and `wallet resend` re-delivers it (OFFLINE + SENDER RETRY).
 #
 # Four validators (committee 0, strict >2/3 quorum = 3) double as communicators
 # so the client nodes resolve each other's user ids. In v0 the spend key is the
@@ -59,6 +62,7 @@ validators=(--validator 10.79.1.11:7777 --validator 10.79.1.12:7777 \
 coin_amount=1000000
 hop1=400000   # payer -> bob
 hop2=150000   # bob -> carol (bob keeps hop1 - hop2 change)
+hop3=50000    # bob -> carol again while carol is OFFLINE (resent later)
 
 echo "== staging committed genesis + committee/payer keys, minting bob/carol =="
 rm -rf "$work"; mkdir -p "$work"
@@ -236,9 +240,51 @@ else
 fi
 
 echo
+echo "== 4. bob pays carol while carol is OFFLINE, then resends when she returns =="
+# carol's `wallet receive` is already stopped (step 2). In v0 there is no keeper
+# and no offline queue, so a parcel sent now is dropped on the wire; the sender
+# holds it in its outgoing queue and must resend. bob is the sender (his receive
+# is stopped too, which does not matter - sending needs only a hosted user).
+carol_before="$(balance0 carol /boot/carol.seed /tmp/carol.db)"
+if compose exec -T bob tierctl wallet pay \
+     --key /boot/bob.seed --wallet /tmp/bob.db \
+     --from-user "$bob_user" --to "$carol_user" \
+     --amount "$hop3" --fee 0 "${validators[@]}"; then
+  ok "bob committed the spend to the offline recipient"
+else
+  bad "bob could not commit the spend to the offline recipient"
+fi
+sleep 3
+carol_after_pay="$(balance0 carol /boot/carol.seed /tmp/carol.db)"
+if [ "${carol_after_pay:-0}" = "${carol_before:-0}" ]; then
+  ok "offline recipient did not receive yet (balance still ${carol_before:-0})"
+else
+  bad "offline recipient balance changed without resend (${carol_before:-0} -> ${carol_after_pay:-0})"
+fi
+
+# carol comes back online; let her re-enroll, then bob resends from his queue.
+start_receive carol /boot/carol.seed /tmp/carol.db "$carol_user"
+echo "== carol back online; letting her re-enroll (${settle_seconds}s) =="
+sleep "$settle_seconds"
+if compose exec -T bob tierctl wallet resend \
+     --key /boot/bob.seed --wallet /tmp/bob.db | grep -q "delivered"; then
+  ok "bob resent the pending parcel"
+else
+  bad "bob resend did not report a delivery"
+fi
+carol_final=$((hop2 + hop3))
+if poll_balance0 carol /boot/carol.seed /tmp/carol.db "$carol_final"; then
+  ok "carol received the resent coin (total $carol_final)"
+else
+  bad "carol did not receive the resent coin"
+fi
+stop_receive carol
+
+echo
 if [ "$failures" -eq 0 ]; then
   echo "wallet e2e OK: over-the-wire delivery, multi-hop spend of a received coin,"
-  echo "and double-spend rejection of a received coin all held"
+  echo "double-spend rejection of a received coin, and offline-then-resend delivery"
+  echo "all held"
   exit 0
 fi
 echo "wallet e2e FAILED: $failures check(s) failed"
