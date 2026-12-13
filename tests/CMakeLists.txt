@@ -50,6 +50,21 @@ add_executable(test_ledger_payment_client test_ledger_payment_client.cpp)
 target_link_libraries(test_ledger_payment_client PRIVATE tier::ledger tier::codec tier::crypto tier::options)
 add_test(NAME ledger_payment_client COMMAND test_ledger_payment_client)
 
+# Stateful module substrate (libs/state) M0: Module contract, registry, fold.
+add_executable(test_state_substrate test_state_substrate.cpp)
+target_link_libraries(test_state_substrate PRIVATE tier::state tier::codec tier::crypto tier::options)
+add_test(NAME state_substrate COMMAND test_state_substrate)
+
+# Foundation multisig module (libs/modules/multisig) M1.
+add_executable(test_multisig_module test_multisig_module.cpp)
+target_link_libraries(test_multisig_module PRIVATE tier::module_multisig tier::state tier::codec tier::crypto tier::options)
+add_test(NAME multisig_module COMMAND test_multisig_module)
+
+# Shard consensus (libs/consensus) M2: minimal PBFT over an in-memory network.
+add_executable(test_pbft test_pbft.cpp)
+target_link_libraries(test_pbft PRIVATE tier::consensus tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME pbft COMMAND test_pbft)
+
 # tierctl wallet store (SQLite), compiled straight from the CLI source.
 add_executable(test_cli_wallet test_cli_wallet.cpp
   "${CMAKE_SOURCE_DIR}/apps/cli/src/wallet_store.cpp")
