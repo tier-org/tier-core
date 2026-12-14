@@ -267,6 +267,83 @@ void test_scan_owned_outputs() {
         "stranger owns no outputs");
 }
 
+// A ModuleAuthority that authorizes exactly one (owner, tx_hash) pair.
+class StubAuthority final : public tier::ledger::ModuleAuthority {
+ public:
+  StubAuthority(Owner owner, Digest256 tx) : owner_(owner), tx_(tx) {}
+  [[nodiscard]] bool authorizes(const Owner& owner,
+                                const Digest256& tx_hash) const override {
+    return owner.kind == owner_.kind && owner.id == owner_.id && tx_hash == tx_;
+  }
+
+ private:
+  Owner owner_;
+  Digest256 tx_;
+};
+
+void test_module_spend() {
+  const auto bob = NodeIdentity::generate();
+  const auto cv = make_committee(filled(0x3a));
+  // A module(MDA)-owned genesis coin: keyless owner, id is the instance's MDA.
+  const Owner mda{tier::codec::kOwnerKindModule, filled(0xab)};
+  const Output coin{mda, 0, 1000};
+
+  const auto t = tier::ledger::build_genesis_module_spend(cv, 0, coin,
+                                                          owner_of(bob), 600, 10);
+  check(t.has_value(), "module spend built");
+  if (!t) {
+    return;
+  }
+  // Keyless: the single input carries a zero owner_pub and a zero witness.
+  check(t->witnesses.size() == 1 && t->witnesses[0] == tier::codec::Signature{},
+        "module witness is zero");
+  check(t->body.inputs.size() == 1 &&
+            t->body.inputs[0].owner_pub == tier::crypto::Ed25519PublicKey{},
+        "module input owner_pub is zero");
+  // Change (1000-600-10=390) returns to the same MDA, staying under multisig.
+  check(t->body.outputs.size() == 2 && t->body.outputs[1].owner.kind ==
+                                           tier::codec::kOwnerKindModule &&
+            t->body.outputs[1].owner.id == mda.id &&
+            t->body.outputs[1].amount == 390,
+        "change returns to the MDA");
+
+  const auto tx = tier::ledger::transfer_hash(*t);
+  std::vector<CommitteeVersion> versions;
+  versions.push_back(cv);
+  tier::ledger::VectorCommitteeSet committees(std::move(versions));
+  tier::ledger::VectorGenesisCoins genesis(std::vector<Output>{coin});
+
+  // With no module authority, a module coin cannot be spent.
+  check(!tier::ledger::validate_transfer(*t, committees, genesis, 0,
+                                         cv.network_id, nullptr)
+             .ok,
+        "module spend rejected without authority");
+  // An authority that attests the wrong tx_hash does not authorize it.
+  StubAuthority wrong(mda, filled(0x00));
+  check(!tier::ledger::validate_transfer(*t, committees, genesis, 0,
+                                         cv.network_id, &wrong)
+             .ok,
+        "module spend rejected under wrong tx_hash");
+  // The owning shard attests this tx_hash: the spend validates.
+  StubAuthority right(mda, tx);
+  check(tier::ledger::validate_transfer(*t, committees, genesis, 0,
+                                        cv.network_id, &right)
+            .ok,
+        "module spend validates with authority");
+
+  // Conservation is still enforced: amount + fee must fit the coin.
+  check(!tier::ledger::build_genesis_module_spend(cv, 0, coin, owner_of(bob),
+                                                  1000, 1)
+             .has_value(),
+        "module spend rejects over-spend");
+  // A key-owned coin cannot be spent through the module path.
+  const Output key_coin{owner_of(bob), 0, 1000};
+  check(!tier::ledger::build_genesis_module_spend(cv, 0, key_coin,
+                                                  owner_of(bob), 10, 0)
+             .has_value(),
+        "module path rejects a key-owned coin");
+}
+
 }  // namespace
 
 int main() {
@@ -275,6 +352,7 @@ int main() {
   test_rejections();
   test_tx_spend();
   test_scan_owned_outputs();
+  test_module_spend();
   if (g_failures == 0) {
     std::puts("ledger_payment_client: all checks passed");
   }

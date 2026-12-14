@@ -1,0 +1,112 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+#include "tier/crypto/primitives.hpp"
+
+// Client<->tierd gateway protocol (libs/gateway): the wire messages a thin
+// client (wallet/messenger) exchanges with its local tierd over the client
+// socket. This library is PURE codec - message types and their canonical
+// encode/decode only; the socket transport, session state and routing live in
+// tierd (apps/node) and the client (apps/tier).
+//
+// Trust model: tierd never holds a client's private key. The client proves key
+// possession once (Hello -> Challenge -> Auth over the challenge), then every
+// artifact it puts into the network (a registration record, a sealed message, a
+// signed transfer, a shard envelope) is a pre-signed/pre-sealed blob that the
+// gateway carries verbatim. So those payloads are opaque bytes here: their inner
+// formats belong to other layers (membership, msg, ledger, multisig) and can
+// evolve without changing this protocol.
+//
+// Framing: each message is [type:u8][body]. The transport is responsible for
+// delimiting messages (e.g. a length prefix per frame); this codec encodes and
+// decodes exactly one message.
+namespace tier::gateway {
+
+using tier::crypto::Byte;
+using tier::crypto::ByteSpan;
+
+enum class MsgType : std::uint8_t {
+  kHello = 1,                // client -> node: open, carry the client pubkey
+  kChallenge = 2,            // node -> client: random nonce to sign
+  kAuth = 3,                 // client -> node: signature over the challenge
+  kAuthOk = 4,               // node -> client: session authenticated
+  kRegister = 5,             // client -> node: a client-signed presence record
+  kSendSealed = 6,           // client -> node: a sealed message for a recipient
+  kSubscribe = 7,            // client -> node: start the delivery stream
+  kDeliver = 8,              // node -> client: a sealed message (push)
+  kAck = 9,                  // client -> node: delivered, dequeue it
+  kSubmitTransfer = 10,      // client -> node: submit a signed transfer
+  kSubmitShardEnvelope = 11, // client -> node: forward a shard kSubmit frame
+  kSubmitResult = 12,        // node -> client: outcome of a submit
+  kError = 13,               // node -> client: a refusal / failure
+};
+
+inline constexpr std::size_t kMsgIdLen = 16;
+// Upper bound on any carried blob, so a malformed/hostile frame cannot force a
+// huge allocation. Transfers and sealed messages are well under this.
+inline constexpr std::size_t kMaxBlob = 1u << 20;  // 1 MiB
+
+using Pubkey = std::array<Byte, 32>;
+using Nonce = std::array<Byte, 32>;
+using Signature = std::array<Byte, 64>;
+using MsgId = std::array<Byte, kMsgIdLen>;
+
+struct Hello {
+  Pubkey pubkey{};
+};
+struct Challenge {
+  Nonce nonce{};
+};
+struct Auth {
+  Signature sig{};
+};
+struct AuthOk {};
+struct Register {
+  std::vector<Byte> record;  // opaque: an owner-signed membership/presence record
+};
+struct SendSealed {
+  Pubkey recipient{};
+  std::vector<Byte> sealed;  // opaque: an E2E-sealed message body
+};
+struct Subscribe {};
+struct Deliver {
+  MsgId id{};
+  std::vector<Byte> sealed;
+};
+struct Ack {
+  MsgId id{};
+};
+struct SubmitTransfer {
+  std::vector<Byte> transfer;  // opaque: an encoded, signed ledger::Transfer
+};
+struct SubmitShardEnvelope {
+  std::vector<Byte> frame;  // opaque: a shard_message/kSubmit control frame
+};
+struct SubmitResult {
+  bool ok = false;
+  std::vector<Byte> detail;  // opaque: e.g. an encoded certificate, or a reason
+};
+struct Error {
+  std::uint16_t code = 0;
+  std::string message;
+};
+
+using Message =
+    std::variant<Hello, Challenge, Auth, AuthOk, Register, SendSealed, Subscribe,
+                 Deliver, Ack, SubmitTransfer, SubmitShardEnvelope, SubmitResult,
+                 Error>;
+
+// Encode exactly one message to its canonical bytes ([type:u8][body]).
+[[nodiscard]] std::vector<Byte> encode(const Message& m);
+
+// Decode exactly one message. nullopt if the type tag is unknown, a field is
+// malformed/oversized, or there are trailing bytes (never throws on bad input).
+[[nodiscard]] std::optional<Message> decode(ByteSpan input);
+
+}  // namespace tier::gateway

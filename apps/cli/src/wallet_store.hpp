@@ -51,11 +51,24 @@ struct WalletIdentity {
   std::int64_t created_at = 0;  // unix seconds
 };
 
+// A multisig instance the wallet knows about (created locally or imported). The
+// address (mda) is derived from the random salt alone, so it is stable across
+// signer-set rotations. `members`/`threshold` are the set as the wallet knows it
+// (the initial set at creation; update if the on-chain set is later rotated).
+struct WalletMultisig {
+  std::string label;                 // unique, user-chosen
+  std::string salt;                  // 64 hex (the MDA seed)
+  std::uint16_t threshold = 0;
+  std::vector<std::string> members;  // 64-hex member pubkeys, in order
+  std::string mda;                   // 64 hex, derived from (type, salt)
+};
+
 // The wallet's local persistent store (SQLite): the coins it owns with their
-// proofs, outgoing parcels pending delivery, and the identity keyring. Bound to
-// one network. Mirrors tier::messenger::Store (move-only RAII, schema applied on
-// open). The seed (the money key) is NEVER stored here; it stays a file the user
-// passes per command - the keyring records only the public key and the path.
+// proofs, outgoing parcels pending delivery, the identity keyring, and known
+// multisig instances. Bound to one network. Mirrors tier::messenger::Store
+// (move-only RAII, schema applied on open). The seed (the money key) is NEVER
+// stored here; it stays a file the user passes per command - the keyring records
+// only the public key and the path.
 class WalletStore {
  public:
   // Open (creating and migrating if needed) the database at `path`. nullopt on
@@ -97,6 +110,12 @@ class WalletStore {
   [[nodiscard]] bool remove_identity(const std::string& label);
   [[nodiscard]] std::optional<std::string> active_identity() const;
   [[nodiscard]] bool set_active_identity(const std::string& label);
+
+  // Known multisig instances. add_multisig inserts only if the label is new.
+  [[nodiscard]] bool add_multisig(const WalletMultisig& m);
+  [[nodiscard]] std::optional<WalletMultisig> multisig(
+      const std::string& label) const;
+  [[nodiscard]] std::vector<WalletMultisig> multisigs() const;  // label order
 
  private:
   explicit WalletStore(sqlite3* db) : db_(db) {}

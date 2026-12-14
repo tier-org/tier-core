@@ -10,6 +10,14 @@ add_executable(test_crypto_primitives test_crypto_primitives.cpp)
 target_link_libraries(test_crypto_primitives PRIVATE tier::crypto tier::options)
 add_test(NAME crypto_primitives COMMAND test_crypto_primitives)
 
+add_executable(test_keystore test_keystore.cpp)
+target_link_libraries(test_keystore PRIVATE tier::keystore tier::crypto tier::options)
+add_test(NAME keystore COMMAND test_keystore)
+
+add_executable(test_gateway_protocol test_gateway_protocol.cpp)
+target_link_libraries(test_gateway_protocol PRIVATE tier::gateway tier::options)
+add_test(NAME gateway_protocol COMMAND test_gateway_protocol)
+
 add_executable(test_ed25519_strict test_ed25519_strict.cpp)
 target_link_libraries(test_ed25519_strict PRIVATE tier::crypto tier::options)
 add_test(NAME ed25519_strict COMMAND test_ed25519_strict)

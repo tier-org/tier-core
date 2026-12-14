@@ -22,6 +22,7 @@ void check(bool ok, const char* what) {
 using tier::cli::OutgoingParcel;
 using tier::cli::WalletCoin;
 using tier::cli::WalletIdentity;
+using tier::cli::WalletMultisig;
 using tier::cli::WalletStore;
 
 WalletCoin genesis_coin(const std::string& id, std::uint64_t amount,
@@ -117,6 +118,25 @@ int main() {
           "active cleared when the active identity is removed");
     check(!store->remove_identity("bob"), "removing a gone identity is false");
     check(store->identities().size() == 1, "one identity remains");
+
+    // Multisig instances: add, dup-reject, members round-trip (order preserved).
+    WalletMultisig m;
+    m.label = "foundation";
+    m.salt = std::string(64, '5');
+    m.threshold = 2;
+    m.members = {std::string(64, '1'), std::string(64, '2'),
+                 std::string(64, '3'), std::string(64, '4')};
+    m.mda = std::string(64, 'f');
+    check(store->add_multisig(m), "add multisig");
+    check(!store->add_multisig(m), "duplicate multisig label rejected");
+    const auto got_m = store->multisig("foundation");
+    check(got_m && got_m->threshold == 2 && got_m->mda == m.mda,
+          "multisig fields round-trip");
+    check(got_m && got_m->members.size() == 4 &&
+              got_m->members[0] == std::string(64, '1') &&
+              got_m->members[3] == std::string(64, '4'),
+          "multisig members round-trip in order");
+    check(store->multisigs().size() == 1, "one multisig listed");
   }
 
   // Reopen: coins persist and the network binding is still enforced.
@@ -130,6 +150,7 @@ int main() {
       check(!store->bind_network("localnet", "ffff"),
             "still rejects wrong network after reopen");
       check(store->identities().size() == 1, "identities persisted across reopen");
+      check(store->multisigs().size() == 1, "multisigs persisted across reopen");
     }
   }
 

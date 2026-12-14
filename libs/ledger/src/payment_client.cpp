@@ -72,6 +72,43 @@ std::optional<Transfer> build_genesis_spend(
                                      amount, fee, {});
 }
 
+std::optional<Transfer> build_genesis_module_spend(
+    const CommitteeVersion& committee, std::uint16_t genesis_index,
+    const Output& coin, const Owner& recipient, std::uint64_t amount,
+    std::uint64_t fee) {
+  if (amount == 0) {
+    return std::nullopt;
+  }
+  if (coin.owner.kind != tier::codec::kOwnerKindModule) {
+    return std::nullopt;
+  }
+  // Conservation: amount + fee must not exceed the coin (no unsigned overflow).
+  if (amount > coin.amount || fee > coin.amount - amount) {
+    return std::nullopt;
+  }
+  const std::uint64_t change = coin.amount - amount - fee;
+
+  InputRef in;
+  in.coin_id = tier::codec::compute_coin_id(committee.network_id, genesis_index);
+  in.owner_pub = {};  // module input: keyless, owner_pub must be zero
+  in.source = InputSource::genesis;
+  in.genesis_index = genesis_index;
+
+  Transfer t;
+  t.body.network_id = committee.network_id;
+  t.body.committee_hash = tier::codec::committee_version_hash(committee);
+  t.body.inputs = {in};
+  t.body.outputs.push_back(Output{recipient, coin.asset_id, amount});
+  if (change > 0) {
+    // Change returns to the same module (its MDA), staying under the multisig.
+    t.body.outputs.push_back(Output{coin.owner, coin.asset_id, change});
+  }
+  t.body.fee = fee;
+  // A genesis input needs no input proof. Module input: witness must be zero.
+  t.witnesses = {Signature{}};
+  return t;
+}
+
 std::optional<Transfer> build_tx_spend(
     const CommitteeVersion& committee, const tier::crypto::Ed25519Signer& owner,
     const TransferBody& parent_body, const Certificate& parent_cert,

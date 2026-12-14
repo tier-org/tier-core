@@ -35,6 +35,22 @@ using tier::codec::TransferBody;
     std::uint16_t genesis_index, const Output& coin, const Owner& recipient,
     std::uint64_t amount, std::uint64_t fee);
 
+// Build a transfer that spends ONE genesis coin owned by a module (kind=module,
+// MDA). A module coin is keyless, so this takes no signer: the input's owner_pub
+// and witness are left zero, and the spend is authorized at validation time by
+// the owning shard's module authority attesting this transfer's tx_hash (the
+// multisig approvals). `coin` is the coin's creating output; coin.owner must be a
+// module owner (kind=module) whose id is the instance's MDA. Pays `amount` of
+// coin.asset_id to `recipient` and returns the remainder as change to the SAME
+// module (its MDA), so change stays under the multisig (no change output when the
+// remainder is zero). Returns std::nullopt if coin.owner is not a module owner,
+// amount == 0, or amount + fee exceeds coin.amount. A genesis input needs no
+// input proof, so the result carries none.
+[[nodiscard]] std::optional<Transfer> build_genesis_module_spend(
+    const CommitteeVersion& committee, std::uint16_t genesis_index,
+    const Output& coin, const Owner& recipient, std::uint64_t amount,
+    std::uint64_t fee);
+
 // Build and sign a transfer that spends ONE coin created by a prior transaction.
 // `parent_body` is that transaction's signed body and `parent_cert` its quorum
 // certificate (together the input proof); the spent coin is

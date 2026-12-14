@@ -50,6 +50,13 @@ constexpr const char* kSchema =
     "  pubkey     TEXT NOT NULL,"
     "  seed_path  TEXT NOT NULL,"
     "  created_at INTEGER NOT NULL"
+    ");"
+    "CREATE TABLE IF NOT EXISTS multisigs("
+    "  label     TEXT PRIMARY KEY,"
+    "  salt      TEXT NOT NULL,"
+    "  threshold INTEGER NOT NULL,"
+    "  members   TEXT NOT NULL,"  // space-separated 64-hex pubkeys
+    "  mda       TEXT NOT NULL"
     ");";
 
 void bind_text(sqlite3_stmt* st, int idx, const std::string& s) {
@@ -439,6 +446,100 @@ bool WalletStore::set_active_identity(const std::string& label) {
   }
   set_meta(db_, "active_identity", label);
   return true;
+}
+
+namespace {
+
+std::string join_members(const std::vector<std::string>& members) {
+  std::string out;
+  for (std::size_t i = 0; i < members.size(); ++i) {
+    if (i != 0) {
+      out += ' ';
+    }
+    out += members[i];
+  }
+  return out;
+}
+
+std::vector<std::string> split_members(const std::string& s) {
+  std::vector<std::string> out;
+  std::size_t start = 0;
+  while (start < s.size()) {
+    const std::size_t sp = s.find(' ', start);
+    const std::size_t end = (sp == std::string::npos) ? s.size() : sp;
+    if (end > start) {
+      out.push_back(s.substr(start, end - start));
+    }
+    start = end + 1;
+  }
+  return out;
+}
+
+}  // namespace
+
+bool WalletStore::add_multisig(const WalletMultisig& m) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "INSERT OR IGNORE INTO multisigs(label, salt, "
+                         "threshold, members, mda) VALUES(?1,?2,?3,?4,?5)",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  bind_text(st, 1, m.label);
+  bind_text(st, 2, m.salt);
+  sqlite3_bind_int(st, 3, m.threshold);
+  const std::string joined = join_members(m.members);
+  bind_text(st, 4, joined);
+  bind_text(st, 5, m.mda);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+  return sqlite3_changes(db_) > 0;
+}
+
+std::optional<WalletMultisig> WalletStore::multisig(
+    const std::string& label) const {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "SELECT label, salt, threshold, members, mda FROM "
+                         "multisigs WHERE label=?1",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return std::nullopt;
+  }
+  bind_text(st, 1, label);
+  std::optional<WalletMultisig> out;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    WalletMultisig m;
+    m.label = column_text(st, 0);
+    m.salt = column_text(st, 1);
+    m.threshold = static_cast<std::uint16_t>(sqlite3_column_int(st, 2));
+    m.members = split_members(column_text(st, 3));
+    m.mda = column_text(st, 4);
+    out = std::move(m);
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
+std::vector<WalletMultisig> WalletStore::multisigs() const {
+  std::vector<WalletMultisig> out;
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "SELECT label, salt, threshold, members, mda FROM "
+                         "multisigs ORDER BY label",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return out;
+  }
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    WalletMultisig m;
+    m.label = column_text(st, 0);
+    m.salt = column_text(st, 1);
+    m.threshold = static_cast<std::uint16_t>(sqlite3_column_int(st, 2));
+    m.members = split_members(column_text(st, 3));
+    m.mda = column_text(st, 4);
+    out.push_back(std::move(m));
+  }
+  sqlite3_finalize(st);
+  return out;
 }
 
 }  // namespace tier::cli
