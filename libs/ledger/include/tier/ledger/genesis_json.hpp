@@ -20,13 +20,26 @@
 //   {
 //     "network": "<name>",
 //     "committee": [ { "key": "<64-hex ed25519 pubkey>", "weight": <u32 > 0> }, ... ],
-//     "coins":     [ { "owner": "<64-hex ed25519 pubkey>", "asset": <u32>,
-//                      "amount": <u64 > 0> }, ... ]
+//     "modules":   [ { "type": <u16>, "salt": "<64-hex>", "threshold": <u16 > 0>,
+//                      "members": [ "<64-hex pubkey>", ... ] }, ... ],
+//     "coins":     [ { "module": <index into modules>,  // MDA-owned coin
+//                      "asset": <u32>, "amount": <u64 > 0> },
+//                    { "owner": "<64-hex>", "kind": <1|3, optional, default 1>,
+//                      "asset": <u32>, "amount": <u64 > 0> }, ... ]
 //   }
 //
 // committee members are 1..64; the file may list them in any order (the loader
-// sorts by node_key and rejects duplicates). coins are 0..65535; each becomes a
-// genesis Output owned by sha256(owner-pubkey) at its position (genesis_index).
+// sorts by node_key and rejects duplicates). "modules" (optional, 0..255)
+// declares state-module instances: each instance's address is keyless and
+// derived from its random "salt" alone (compute_module_address(type, salt)), so
+// its signer set can rotate later without moving the address; "threshold"/
+// "members" are the INITIAL signer set. coins are 0..65535; each becomes a
+// genesis Output at its position (genesis_index). A coin is owned either by a
+// module - "module" names a modules[] index and the owner is that instance's MDA
+// (kind=3, keyless, spent only on the owning shard's quorum certificate) - or by
+// a key: "owner" with "kind" 1 (default; "owner" is the pubkey, owner id is
+// sha256(pubkey)) or 3 ("owner" is a 32-byte MDA used verbatim). "module" and
+// "owner" are mutually exclusive.
 //
 // The network identity is derived from the CONTENT, not from the network name
 // alone: network_id = tagged_hash("tier-network-v1", canonical(name, sorted
@@ -46,7 +59,8 @@ using tier::crypto::Digest256;
 [[nodiscard]] Digest256 compute_network_id(
     std::string_view network,
     const std::vector<tier::codec::CommitteeMember>& sorted_members,
-    const std::vector<Output>& outputs);
+    const std::vector<Output>& outputs,
+    const std::vector<GenesisModule>& modules);
 
 // Parse and validate a genesis JSON document. On success returns a GenesisFile
 // whose committee is version 0 with network_id derived from the content

@@ -11,11 +11,19 @@
 
 // Foundation multisig: the first state module (M1), and the custodian of the
 // mainnet genesis emission. A coin is owned by this instance's MDA
-// (owner.kind=module); to spend it, a threshold t of the n member keys must
-// approve the exact spend, identified by the transfer's tx_hash. When the t-th
-// distinct valid approval lands, apply() emits an authorize-spend Output that
-// the fast-path (M3) accepts - via the shard quorum-certificate over it - as the
-// authority to spend the MDA-owned coin.
+// (owner.kind=module); to spend it, a threshold t of the current n member keys
+// must approve the exact spend, identified by the transfer's tx_hash. When the
+// t-th distinct valid approval lands, apply() emits an authorize-spend Output
+// that the fast-path (M3) accepts - via the shard quorum-certificate over it -
+// as the authority to spend the MDA-owned coin.
+//
+// Mutable signer set, stable address (the Gnosis Safe model): the instance MDA
+// is derived from a random creation salt, NOT from the member set, so the owner
+// set can change while the address - and therefore the genesis coin owned by it
+// - stays put. Owner management (add/remove members, change threshold) is itself
+// a multisig transaction: a "set-config" proposal that the current threshold of
+// current members must approve, exactly like a spend. A monotonic config_epoch
+// pins each change to the state it was approved against and blocks replay.
 //
 // Pure and deterministic, no I/O: signature verification (ed25519_verify_strict)
 // is itself a pure function, so it runs inside apply() and folds identically on
@@ -34,20 +42,33 @@ inline constexpr std::uint16_t kType = 0x0001;
 // tx_hash now authorized.
 inline constexpr std::uint16_t kOutputAuthorizeSpend = 0x0001;
 
+// Request op tag (first byte of every request). A spend authorizes an external
+// transfer by its tx_hash; a set-config rotates the member set / threshold.
+inline constexpr std::uint8_t kOpSpend = 0x00;
+inline constexpr std::uint8_t kOpSetConfig = 0x01;
+
+// Creation salt length (the random MDA seed) and the set-config signing domain.
+inline constexpr std::size_t kSaltLen = 32;
+inline constexpr char kSetConfigDomain[] = "tier-ms-setcfg-v1";
+
 // Hard limits (strict-codec discipline; bounds apply() cost and state growth).
 inline constexpr std::size_t kMaxMembers = 64;
 inline constexpr std::size_t kMaxPending = 1024;     // open proposals
 inline constexpr std::size_t kMaxAuthorized = 65535;  // retained authorizations
 
-// One open proposal: the spend being approved and who has approved it so far.
+// One open proposal: the digest being approved, its op/payload (so the quorum
+// knows what to execute), and who has approved it so far.
 struct Proposal {
-  Digest256 tx_hash{};
+  std::uint8_t op = kOpSpend;
+  Digest256 digest{};                    // signed digest (== tx_hash for a spend)
+  std::vector<Byte> payload;             // empty for a spend; set-config bytes
   std::vector<std::uint16_t> approvers;  // member indices, in approval order
 };
 
 // The full instance state (decoded). authorized/pending are in deterministic
 // insertion order (the consensus-ordered request log drives insertions).
 struct MultisigState {
+  std::uint64_t config_epoch = 0;     // bumped on every applied set-config
   std::uint16_t threshold = 0;
   std::vector<Ed25519PublicKey> members;
   std::vector<Digest256> authorized;  // tx_hashes already authorized (once each)
@@ -56,17 +77,34 @@ struct MultisigState {
 
 // --- Codec helpers (also used by M3 and tests) ----------------------------
 
-// Instance creation config: threshold + ordered member keys. This is exactly
-// what MultisigModule::init() consumes, and what the instance MDA will commit to
-// (M4). Deterministic: identical config -> identical bytes.
+// Instance creation config: threshold + ordered member keys + the 32-byte
+// random salt. This is exactly what MultisigModule::init() consumes. The salt is
+// the instance's MDA seed (compute_module_address(kType, salt)); the member set
+// is the INITIAL set only (it may be rotated later via set-config). Deterministic.
 [[nodiscard]] std::vector<Byte> encode_config(
-    std::uint16_t threshold, const std::vector<Ed25519PublicKey>& members);
+    std::uint16_t threshold, const std::vector<Ed25519PublicKey>& members,
+    const Digest256& salt);
 
-// An "approve" request: one member signs tx_hash with their member key. The
+// A spend "approve" request: one member signs tx_hash with their member key. The
 // first approval for a tx_hash opens the proposal; later ones add to it.
-[[nodiscard]] std::vector<Byte> encode_approve(const Digest256& tx_hash,
-                                               std::uint16_t member_index,
-                                               ByteSpan signature);
+[[nodiscard]] std::vector<Byte> encode_spend_approve(const Digest256& tx_hash,
+                                                     std::uint16_t member_index,
+                                                     ByteSpan signature);
+
+// The canonical set-config payload: the epoch it applies to (must equal the
+// instance's current config_epoch) plus the NEW threshold and member set.
+[[nodiscard]] std::vector<Byte> encode_set_config_payload(
+    std::uint64_t epoch, std::uint16_t new_threshold,
+    const std::vector<Ed25519PublicKey>& new_members);
+
+// The digest a member signs to approve a set-config payload (domain-separated
+// from a spend tx_hash). This is what goes in the request's digest field.
+[[nodiscard]] Digest256 set_config_digest(ByteSpan payload);
+
+// A set-config "approve" request: member signs set_config_digest(payload). The
+// full payload rides along so every replica can execute the change at threshold.
+[[nodiscard]] std::vector<Byte> encode_set_config_approve(
+    ByteSpan payload, std::uint16_t member_index, ByteSpan signature);
 
 // Decode the serialized instance state (for M3/tests/inspection). nullopt on any
 // malformed encoding.

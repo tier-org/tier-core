@@ -28,7 +28,24 @@ void check(bool ok, const char* what) {
 }
 
 using tier::codec::Output;
+using tier::crypto::ByteSpan;
 using tier::crypto::Digest256;
+
+// Decode 64 hex chars into a 32-byte array (for the module-coin MDA check).
+Digest256 parse_hex32(const char* hex) {
+  Digest256 out{};
+  const auto nib = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return 0;
+  };
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    out[i] = static_cast<tier::crypto::Byte>((nib(hex[2 * i]) << 4) |
+                                             nib(hex[2 * i + 1]));
+  }
+  return out;
+}
 
 // Three committee keys and a payer/owner key, all fixed hex so the test is
 // deterministic and the derived network_id is stable across runs.
@@ -96,7 +113,7 @@ void test_valid() {
   // network_id is derived from the content: recomputing it from the parsed
   // committee + coins reproduces the stored value.
   const auto derived = tier::ledger::compute_network_id(
-      "localnet", g->committee.members, g->outputs);
+      "localnet", g->committee.members, g->outputs, g->modules);
   check(derived == g->committee.network_id, "network_id derived from content");
 }
 
@@ -153,6 +170,89 @@ void test_accessors() {
   check(committees.find(0, zero) == nullptr, "wrong hash refused");
 }
 
+// A module/MDA-owned genesis coin (the foundation emission): kind 3, owner used
+// verbatim as the 32-byte MDA (not hashed).
+void test_module_coin() {
+  const std::string json = std::string(R"({
+    "network": "localnet",
+    "committee": [ { "key": ")") +
+                         kKeyA + R"(", "weight": 1 } ],
+    "coins": [
+      { "owner": ")" +
+                         kOwner + R"(", "asset": 0, "amount": 1000000000000000000, "kind": 3 }
+    ]
+  })";
+  std::string err;
+  const auto g = tier::ledger::load_genesis_json(json, "localnet", &err);
+  check(g.has_value(), "module-coin genesis loads");
+  if (!g) {
+    std::fprintf(stderr, "  (error: %s)\n", err.c_str());
+    return;
+  }
+  check(g->outputs.size() == 1, "one module coin");
+  check(g->outputs[0].owner.kind == tier::codec::kOwnerKindModule,
+        "owner kind is module");
+  // The MDA is the owner hex verbatim, NOT sha256(owner).
+  const auto raw = parse_hex32(kOwner);
+  check(g->outputs[0].owner.id == raw, "module owner id is the MDA verbatim");
+  check(g->outputs[0].owner.id != tier::crypto::sha256(
+                                      ByteSpan(raw.data(), raw.size())),
+        "module owner id is not sha256(owner)");
+  check(g->outputs[0].amount == 1000000000000000000ULL, "full supply amount");
+}
+
+// A declared module instance + a coin that references it by index: the loader
+// derives the MDA from the salt and sets the coin owner to it.
+void test_module_instance() {
+  constexpr const char* kSalt =
+      "00000000000000000000000000000000000000000000000000000000000000ff";
+  const std::string json = std::string(R"({
+    "network": "localnet",
+    "committee": [ { "key": ")") +
+                         kKeyA + R"(", "weight": 1 } ],
+    "modules": [
+      { "type": 1, "salt": ")" +
+                         kSalt + R"(", "threshold": 2,
+        "members": [ ")" +
+                         kKeyA + R"(", ")" + kKeyB + R"(", ")" + kKeyC + R"(" ] }
+    ],
+    "coins": [
+      { "module": 0, "asset": 0, "amount": 1000000000000000000 }
+    ]
+  })";
+  std::string err;
+  const auto g = tier::ledger::load_genesis_json(json, "localnet", &err);
+  check(g.has_value(), "module-instance genesis loads");
+  if (!g) {
+    std::fprintf(stderr, "  (error: %s)\n", err.c_str());
+    return;
+  }
+  check(g->modules.size() == 1, "one module instance");
+  check(g->modules[0].type == 1 && g->modules[0].threshold == 2 &&
+            g->modules[0].members.size() == 3,
+        "module fields parsed");
+  const auto salt = parse_hex32(kSalt);
+  const auto mda = tier::codec::compute_module_address(
+      1, ByteSpan(salt.data(), salt.size()));
+  check(g->modules[0].mda == mda, "mda derived from salt alone");
+  check(g->outputs.size() == 1 &&
+            g->outputs[0].owner.kind == tier::codec::kOwnerKindModule &&
+            g->outputs[0].owner.id == mda,
+        "coin owner is the referenced instance's MDA");
+
+  // Rejections specific to the module path.
+  const std::string both = std::string(R"({"network":"n","committee":[{"key":")") +
+      kKeyA + R"(","weight":1}],"modules":[{"type":1,"salt":")" + kSalt +
+      R"(","threshold":1,"members":[")" + kKeyA +
+      R"("]}],"coins":[{"module":0,"owner":")" + kOwner +
+      R"(","asset":0,"amount":1}]})";
+  check(!load_ok(both, "n"), "coin with both module and owner rejected");
+  const std::string bad_idx =
+      std::string(R"({"network":"n","committee":[{"key":")") + kKeyA +
+      R"(","weight":1}],"coins":[{"module":0,"asset":0,"amount":1}]})";
+  check(!load_ok(bad_idx, "n"), "coin module index out of range rejected");
+}
+
 void test_rejections() {
   check(!load_ok("not json", "localnet"), "non-JSON rejected");
   check(!load_ok("[]", "localnet"), "non-object root rejected");
@@ -191,6 +291,19 @@ void test_rejections() {
   }
   // Trailing bytes after the object.
   check(!load_ok(sample_json() + " x", "localnet"), "trailing bytes rejected");
+  // Reserved/unknown owner kinds are refused (only 1 and 3 are accepted).
+  {
+    std::string j = std::string(R"({"network":"n","committee":[{"key":")") +
+                    kKeyA + R"(","weight":1}],"coins":[{"owner":")" + kOwner +
+                    R"(","asset":0,"amount":1,"kind":2}]})";
+    check(!load_ok(j, "n"), "reserved owner kind 2 rejected");
+  }
+  {
+    std::string j = std::string(R"({"network":"n","committee":[{"key":")") +
+                    kKeyA + R"(","weight":1}],"coins":[{"owner":")" + kOwner +
+                    R"(","asset":0,"amount":1,"kind":9}]})";
+    check(!load_ok(j, "n"), "unknown owner kind rejected");
+  }
 }
 
 }  // namespace
@@ -199,6 +312,8 @@ int main() {
   test_valid();
   test_identity_binds_content();
   test_accessors();
+  test_module_coin();
+  test_module_instance();
   test_rejections();
   if (g_failures == 0) {
     std::puts("ledger_genesis: all checks passed");

@@ -71,6 +71,25 @@ add_executable(test_shard_multisig_e2e test_shard_multisig_e2e.cpp)
 target_link_libraries(test_shard_multisig_e2e PRIVATE tier::consensus tier::module_multisig tier::state tier::ledger tier::codec tier::crypto tier::options)
 add_test(NAME shard_multisig_e2e COMMAND test_shard_multisig_e2e)
 
+# Shard persistence/recovery (design section 4): durable committed log on
+# SQLite, snapshot + tail replay, identity binding, tamper detection. Links
+# sqlite directly to corrupt a row for the tamper case.
+add_executable(test_shard_persist test_shard_persist.cpp)
+target_link_libraries(test_shard_persist PRIVATE tier::consensus tier::state tier::ledger tier::codec tier::crypto tier::sqlite tier::options)
+add_test(NAME shard_persist COMMAND test_shard_persist)
+
+# Catch-up of a lagging replica (design section 6): fetch the committed tail from
+# a peer and re-verify every entry before folding it.
+add_executable(test_shard_catchup test_shard_catchup.cpp)
+target_link_libraries(test_shard_catchup PRIVATE tier::consensus tier::state tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME shard_catchup COMMAND test_shard_catchup)
+
+# The node's shard wiring (apps/node shard_service), compiled straight from the
+# node source and driven over an in-memory bus (no libs/net).
+add_executable(test_shard_service test_shard_service.cpp ${CMAKE_SOURCE_DIR}/apps/node/src/shard_service.cpp)
+target_link_libraries(test_shard_service PRIVATE tier::consensus tier::module_multisig tier::state tier::ledger tier::core tier::codec tier::crypto tier::options)
+add_test(NAME shard_service COMMAND test_shard_service)
+
 # tierctl wallet store (SQLite), compiled straight from the CLI source.
 add_executable(test_cli_wallet test_cli_wallet.cpp
   "${CMAKE_SOURCE_DIR}/apps/cli/src/wallet_store.cpp")

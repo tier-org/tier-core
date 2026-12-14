@@ -1,5 +1,6 @@
-add_executable(tierd src/main.cpp)
-target_link_libraries(tierd PRIVATE tier::net tier::app tier::ledger tier::crypto tier::options)
+add_executable(tierd src/main.cpp src/shard_service.cpp)
+target_link_libraries(tierd PRIVATE tier::net tier::app tier::ledger tier::crypto
+  tier::consensus tier::module_multisig tier::state tier::options)
 
 include(GNUInstallDirs)
 install(TARGETS tierd RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

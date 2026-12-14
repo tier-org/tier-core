@@ -85,6 +85,7 @@ struct Harness {
   };
   std::deque<Msg> bus;
   std::function<bool(std::uint16_t, std::uint16_t, ByteSpan)> drop;
+  bool duplicate = false;  // deliver every message twice (idempotence check)
   cns::PbftReplica::Clock::time_point now;
 
   explicit Harness(std::size_t members)
@@ -150,6 +151,9 @@ struct Harness {
         continue;
       }
       reps[m.to]->handle(now, m.from, m.bytes);
+      if (duplicate) {
+        reps[m.to]->handle(now, m.from, m.bytes);
+      }
     }
   }
 
@@ -195,10 +199,12 @@ std::vector<Byte> sign_preprepare(const Harness& h, std::uint16_t sender,
   return cns::encode_preprepare(pp);
 }
 
-std::vector<Byte> sign_prepare(const Harness& h, std::uint16_t sender,
-                               std::uint64_t view, std::uint64_t seq,
-                               const Digest256& req_digest,
-                               const Digest256& result_digest) {
+// Prepare for `sender`, signed by committee member `signer_idx` (equal to
+// `sender` for a genuine message; differ to forge a bad signature).
+std::vector<Byte> sign_prepare_as(const Harness& h, std::uint16_t sender,
+                                  std::uint16_t signer_idx, std::uint64_t view,
+                                  std::uint64_t seq, const Digest256& req_digest,
+                                  const Digest256& result_digest) {
   cns::Prepare p;
   p.committee_number = h.committee.number;
   p.committee_hash = tier::codec::committee_version_hash(h.committee);
@@ -210,9 +216,41 @@ std::vector<Byte> sign_prepare(const Harness& h, std::uint16_t sender,
   const std::vector<Byte> in = cns::pbft_signing_input(
       p.committee_hash, view, seq, cns::MsgType::kPrepare, req_digest,
       result_digest);
-  const std::vector<Byte> s = h.ids[sender].signer().sign(in);
+  const std::vector<Byte> s = h.ids[signer_idx].signer().sign(in);
   std::copy(s.begin(), s.end(), p.sig.begin());
   return cns::encode_prepare(p);
+}
+
+std::vector<Byte> sign_prepare(const Harness& h, std::uint16_t sender,
+                               std::uint64_t view, std::uint64_t seq,
+                               const Digest256& req_digest,
+                               const Digest256& result_digest) {
+  return sign_prepare_as(h, sender, sender, view, seq, req_digest, result_digest);
+}
+
+// A genuine Commit from `sender` (both the PBFT commit signature and the result
+// vote signed by that member's key).
+std::vector<Byte> sign_commit(const Harness& h, std::uint16_t sender,
+                              std::uint64_t view, std::uint64_t seq,
+                              const Digest256& req_digest,
+                              const Digest256& result_digest) {
+  cns::Commit c;
+  c.committee_number = h.committee.number;
+  c.committee_hash = tier::codec::committee_version_hash(h.committee);
+  c.view = view;
+  c.seq = seq;
+  c.sender_index = sender;
+  c.req_digest = req_digest;
+  c.result_digest = result_digest;
+  const std::vector<Byte> in = cns::pbft_signing_input(
+      c.committee_hash, view, seq, cns::MsgType::kCommit, req_digest,
+      result_digest);
+  const std::vector<Byte> s = h.ids[sender].signer().sign(in);
+  std::copy(s.begin(), s.end(), c.sig.begin());
+  c.result_vote_sig =
+      tier::ledger::make_vote(h.ids[sender].signer(), h.committee, result_digest)
+          .signature;
+  return cns::encode_commit(c);
 }
 
 // --- tests -----------------------------------------------------------------
@@ -359,14 +397,129 @@ void test_equivocation_safety() {
   check(h.reps[3]->last_committed_seq() == 0, "equivocation: B never commits");
 }
 
+// Canonical round-trip (encode(decode(x)) == x) and trailing-byte reject for the
+// commit, view-change and new-view messages (preprepare/prepare are covered in
+// test_codec_roundtrip).
+void test_codec_all_messages() {
+  Harness h(4);
+  const Digest256 rd = sha_req(be64_bytes(1));
+  const Digest256 res = result_of(0, 1);
+
+  const std::vector<Byte> commit = sign_commit(h, 1, 0, 1, rd, res);
+  const std::optional<cns::Commit> cdec = cns::decode_commit(commit);
+  check(cdec && cns::encode_commit(*cdec) == commit, "commit round-trips");
+
+  // Hand-built view-change carrying a prepared proof.
+  cns::ViewChange vc;
+  vc.committee_number = h.committee.number;
+  vc.committee_hash = tier::codec::committee_version_hash(h.committee);
+  vc.new_view = 1;
+  vc.sender_index = 1;
+  vc.last_committed_seq = 0;
+  vc.has_prepared = true;
+  vc.prepared.prepared_view = 0;
+  vc.prepared.seq = 1;
+  vc.prepared.request = be64_bytes(1);
+  vc.prepared.req_digest = rd;
+  vc.prepared.result_digest = res;
+  cns::Signature sg{};
+  sg.fill(0xAB);
+  vc.prepared.prepares = {{0, sg}, {2, sg}};
+  vc.sig = sg;
+  const std::vector<Byte> vcb = cns::encode_view_change(vc);
+  const std::optional<cns::ViewChange> vdec = cns::decode_view_change(vcb);
+  check(vdec && cns::encode_view_change(*vdec) == vcb, "view-change round-trips");
+
+  cns::NewView nv;
+  nv.committee_number = h.committee.number;
+  nv.committee_hash = vc.committee_hash;
+  nv.new_view = 1;
+  nv.sender_index = 1;
+  nv.view_changes = {vc};
+  nv.has_proposal = false;
+  nv.sig = sg;
+  const std::vector<Byte> nvb = cns::encode_new_view(nv);
+  const std::optional<cns::NewView> ndec = cns::decode_new_view(nvb);
+  check(ndec && cns::encode_new_view(*ndec) == nvb, "new-view round-trips");
+
+  for (const std::vector<Byte>* enc : {&commit, &vcb, &nvb}) {
+    std::vector<Byte> bad = *enc;
+    bad.push_back(0);
+    const bool rejected = !cns::decode_commit(bad) &&
+                          !cns::decode_view_change(bad) &&
+                          !cns::decode_new_view(bad);
+    check(rejected, "trailing byte rejected across message decoders");
+  }
+}
+
+// A forged signature (right structure, wrong signer) is ignored: it cannot push
+// a value to quorum; only genuinely signed prepares/commits do.
+void test_forged_signature() {
+  Harness h(4);  // leader of view 0 is member 0; quorum is 3 of 4
+  const std::vector<Byte> req = be64_bytes(5);
+  const Digest256 rd = sha_req(req);
+  const Digest256 res = result_of(0, 5);
+
+  // Drive replica 1 directly (no pump) so we control exactly what it sees.
+  h.reps[1]->handle(h.now, 0, sign_preprepare(h, 0, 0, 1, req, res));  // self-prepares (1)
+
+  // Forged prepares claiming members 0 and 2, each signed by member 3's key.
+  h.reps[1]->handle(h.now, 0, sign_prepare_as(h, 0, 3, 0, 1, rd, res));
+  h.reps[1]->handle(h.now, 2, sign_prepare_as(h, 2, 3, 0, 1, rd, res));
+  check(h.reps[1]->last_committed_seq() == 0, "forged prepares do not reach quorum");
+
+  // Genuine prepares from 0 and 2 -> prepared; genuine commits -> committed.
+  h.reps[1]->handle(h.now, 0, sign_prepare(h, 0, 0, 1, rd, res));
+  h.reps[1]->handle(h.now, 2, sign_prepare(h, 2, 0, 1, rd, res));
+  h.reps[1]->handle(h.now, 0, sign_commit(h, 0, 0, 1, rd, res));
+  h.reps[1]->handle(h.now, 2, sign_commit(h, 2, 0, 1, rd, res));
+  check(h.reps[1]->last_committed_seq() == 1 && h.value[1] == 5,
+        "genuine quorum commits after forged ones ignored");
+}
+
+// Delivering every message twice must not double-apply or break the protocol.
+void test_duplicate_delivery() {
+  Harness h(4);
+  h.duplicate = true;
+  h.submit_all(be64_bytes(5));
+  bool ok = true;
+  for (std::size_t i = 0; i < h.n; ++i) {
+    ok = ok && h.reps[i]->last_committed_seq() == 1 &&
+         h.decisions[i].size() == 1 && h.value[i] == 5;
+  }
+  check(ok, "duplicate delivery: exactly one commit, no double-apply");
+}
+
+// Normal-case commit at other committee sizes: k=1 (trivial) and k=7 (f=2).
+void test_committee_sizes() {
+  {
+    Harness h(1);
+    h.submit_all(be64_bytes(4));
+    check(h.reps[0]->last_committed_seq() == 1 && h.value[0] == 4, "k=1 commits");
+  }
+  {
+    Harness h(7);
+    h.submit_all(be64_bytes(6));
+    bool ok = true;
+    for (std::size_t i = 0; i < h.n; ++i) {
+      ok = ok && h.reps[i]->last_committed_seq() == 1 && h.value[i] == 6;
+    }
+    check(ok, "k=7 (f=2) commits on all replicas");
+  }
+}
+
 }  // namespace
 
 int main() {
   test_codec_roundtrip();
+  test_codec_all_messages();
   test_normal_case();
   test_leader_crash_recovery();
   test_carry_forward_safety();
   test_equivocation_safety();
+  test_forged_signature();
+  test_duplicate_delivery();
+  test_committee_sizes();
   if (g_failures == 0) {
     std::puts("all pbft (M2) tests passed");
   }

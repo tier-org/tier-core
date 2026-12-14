@@ -27,12 +27,21 @@
 //   [payments]                     # the owned-object payment layer
 //   store = "/var/lib/tier/coins"  # durable coin store (LMDB) path
 //
+//   [shard]                        # the stateful-module shard (foundation multisig)
+//   log = "/var/lib/tier/shard.db" # durable committed log (SQLite) path
+//
 // Top-level keys must come before the first table header, as in TOML. The
-// tables are [witness] and [payments]. The presence of [witness] enables the
-// witness (see tier::core::witness_activation), so an empty [witness] section
-// enables it with the defaults above. [payments] declares the payment layer; it
-// still needs the validator role, a `store` path, and a genesis for the network
-// (resolved by tier::core::genesis_path_for), all checked at wiring time.
+// tables are [witness], [payments] and [shard]. The presence of [witness]
+// enables the witness (see tier::core::witness_activation), so an empty
+// [witness] section enables it with the defaults above. [payments] declares the
+// payment layer; it still needs the validator role, a `store` path, and a
+// genesis for the network (resolved by tier::core::genesis_path_for), all
+// checked at wiring time. [shard] declares that this node runs the
+// stateful-module shard; it needs only a `log` path. The instance itself (the
+// foundation multisig: its initial members, threshold and salt) and the
+// committee come from the network genesis, not from this file - so operators
+// cannot diverge on the signer set. It still needs the validator role and this
+// node to be a committee-0 member, checked at wiring time.
 //
 // `preset` and `roles` are two ways to express the same setting; if both are
 // given the preset wins (see tier::node::resolve_role_set).
@@ -63,6 +72,15 @@ struct PaymentsConfig {
   std::string store;  // LMDB coin-store path
 };
 
+// The [shard] table. Present = this node runs the stateful-module shard (the
+// foundation multisig). `log` is the durable committed-log path (SQLite) - a
+// per-node operational path. The multisig instance (members, threshold, salt)
+// and the committee come from the network genesis, not from here, so there is
+// nothing else to configure.
+struct ShardConfig {
+  std::string log;  // SQLite committed-log path
+};
+
 struct Config {
   std::optional<std::string> network;
   std::optional<std::string> preset;
@@ -71,6 +89,7 @@ struct Config {
   std::optional<std::string> version_range;
   std::optional<WitnessConfig> witness;
   std::optional<PaymentsConfig> payments;
+  std::optional<ShardConfig> shard;
 };
 
 namespace detail {
@@ -191,6 +210,7 @@ inline std::optional<Config> parse_config(std::string_view text,
   bool witness_listen_set = false;
   bool witness_port_set = false;
   bool payments_store_set = false;
+  bool shard_log_set = false;
   const auto fail = [&](const std::string& msg) -> std::optional<Config> {
     error = "line " + std::to_string(line_no) + ": " + msg;
     return std::nullopt;
@@ -214,17 +234,20 @@ inline std::optional<Config> parse_config(std::string_view text,
         return fail("malformed table header");
       }
       const std::string name(detail::trim(header.substr(1, header.size() - 2)));
-      if (name != "witness" && name != "payments") {
+      if (name != "witness" && name != "payments" && name != "shard") {
         return fail("unknown table [" + name + "]");
       }
       if ((name == "witness" && cfg.witness.has_value()) ||
-          (name == "payments" && cfg.payments.has_value())) {
+          (name == "payments" && cfg.payments.has_value()) ||
+          (name == "shard" && cfg.shard.has_value())) {
         return fail("duplicate table [" + name + "]");
       }
       if (name == "witness") {
         cfg.witness = WitnessConfig{};
-      } else {
+      } else if (name == "payments") {
         cfg.payments = PaymentsConfig{};
+      } else {
+        cfg.shard = ShardConfig{};
       }
       table = name;
       continue;
@@ -338,6 +361,30 @@ inline std::optional<Config> parse_config(std::string_view text,
         payments_store_set = true;
       } else {
         return fail("unknown key '" + std::string(key) + "' in [payments]");
+      }
+      continue;
+    }
+
+    if (table == "shard") {
+      if (is_array) {
+        return fail("key '" + std::string(key) + "' expects a scalar");
+      }
+      bool ok = false;
+      const std::string v = detail::parse_scalar(value, ok);
+      if (!ok) {
+        return fail("unterminated string");
+      }
+      if (key == "log") {
+        if (shard_log_set) {
+          return fail("duplicate key 'log'");
+        }
+        if (v.empty()) {
+          return fail("'log' must be a path");
+        }
+        cfg.shard->log = v;
+        shard_log_set = true;
+      } else {
+        return fail("unknown key '" + std::string(key) + "' in [shard]");
       }
       continue;
     }

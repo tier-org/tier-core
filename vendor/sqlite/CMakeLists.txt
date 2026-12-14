@@ -1,5 +1,6 @@
 # SQLite built from the vendored public-domain amalgamation (sqlite3.c/.h). Used
-# only by tier-messenger for its local store; nothing on the node depends on it.
+# by the client stores (tier-messenger, the CLI wallet) and by the shard
+# consensus log (libs/consensus ShardLog, the validator's durable committed log).
 # Warnings in the amalgamation are not ours to fix, so the C file is compiled
 # quietly; a small set of compile-time options trims the build and tightens
 # defaults.

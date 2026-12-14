@@ -403,7 +403,8 @@ class JsonParser {
 
 Digest256 compute_network_id(std::string_view network,
                              const std::vector<CommitteeMember>& sorted_members,
-                             const std::vector<Output>& outputs) {
+                             const std::vector<Output>& outputs,
+                             const std::vector<GenesisModule>& modules) {
   tier::codec::Encoder e;
   e.bytes_u16(ByteSpan(reinterpret_cast<const Byte*>(network.data()),
                        network.size()));
@@ -418,6 +419,20 @@ Digest256 compute_network_id(std::string_view network,
     e.fixed(ByteSpan(o.owner.id.data(), o.owner.id.size()));
     e.u32(o.asset_id);
     e.u64(o.amount);
+  }
+  // Module instances are part of the allocation identity: a different foundation
+  // signer set or salt yields a different network_id. The mda is derived from
+  // (type, salt) and committed via the owning coins' owner.id already, but the
+  // full initial instance is committed here so it cannot diverge unnoticed.
+  e.count_u8(modules.size());
+  for (const auto& mod : modules) {
+    e.u16(mod.type);
+    e.fixed(ByteSpan(mod.salt.data(), mod.salt.size()));
+    e.u16(mod.threshold);
+    e.count_u16(mod.members.size());
+    for (const auto& k : mod.members) {
+      e.fixed(ByteSpan(k.data(), k.size()));
+    }
   }
   return tier::codec::tagged_hash("tier-network-v1", e.bytes());
 }
@@ -485,6 +500,71 @@ std::optional<GenesisFile> load_genesis_json(std::string_view text,
     }
   }
 
+  // Optional "modules": declared state-module instances. Parsed before coins so
+  // a coin can reference one by index. Each instance's address is derived from
+  // its random salt alone, keyless.
+  std::vector<GenesisModule> modules;
+  if (const auto* mods = root->find("modules"); mods != nullptr) {
+    if (mods->type != JsonValue::Type::Array) {
+      return fail("genesis: \"modules\" must be an array");
+    }
+    if (mods->array.size() > kMaxGenesisModules) {
+      return fail("genesis: too many modules (max 255)");
+    }
+    modules.reserve(mods->array.size());
+    for (const auto& mj : mods->array) {
+      if (mj.type != JsonValue::Type::Object) {
+        return fail("genesis: module must be an object");
+      }
+      const auto* type = mj.find("type");
+      const auto* salt = mj.find("salt");
+      const auto* threshold = mj.find("threshold");
+      const auto* members_j = mj.find("members");
+      std::uint64_t type_v = 0;
+      if (type == nullptr || !parse_uint(*type, 0xffffULL, type_v)) {
+        return fail("genesis: module \"type\" must be in 0..2^16-1");
+      }
+      if (salt == nullptr || salt->type != JsonValue::Type::String) {
+        return fail("genesis: module needs a \"salt\" string");
+      }
+      const auto salt_bytes = parse_pubkey_hex(salt->text);  // 32-byte field
+      if (!salt_bytes) {
+        return fail("genesis: module \"salt\" must be 64 hex chars");
+      }
+      std::uint64_t thr = 0;
+      if (threshold == nullptr || !parse_uint(*threshold, 0xffffULL, thr) ||
+          thr == 0) {
+        return fail("genesis: module \"threshold\" must be in 1..2^16-1");
+      }
+      if (members_j == nullptr || members_j->type != JsonValue::Type::Array ||
+          members_j->array.empty() ||
+          members_j->array.size() > tier::codec::kMaxCommitteeMembers) {
+        return fail("genesis: module \"members\" must be 1..64 keys");
+      }
+      if (thr > members_j->array.size()) {
+        return fail("genesis: module \"threshold\" exceeds member count");
+      }
+      GenesisModule mod;
+      mod.type = static_cast<std::uint16_t>(type_v);
+      std::copy(salt_bytes->begin(), salt_bytes->end(), mod.salt.begin());
+      mod.threshold = static_cast<std::uint16_t>(thr);
+      mod.members.reserve(members_j->array.size());
+      for (const auto& mk : members_j->array) {
+        if (mk.type != JsonValue::Type::String) {
+          return fail("genesis: module member must be a hex string");
+        }
+        const auto pk = parse_pubkey_hex(mk.text);
+        if (!pk) {
+          return fail("genesis: module member must be 64 hex chars");
+        }
+        mod.members.push_back(*pk);
+      }
+      mod.mda = tier::codec::compute_module_address(
+          mod.type, ByteSpan(mod.salt.data(), mod.salt.size()));
+      modules.push_back(std::move(mod));
+    }
+  }
+
   const auto* coins = root->find("coins");
   if (coins == nullptr || coins->type != JsonValue::Type::Array) {
     return fail("genesis: missing \"coins\" array");
@@ -501,12 +581,49 @@ std::optional<GenesisFile> load_genesis_json(std::string_view text,
     const auto* owner = c.find("owner");
     const auto* asset = c.find("asset");
     const auto* amount = c.find("amount");
-    if (owner == nullptr || owner->type != JsonValue::Type::String) {
-      return fail("genesis: coin needs an \"owner\" string");
+    const auto* kind = c.find("kind");
+    const auto* module_ref = c.find("module");
+    if ((owner != nullptr) == (module_ref != nullptr)) {
+      return fail("genesis: coin needs exactly one of \"owner\" or \"module\"");
     }
-    const auto pub = parse_pubkey_hex(owner->text);
-    if (!pub) {
-      return fail("genesis: coin \"owner\" must be 64 hex chars");
+    Owner coin_owner;
+    if (module_ref != nullptr) {
+      // MDA-owned coin: "module" indexes modules[]; the owner is that instance's
+      // derived address (kind=3, keyless). "kind" is not allowed here.
+      if (kind != nullptr) {
+        return fail("genesis: a \"module\" coin must not set \"kind\"");
+      }
+      std::uint64_t idx = 0;
+      if (!parse_uint(*module_ref, 0xffULL, idx) || idx >= modules.size()) {
+        return fail("genesis: coin \"module\" is not a valid module index");
+      }
+      coin_owner = Owner{tier::codec::kOwnerKindModule, modules[idx].mda};
+    } else {
+      if (owner->type != JsonValue::Type::String) {
+        return fail("genesis: coin \"owner\" must be a string");
+      }
+      const auto owner_bytes = parse_pubkey_hex(owner->text);  // 32-byte field
+      if (!owner_bytes) {
+        return fail("genesis: coin \"owner\" must be 64 hex chars");
+      }
+      // Owner kind: absent = 1 (a single Ed25519 key; "owner" is its pubkey, the
+      // id is sha256(pubkey)). 3 = module/MDA stated verbatim (prefer a "module"
+      // reference instead). Other kinds are reserved and not accepted here.
+      std::uint64_t owner_kind = tier::codec::kOwnerKindSingleKey;
+      if (kind != nullptr && !parse_uint(*kind, 0xffULL, owner_kind)) {
+        return fail("genesis: coin \"kind\" must be a byte");
+      }
+      if (owner_kind == tier::codec::kOwnerKindSingleKey) {
+        coin_owner = Owner{tier::codec::kOwnerKindSingleKey,
+                           tier::crypto::sha256(ByteSpan(owner_bytes->data(),
+                                                         owner_bytes->size()))};
+      } else if (owner_kind == tier::codec::kOwnerKindModule) {
+        Digest256 mda{};
+        std::copy(owner_bytes->begin(), owner_bytes->end(), mda.begin());
+        coin_owner = Owner{tier::codec::kOwnerKindModule, mda};
+      } else {
+        return fail("genesis: coin \"kind\" must be 1 (key) or 3 (module)");
+      }
     }
     std::uint64_t asset_id = 0;
     if (asset == nullptr || !parse_uint(*asset, 0xffffffffULL, asset_id)) {
@@ -519,19 +636,20 @@ std::optional<GenesisFile> load_genesis_json(std::string_view text,
       return fail("genesis: coin \"amount\" must be > 0");
     }
     Output out;
-    out.owner = Owner{1, tier::crypto::sha256(
-                             ByteSpan(pub->data(), pub->size()))};
+    out.owner = coin_owner;
     out.asset_id = static_cast<std::uint32_t>(asset_id);
     out.amount = amt;
     outputs.push_back(out);
   }
 
   GenesisFile g;
-  g.committee.network_id = compute_network_id(net->text, members, outputs);
+  g.committee.network_id =
+      compute_network_id(net->text, members, outputs, modules);
   g.committee.number = 0;
   g.committee.prev_hash = {};
   g.committee.members = std::move(members);
   g.outputs = std::move(outputs);
+  g.modules = std::move(modules);
 
   // The committee must be canonical (sorted, 1..64) - encode_committee_version
   // throws otherwise. We already sorted and checked, so this is a final guard.

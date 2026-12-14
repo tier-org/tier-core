@@ -194,20 +194,31 @@ std::vector<Byte> approve_for(const std::vector<NodeIdentity>& members,
                               const Digest256& tx_hash) {
   const std::vector<Byte> sig = members[member_index].signer().sign(
       ByteSpan(tx_hash.data(), tx_hash.size()));
-  return ms::encode_approve(tx_hash, member_index,
-                            ByteSpan(sig.data(), sig.size()));
+  return ms::encode_spend_approve(tx_hash, member_index,
+                                  ByteSpan(sig.data(), sig.size()));
+}
+
+Digest256 salt_filled(Byte b) {
+  Digest256 s{};
+  s.fill(b);
+  return s;
 }
 
 void test_mda_deterministic() {
-  const std::vector<Byte> cfg =
-      ms::encode_config(2, {Ed25519PublicKey{}, Ed25519PublicKey{}});
+  // The address is derived from the random salt alone - deterministic in the
+  // salt, independent of the member set, and distinct per module type.
+  const Digest256 salt = salt_filled(0x11);
   const Digest256 a =
-      tier::codec::compute_module_address(ms::kType, ByteSpan(cfg.data(), cfg.size()));
+      tier::codec::compute_module_address(ms::kType, ByteSpan(salt.data(), salt.size()));
   const Digest256 b =
-      tier::codec::compute_module_address(ms::kType, ByteSpan(cfg.data(), cfg.size()));
-  check(a == b, "mda: deterministic");
-  const Digest256 d =
-      tier::codec::compute_module_address(ms::kType + 1, ByteSpan(cfg.data(), cfg.size()));
+      tier::codec::compute_module_address(ms::kType, ByteSpan(salt.data(), salt.size()));
+  check(a == b, "mda: deterministic in the salt");
+  const Digest256 salt2 = salt_filled(0x22);
+  const Digest256 c =
+      tier::codec::compute_module_address(ms::kType, ByteSpan(salt2.data(), salt2.size()));
+  check(a != c, "mda: differs by salt");
+  const Digest256 d = tier::codec::compute_module_address(
+      ms::kType + 1, ByteSpan(salt.data(), salt.size()));
   check(a != d, "mda: differs by module type");
 }
 
@@ -222,9 +233,10 @@ void test_e2e() {
     members.push_back(NodeIdentity::generate());
     member_pubs.push_back(members.back().public_key());
   }
-  const std::vector<Byte> config = ms::encode_config(2, member_pubs);
+  const Digest256 salt = salt_filled(0x5A);
+  const std::vector<Byte> config = ms::encode_config(2, member_pubs, salt);
   const Digest256 mda = tier::codec::compute_module_address(
-      ms::kType, ByteSpan(config.data(), config.size()));
+      ms::kType, ByteSpan(salt.data(), salt.size()));
 
   // Genesis emission: one coin, full supply, owned by the module's MDA.
   const Output genesis_coin{Owner{tier::codec::kOwnerKindModule, mda}, 0, kSupply};
@@ -295,6 +307,26 @@ void test_e2e() {
   const auto unauth = tier::ledger::validate_transfer(
       t, committees, genesis, 0, c.version.network_id, &empty_authority);
   check(!unauth.ok, "e2e: unauthorized tx refused");
+
+  // A module input must be keyless: a non-zero owner_pub or witness is rejected
+  // even with a valid authority (one canonical form, no stray fields).
+  {
+    tier::ledger::Transfer bad = t;
+    bad.body.inputs[0].owner_pub = recipient.public_key();
+    // tx_hash changes with the body, so re-point the authority at the new hash.
+    const Digest256 bad_h = tier::codec::transfer_tx_hash(bad.body);
+    const SetAuthority auth2(mda, {bad_h});
+    const auto r = tier::ledger::validate_transfer(
+        bad, committees, genesis, 0, c.version.network_id, &auth2);
+    check(!r.ok, "e2e: module input with non-zero owner_pub rejected");
+  }
+  {
+    tier::ledger::Transfer bad = t;
+    bad.witnesses[0].fill(0x01);
+    const auto r = tier::ledger::validate_transfer(
+        bad, committees, genesis, 0, c.version.network_id, &authority);
+    check(!r.ok, "e2e: module input with non-zero witness rejected");
+  }
 }
 
 }  // namespace

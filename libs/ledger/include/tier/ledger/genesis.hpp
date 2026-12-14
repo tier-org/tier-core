@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "tier/codec/committee.hpp"  // CommitteeVersion
+#include "tier/crypto/ed25519.hpp"   // Ed25519PublicKey
 #include "tier/crypto/primitives.hpp"
 #include "tier/ledger/spend.hpp"  // GenesisCoins, Output
 
@@ -35,10 +36,26 @@
 namespace tier::ledger {
 
 inline constexpr std::size_t kMaxGenesisOutputs = 65535;  // genesis_index is u16
+inline constexpr std::size_t kMaxGenesisModules = 255;    // module_index is u8
+
+// A state-module instance declared at genesis (e.g. the foundation multisig that
+// custodies the emission). The instance address (mda) is keyless and derived
+// from a random creation salt only - compute_module_address(type, salt) - so the
+// signer set can be rotated later without moving the address or the coins it
+// owns. `threshold`/`members` are the INITIAL signer set the module starts from;
+// they are committed into network_id but are mutable state once the shard runs.
+struct GenesisModule {
+  std::uint16_t type = 0;
+  Digest256 salt{};                                   // 32-byte MDA seed
+  std::uint16_t threshold = 0;
+  std::vector<tier::crypto::Ed25519PublicKey> members;
+  Digest256 mda{};  // computed: compute_module_address(type, salt)
+};
 
 struct GenesisFile {
   tier::codec::CommitteeVersion committee;  // must be number 0
   std::vector<Output> outputs;
+  std::vector<GenesisModule> modules;  // declared state-module instances
 };
 
 // A GenesisCoins backed by a decoded output list: index -> output.

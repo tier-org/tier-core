@@ -31,14 +31,15 @@ PbftReplica::PbftReplica(tier::codec::CommitteeVersion committee,
                          std::uint16_t self_index,
                          const tier::crypto::Ed25519Signer& signer,
                          PbftConfig cfg, ExecuteFn execute, SendFn send,
-                         DecideFn decide)
+                         DecideFn decide, std::uint64_t initial_committed_seq)
     : committee_(std::move(committee)),
       self_index_(self_index),
       signer_(signer),
       cfg_(cfg),
       execute_(std::move(execute)),
       send_(std::move(send)),
-      decide_(std::move(decide)) {
+      decide_(std::move(decide)),
+      last_committed_(initial_committed_seq) {
   committee_hash_ = tier::codec::committee_version_hash(committee_);
   committee_number_ = committee_.number;
   total_weight_ = tier::ledger::committee_total_weight(committee_);
@@ -267,6 +268,27 @@ void PbftReplica::do_commit(Clock::time_point now) {
   reset_slot();
   drop_committed_from_queue(committed_digest);
   backoff_shift_ = 0;
+  if (is_leader()) {
+    try_propose(now);
+  }
+  update_timer(now);
+}
+
+void PbftReplica::note_external_commit(Clock::time_point now, std::uint64_t seq,
+                                       const tier::crypto::Digest256& req_digest) {
+  // Strictly in order: catch-up folds the tail one seq at a time, exactly as
+  // the normal path advances. A seq that is not the next one is stale or a gap
+  // and is ignored (the caller never applied it).
+  if (seq != active_seq()) {
+    return;
+  }
+  last_committed_ = seq;
+  reset_slot();
+  drop_committed_from_queue(req_digest);
+  backoff_shift_ = 0;
+  // Any view-change we were driving for the old slot is moot now.
+  awaiting_new_view_ = false;
+  view_change_rcv_.clear();
   if (is_leader()) {
     try_propose(now);
   }

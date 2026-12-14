@@ -312,6 +312,10 @@ Node::Node(tier::crypto::NodeIdentity identity, tier::core::RoleSet roles,
       handle_transfer_commit(from, payload);
       return;
     }
+    if (ctype == tier::core::ControlType::shard_message) {
+      handle_shard_message(from, payload);
+      return;
+    }
     if (fd_.handle(std::chrono::steady_clock::now(), from, payload)) {
       return;  // consumed as a SWIM probe message
     }
@@ -1450,6 +1454,13 @@ void Node::handle_transfer_commit(const tier::core::PeerId& from,
   }
 }
 
+void Node::handle_shard_message(const tier::core::PeerId& from,
+                                std::span<const tier::crypto::Byte> payload) {
+  if (on_shard_message_) {
+    on_shard_message_(from, payload);
+  }
+}
+
 bool Node::send_control(const tier::core::PeerId& peer,
                         std::span<const tier::crypto::Byte> bytes) {
   const auto it = conn_by_peer_.find(peer);
@@ -1961,6 +1972,13 @@ void Node::on_transfer_vote(
                        std::span<const tier::crypto::Byte>)>
         cb) {
   on_transfer_vote_ = std::move(cb);
+}
+
+void Node::on_shard_message(
+    std::function<void(const tier::core::PeerId&,
+                       std::span<const tier::crypto::Byte>)>
+        cb) {
+  on_shard_message_ = std::move(cb);
 }
 
 std::optional<std::string> Node::select_dial_candidate(

@@ -1,0 +1,136 @@
+#include "tier/consensus/shard_sync.hpp"
+
+#include <algorithm>
+#include <utility>
+
+#include "tier/codec/certificate.hpp"
+#include "tier/codec/decoder.hpp"
+#include "tier/codec/encoder.hpp"
+#include "tier/consensus/pbft_messages.hpp"  // kMaxRequestBytes
+
+namespace tier::consensus {
+namespace {
+
+using tier::codec::Byte;
+using tier::codec::ByteSpan;
+using tier::codec::Decoder;
+using tier::codec::Encoder;
+
+// A certificate encodes to a bounded size (format + fixed fields + at most 64
+// signatures); cap the field generously so a hostile length cannot allocate.
+constexpr std::size_t kMaxCertificateBytes = 1 + 8 + 32 + 32 + 8 + 1 + 64 * 64;
+
+}  // namespace
+
+std::vector<Byte> encode_sync_request(const SyncRequest& r) {
+  Encoder e;
+  e.u8(kShardSyncFormat);
+  e.u8(static_cast<std::uint8_t>(SyncMsgType::kRequest));
+  e.u64(r.committee_number);
+  e.fixed(r.committee_hash);
+  e.u64(r.after_seq);
+  e.u16(r.max);
+  return e.take();
+}
+
+std::optional<SyncRequest> decode_sync_request(ByteSpan input) {
+  try {
+    Decoder d(input);
+    if (d.u8() != kShardSyncFormat) {
+      return std::nullopt;
+    }
+    if (d.u8() != static_cast<std::uint8_t>(SyncMsgType::kRequest)) {
+      return std::nullopt;
+    }
+    SyncRequest r;
+    r.committee_number = d.u64();
+    r.committee_hash = d.fixed<tier::crypto::kDigest256Size>();
+    r.after_seq = d.u64();
+    r.max = d.u16();
+    d.expect_end();
+    return r;
+  } catch (const tier::codec::CodecError&) {
+    return std::nullopt;
+  }
+}
+
+std::vector<Byte> encode_sync_response(const SyncResponse& r) {
+  Encoder e;
+  e.u8(kShardSyncFormat);
+  e.u8(static_cast<std::uint8_t>(SyncMsgType::kResponse));
+  e.u64(r.committee_number);
+  e.fixed(r.committee_hash);
+  e.count_u16(r.entries.size());  // throws if > u16; caller keeps <= kSyncMaxEntries
+  for (const ShardLog::Entry& entry : r.entries) {
+    e.u64(entry.seq);
+    e.bytes_u32(ByteSpan(entry.request.data(), entry.request.size()));
+    e.fixed(entry.result_digest);
+    const std::vector<Byte> cert = tier::codec::encode_certificate(entry.certificate);
+    e.bytes_u32(ByteSpan(cert.data(), cert.size()));
+  }
+  return e.take();
+}
+
+std::optional<SyncResponse> decode_sync_response(ByteSpan input) {
+  try {
+    Decoder d(input);
+    if (d.u8() != kShardSyncFormat) {
+      return std::nullopt;
+    }
+    if (d.u8() != static_cast<std::uint8_t>(SyncMsgType::kResponse)) {
+      return std::nullopt;
+    }
+    SyncResponse r;
+    r.committee_number = d.u64();
+    r.committee_hash = d.fixed<tier::crypto::kDigest256Size>();
+    const std::size_t count = d.count_u16(kSyncMaxEntries);
+    r.entries.reserve(count);
+    std::uint64_t prev = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+      ShardLog::Entry entry;
+      entry.seq = d.u64();
+      // Entries must be a strictly ascending, contiguous run: the first binds
+      // nothing, each later one must be exactly prev+1. A gap or reorder is a
+      // malformed response.
+      if (i != 0 && entry.seq != prev + 1) {
+        return std::nullopt;
+      }
+      prev = entry.seq;
+      entry.request = d.bytes_u32(kMaxRequestBytes);
+      entry.result_digest = d.fixed<tier::crypto::kDigest256Size>();
+      const std::vector<Byte> cert = d.bytes_u32(kMaxCertificateBytes);
+      auto decoded =
+          tier::codec::decode_certificate(ByteSpan(cert.data(), cert.size()));
+      if (!decoded) {
+        return std::nullopt;
+      }
+      entry.certificate = std::move(*decoded);
+      r.entries.push_back(std::move(entry));
+    }
+    d.expect_end();
+    return r;
+  } catch (const tier::codec::CodecError&) {
+    return std::nullopt;
+  }
+}
+
+std::optional<SyncMsgType> peek_sync_type(ByteSpan input) {
+  try {
+    Decoder d(input);
+    if (d.u8() != kShardSyncFormat) {
+      return std::nullopt;
+    }
+    const std::uint8_t t = d.u8();
+    if (t == static_cast<std::uint8_t>(SyncMsgType::kRequest)) {
+      return SyncMsgType::kRequest;
+    }
+    if (t == static_cast<std::uint8_t>(SyncMsgType::kResponse)) {
+      return SyncMsgType::kResponse;
+    }
+    return std::nullopt;
+  } catch (const tier::codec::CodecError&) {
+    return std::nullopt;
+  }
+}
+
+}  // namespace tier::consensus

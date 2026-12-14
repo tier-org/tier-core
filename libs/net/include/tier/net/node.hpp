@@ -231,6 +231,18 @@ class Node {
                          std::span<const tier::crypto::Byte> payload)>
           cb);
 
+  // Stateful-module shard traffic (see docs-internal/stateful-modules-shards-
+  // design.md). A node that holds the shard role registers this; libs/net stays
+  // free of the consensus codec - all shard logic lives in the callback
+  // (apps/node shard_service). Invoked for every received ControlType::
+  // shard_message with the authenticated sender and the opaque payload. One-way:
+  // any reply (a sync response, a relayed PBFT message) is sent by the callback
+  // via send_control, so this returns nothing.
+  void on_shard_message(
+      std::function<void(const tier::core::PeerId& from,
+                         std::span<const tier::crypto::Byte> payload)>
+          cb);
+
   // Send pre-encoded control-plane bytes to a connected peer (the client uses
   // this to push a transfer_submit or transfer_commit; the bytes are opaque to
   // libs/net). Returns false if there is no live connection to `peer` - the
@@ -458,6 +470,8 @@ class Node {
                             std::span<const tier::crypto::Byte> payload);
   void handle_transfer_commit(const tier::core::PeerId& from,
                               std::span<const tier::crypto::Byte> payload);
+  void handle_shard_message(const tier::core::PeerId& from,
+                            std::span<const tier::crypto::Byte> payload);
   // Seal `plaintext` to `to` and send it through a responsible communicator as a
   // relay frame, used when a direct connection and a hole punch both failed.
   // Best-effort: returns whether a relay frame was handed to a communicator.
@@ -633,6 +647,11 @@ class Node {
   std::function<void(const tier::core::PeerId&,
                      std::span<const tier::crypto::Byte>)>
       on_transfer_vote_;
+  // Shard traffic callback (stateful-module layer); unset unless the shard role
+  // is held.
+  std::function<void(const tier::core::PeerId&,
+                     std::span<const tier::crypto::Byte>)>
+      on_shard_message_;
   // Per reporting peer, the set of addresses it has observed us at
   // (observed_addr). A peer that has connected to us over both IPv4 and IPv6
   // reports each, so this accumulates rather than overwrites.

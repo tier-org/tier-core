@@ -82,6 +82,16 @@ enum class ControlType : std::uint8_t {
   transfer_submit = 18,
   transfer_vote = 19,
   transfer_commit = 20,
+  // Stateful-module shard traffic (see docs-internal/stateful-modules-shards-
+  // design.md). One opaque type for all shard messages between committee
+  // members and clients - PBFT ordering rounds, catch-up sync, and client
+  // request submission - disambiguated by a one-byte envelope kind inside the
+  // payload (apps/node shard_service), so libs/net and libs/core carry no
+  // consensus codec, exactly as the transfer tags carry no ledger codec. A node
+  // only emits or acts on these when an operator opts into the [shard] role;
+  // other nodes ignore an unknown type (it falls through to the SWIM/membership
+  // path, which rejects it), so adding this tag is backward compatible.
+  shard_message = 21,
 };
 
 // Peek the control type of a received message without decoding it. Returns

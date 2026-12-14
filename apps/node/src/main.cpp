@@ -53,6 +53,7 @@
 
 #include "config.hpp"
 #include "roles.hpp"
+#include "shard_service.hpp"
 #include "witness_json.hpp"
 
 namespace {
@@ -503,18 +504,58 @@ struct PaymentState {
   std::optional<tier::ledger::VectorCommitteeSet> committees;
   std::optional<tier::ledger::VectorGenesisCoins> genesis_coins;
   tier::codec::CommitteeVersion committee0;
+  std::vector<tier::ledger::GenesisModule> modules;  // declared instances
+  bool loaded = false;   // committee0/store/committees/genesis_coins are set
+  bool voting = false;   // this node is a committee-0 member and may vote
 };
 
-// Load the payment layer (if [payments] is set and the validator role is held),
-// open the store, and register the vote/commit hooks on `node`, filling `state`.
-// Returns 0 on success or an intentional skip (wrong role, or no genesis for
-// this network - the node still runs), nonzero on a fatal misconfiguration (a
-// configured genesis that cannot be read/decoded, or a store that will not
-// open).
-int wire_payments(const tier::node::Config& config,
+// Read and parse this network's genesis file (committee 0 + coins). Returns
+// nullopt and sets *rc: 0 for an intentional skip (no genesis for this network -
+// the node still runs), 2 for a fatal misconfiguration (unreadable/undecodable
+// file). On success *rc is 0.
+std::optional<tier::ledger::GenesisFile> load_network_genesis(
+    const std::string& network, const char* layer, int& rc) {
+  rc = 0;
+  const auto genesis_path = tier::core::genesis_path_for(network);
+  if (!genesis_path) {
+    std::printf("%s: no genesis for network %s - layer off (set TIER_GENESIS "
+                "for a private/test network)\n",
+                layer, network.c_str());
+    return std::nullopt;
+  }
+  std::string raw;
+  {
+    std::ifstream in(*genesis_path, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "%s: cannot open genesis file %s\n", layer,
+                   genesis_path->c_str());
+      rc = 2;
+      return std::nullopt;
+    }
+    raw.assign(std::istreambuf_iterator<char>(in),
+               std::istreambuf_iterator<char>());
+  }
+  std::string gen_error;
+  auto gen = tier::ledger::load_genesis_json(raw, network, &gen_error);
+  if (!gen) {
+    std::fprintf(stderr, "%s: bad genesis file %s: %s\n", layer,
+                 genesis_path->c_str(), gen_error.c_str());
+    rc = 2;
+    return std::nullopt;
+  }
+  return gen;
+}
+
+// Load the payment layer (if [payments] is set and the validator role is held):
+// open the store, resolve committee 0 and the genesis coins into `state`, and
+// determine whether this node may vote. Does NOT register the node hooks - that
+// is register_payment_hooks, called after the shard (if any) is built so its
+// authority can be injected. Returns 0 on success or intentional skip, nonzero
+// on a fatal misconfiguration.
+int load_payments(const tier::node::Config& config,
                   const tier::core::RoleSet& roles, const std::string& network,
                   const tier::crypto::NodeIdentity& identity,
-                  tier::net::Node& node, PaymentState& state) {
+                  PaymentState& state) {
   if (!config.payments) {
     return 0;
   }
@@ -524,33 +565,10 @@ int wire_payments(const tier::node::Config& config,
         "held\n");
     return 0;
   }
-  const auto genesis_path = tier::core::genesis_path_for(network);
-  if (!genesis_path) {
-    // Not an error: this network simply has no genesis yet (public networks,
-    // until the committee bootstrap is baked). The node keeps running.
-    std::printf("payments: no genesis for network %s - payment layer off (set "
-                "TIER_GENESIS for a private/test network)\n",
-                network.c_str());
-    return 0;
-  }
-
-  std::string raw;
-  {
-    std::ifstream in(*genesis_path, std::ios::binary);
-    if (!in) {
-      std::fprintf(stderr, "payments: cannot open genesis file %s\n",
-                   genesis_path->c_str());
-      return 2;
-    }
-    raw.assign(std::istreambuf_iterator<char>(in),
-               std::istreambuf_iterator<char>());
-  }
-  std::string gen_error;
-  auto gen = tier::ledger::load_genesis_json(raw, network, &gen_error);
+  int rc = 0;
+  auto gen = load_network_genesis(network, "payments", rc);
   if (!gen) {
-    std::fprintf(stderr, "payments: bad genesis file %s: %s\n",
-                 genesis_path->c_str(), gen_error.c_str());
-    return 2;
+    return rc;  // 0 = no genesis (skip), 2 = fatal
   }
   state.committee0 = gen->committee;
   try {
@@ -566,25 +584,38 @@ int wire_payments(const tier::node::Config& config,
     state.committees.emplace(std::move(versions));
   }
   state.genesis_coins.emplace(gen->outputs);
+  state.modules = gen->modules;
+  state.loaded = true;
 
-  // We can only vote if our node key is a member of committee 0.
   const auto& our_key = identity.public_key();
-  bool is_member = false;
   for (const auto& m : state.committee0.members) {
     if (m.node_key == our_key) {
-      is_member = true;
+      state.voting = true;
       break;
     }
   }
-  if (!is_member) {
+  if (!state.voting) {
     std::printf(
         "payments: node key not in committee 0 - store open, not voting\n");
-    return 0;
   }
+  return 0;
+}
 
+// Register the validator vote/commit hooks (only when this node votes). The
+// vote path accepts MDA-owned (module) coin spends on the strength of
+// `module_authority` (the shard's live committed state); null = no module coin
+// can be spent, the fast path is unchanged.
+void register_payment_hooks(const tier::node::Config& config,
+                            tier::net::Node& node,
+                            const tier::crypto::NodeIdentity& identity,
+                            PaymentState& state,
+                            const tier::ledger::ModuleAuthority* module_authority) {
+  if (!config.payments || !state.voting) {
+    return;  // voting implies payments loaded; the guard also satisfies the optional check
+  }
   const tier::crypto::Digest256 network_id = state.committee0.network_id;
   node.on_transfer_submit(
-      [&state, &identity, network_id](
+      [&state, &identity, network_id, module_authority](
           const tier::core::PeerId& /*from*/,
           std::span<const tier::crypto::Byte> payload)
           -> std::optional<std::vector<tier::crypto::Byte>> {
@@ -594,7 +625,8 @@ int wire_payments(const tier::node::Config& config,
         }
         const tier::ledger::VoteOutcome outcome = tier::ledger::handle_vote(
             *transfer, *state.store, *state.committees, *state.genesis_coins,
-            /*fee_asset_id=*/0, network_id, identity.signer(), state.committee0);
+            /*fee_asset_id=*/0, network_id, identity.signer(), state.committee0,
+            module_authority);
         if (!outcome.vote) {
           return std::nullopt;
         }
@@ -610,8 +642,100 @@ int wire_payments(const tier::node::Config& config,
         (void)tier::ledger::handle_commit(msg->transfer, msg->cert, *state.store,
                                           *state.committees);
       });
-  std::printf("payments: validator active (store=%s, committee 0 members=%zu)\n",
-              config.payments->store.c_str(), state.committee0.members.size());
+  std::printf(
+      "payments: validator active (store=%s, committee 0 members=%zu%s)\n",
+      config.payments->store.c_str(), state.committee0.members.size(),
+      module_authority != nullptr ? ", module authority wired" : "");
+}
+
+// The stateful-module shard a validator keeps live: the foundation multisig
+// instance under committee 0. The Node shard hook and the poll loop drive it, so
+// it must outlive the loop.
+struct ShardState {
+  std::unique_ptr<tier::node::ShardService> service;
+};
+
+// Build the shard (if [shard] is set, the validator role is held, and this node
+// is a committee-0 member) and register the shard message hook. Requires the
+// payment layer to have loaded committee 0 (the shard runs under it). Returns 0
+// on success or intentional skip, nonzero on a fatal misconfiguration.
+int wire_shard(const tier::node::Config& config,
+               const tier::core::RoleSet& roles,
+               const tier::crypto::NodeIdentity& identity,
+               tier::net::Node& node, const PaymentState& payments,
+               ShardState& shard) {
+  if (!config.shard) {
+    return 0;
+  }
+  if (!tier::core::has_role(roles, tier::core::Role::validator)) {
+    std::printf(
+        "shard: [shard] section ignored - the validator role is not held\n");
+    return 0;
+  }
+  if (!payments.loaded) {
+    std::fprintf(stderr,
+                 "shard: [shard] requires [payments] with a genesis for this "
+                 "network (committee 0)\n");
+    return 2;
+  }
+  if (!payments.voting) {
+    std::printf("shard: node key not in committee 0 - shard not started\n");
+    return 0;
+  }
+  // The instance comes from the genesis "modules" list, not from config: pick
+  // the (single) multisig instance. Its initial members, threshold and salt are
+  // genesis content, identical on every node, so no two validators can diverge.
+  const tier::ledger::GenesisModule* instance = nullptr;
+  for (const auto& m : payments.modules) {
+    if (m.type == tier::modules::multisig::kType) {
+      if (instance != nullptr) {
+        std::fprintf(stderr,
+                     "shard: genesis declares more than one multisig module\n");
+        return 2;
+      }
+      instance = &m;
+    }
+  }
+  if (instance == nullptr) {
+    std::fprintf(stderr,
+                 "shard: [shard] is set but genesis declares no multisig "
+                 "module to run\n");
+    return 2;
+  }
+
+  auto send = [&node](const tier::core::PeerId& to,
+                      const std::vector<tier::crypto::Byte>& bytes) {
+    (void)node.send_control(
+        to, std::span<const tier::crypto::Byte>(bytes.data(), bytes.size()));
+  };
+  std::string err;
+  shard.service = tier::node::ShardService::create(
+      payments.committee0, identity, instance->threshold, instance->members,
+      instance->salt, config.shard->log, std::move(send), &err);
+  if (!shard.service) {
+    std::fprintf(stderr, "shard: %s\n", err.c_str());
+    return 2;
+  }
+  // The address the node derived must equal the one genesis committed the coin
+  // to; if they differ the instance is misconfigured and the coin is unspendable.
+  if (shard.service->mda() != instance->mda) {
+    std::fprintf(stderr,
+                 "shard: derived MDA does not match the genesis module - "
+                 "refusing to run on an unspendable instance\n");
+    return 2;
+  }
+  node.on_shard_message(
+      [&shard](const tier::core::PeerId& from,
+               std::span<const tier::crypto::Byte> payload) {
+        shard.service->handle(std::chrono::steady_clock::now(), from,
+                              tier::codec::ByteSpan(payload.data(), payload.size()));
+      });
+  print_hex("shard: foundation MDA: ",
+            std::span<const tier::crypto::Byte>(shard.service->mda().data(),
+                                                shard.service->mda().size()));
+  std::printf("shard: active (log=%s, members=%zu, threshold=%u)\n",
+              config.shard->log.c_str(), instance->members.size(),
+              static_cast<unsigned>(instance->threshold));
   return 0;
 }
 
@@ -837,15 +961,24 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   });
 
   // Owned-object payment layer: if configured, load committee 0 + genesis coins
-  // for this network, open the coin store, and register the validator
-  // vote/commit hooks. The state must outlive the poll loop below (the hooks
-  // capture it). See wire_payments and payments-v0-design.md 4.1.1.
+  // for this network and open the coin store. The stateful-module shard (the
+  // foundation multisig) is built next so its authority can be injected into the
+  // payment vote path; the hooks are registered last. All three states must
+  // outlive the poll loop below (the hooks and tick capture them). See
+  // load_payments / wire_shard / register_payment_hooks and the design docs.
   PaymentState payments;
-  if (const int rc =
-          wire_payments(*config, roles, network, identity, node, payments);
+  if (const int rc = load_payments(*config, roles, network, identity, payments);
       rc != 0) {
     return rc;
   }
+  ShardState shard;
+  if (const int rc = wire_shard(*config, roles, identity, node, payments, shard);
+      rc != 0) {
+    return rc;
+  }
+  register_payment_hooks(
+      *config, node, identity, payments,
+      shard.service ? &shard.service->authority() : nullptr);
 
   print_hex("node id:  ", node.peer_id());
   std::printf("listening on [::]:%u\n", static_cast<unsigned>(node.local_port()));
@@ -1130,12 +1263,26 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   tier::net::AdminListener* const admin_listener = admin ? &*admin : nullptr;
   tier::net::HttpListener* const status_listener =
       witness_http ? &*witness_http : nullptr;
+  tier::node::ShardService* const shard_service = shard.service.get();
   auto last_status = std::chrono::steady_clock::now();
   for (;;) {
     node.poll(200);
     // Route any user messages that arrived during the poll to their handlers
     // (delivering to live subscribers, emitting receipts). Sequential for now.
     dispatcher.drain(app_ctx);
+    // Drive the shard engine (view-change timing + periodic catch-up). If a
+    // durable append ever failed, the committed state is no longer known to be
+    // persisted: stop rather than keep ordering money we could not recover.
+    if (shard_service != nullptr) {
+      shard_service->tick(std::chrono::steady_clock::now());
+      if (!shard_service->persist_ok()) {
+        std::fprintf(stderr,
+                     "shard: durable log write failed - stopping to avoid an "
+                     "unrecoverable committed state\n");
+        (void)shard_service->checkpoint();
+        return 3;
+      }
+    }
     if (admin_listener != nullptr) {
       admin_listener->serve(admin_handler, subscribe_hook);
     }

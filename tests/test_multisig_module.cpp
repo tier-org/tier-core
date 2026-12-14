@@ -40,6 +40,15 @@ Digest256 tx_filled(Byte b) {
   return h;
 }
 
+// A fixed, arbitrary creation salt (the MDA seed). Its value is irrelevant to
+// the module's logic - it only needs to be present and exact in the config.
+Digest256 a_salt() { return tx_filled(0x5A); }
+
+std::vector<Byte> cfg(std::uint16_t threshold,
+                      const std::vector<Ed25519PublicKey>& members) {
+  return tier::modules::multisig::encode_config(threshold, members, a_salt());
+}
+
 struct Signers {
   std::vector<NodeIdentity> ids;
   std::vector<Ed25519PublicKey> pubs;
@@ -61,7 +70,7 @@ std::vector<Byte> approve_req(const Signers& s, const Digest256& tx,
                               std::uint16_t claim_idx) {
   const std::vector<Byte> sig =
       s.ids[signer_idx].signer().sign(ByteSpan(tx.data(), tx.size()));
-  return ms::encode_approve(tx, claim_idx,
+  return ms::encode_spend_approve(tx, claim_idx,
                             ByteSpan(sig.data(), sig.size()));
 }
 
@@ -73,7 +82,7 @@ std::vector<Byte> approve_req(const Signers& s, const Digest256& tx,
 void test_two_of_three() {
   Signers s = make_signers(3);
   ms::MultisigModule mod;
-  Instance inst = Instance::create(mod, ms::encode_config(2, s.pubs));
+  Instance inst = Instance::create(mod, cfg(2, s.pubs));
   const Digest256 tx = tx_filled(0xAB);
 
   ApplyResult a0 = inst.submit(approve_req(s, tx, 0));
@@ -113,7 +122,7 @@ void test_two_of_three() {
 void test_bad_and_unknown() {
   Signers s = make_signers(3);
   ms::MultisigModule mod;
-  Instance inst = Instance::create(mod, ms::encode_config(2, s.pubs));
+  Instance inst = Instance::create(mod, cfg(2, s.pubs));
   const Digest256 tx = tx_filled(0x11);
 
   // member 1 signs, but the request claims member 0 -> signature check fails.
@@ -132,7 +141,7 @@ void test_bad_and_unknown() {
 void test_concurrent_proposals() {
   Signers s = make_signers(3);
   ms::MultisigModule mod;
-  Instance inst = Instance::create(mod, ms::encode_config(2, s.pubs));
+  Instance inst = Instance::create(mod, cfg(2, s.pubs));
   const Digest256 ta = tx_filled(0x01);
   const Digest256 tb = tx_filled(0x02);
 
@@ -154,7 +163,7 @@ void test_concurrent_proposals() {
 void test_one_of_one() {
   Signers s = make_signers(1);
   ms::MultisigModule mod;
-  Instance inst = Instance::create(mod, ms::encode_config(1, s.pubs));
+  Instance inst = Instance::create(mod, cfg(1, s.pubs));
   const Digest256 tx = tx_filled(0x42);
   ApplyResult a = inst.submit(approve_req(s, tx, 0));
   check(a.ok && a.outputs.size() == 1, "1-of-1 authorizes on first approval");
@@ -165,7 +174,7 @@ void test_bad_config() {
   ms::MultisigModule mod;
   auto throws = [&](std::uint16_t t, const std::vector<Ed25519PublicKey>& m) {
     try {
-      (void)Instance::create(mod, ms::encode_config(t, m));
+      (void)Instance::create(mod, cfg(t, m));
       return false;
     } catch (const tier::codec::CodecError&) {
       return true;
@@ -176,6 +185,56 @@ void test_bad_config() {
   check(throws(1, {}), "empty member set rejected");
 }
 
+// A set-config approve where member `idx` signs the payload digest.
+std::vector<Byte> setcfg_req(const Signers& s, ByteSpan payload,
+                             std::uint16_t idx) {
+  const Digest256 digest = ms::set_config_digest(payload);
+  const std::vector<Byte> sig =
+      s.ids[idx].signer().sign(ByteSpan(digest.data(), digest.size()));
+  return ms::encode_set_config_approve(payload, idx, ByteSpan(sig.data(),
+                                                              sig.size()));
+}
+
+// Owner rotation (the Gnosis model): the current threshold of current members
+// approves a set-config that swaps a member out and the address stays put.
+void test_set_config_rotation() {
+  Signers s = make_signers(4);  // A,B,C,D
+  const std::vector<Ed25519PublicKey> start = {s.pubs[0], s.pubs[1], s.pubs[2]};
+  ms::MultisigModule mod;
+  Instance inst = Instance::create(mod, cfg(2, start));
+
+  // Rotate {A,B,C} -> {A,B,D}, keep threshold 2. epoch must be the current 0.
+  const std::vector<Ed25519PublicKey> next = {s.pubs[0], s.pubs[1], s.pubs[3]};
+  const std::vector<Byte> payload =
+      ms::encode_set_config_payload(/*epoch=*/0, /*threshold=*/2, next);
+
+  ApplyResult c0 = inst.submit(setcfg_req(s, ByteSpan(payload.data(),
+                                                      payload.size()), 0));
+  check(c0.ok && c0.outputs.empty(), "first set-config approval, no output");
+  ApplyResult c1 = inst.submit(setcfg_req(s, ByteSpan(payload.data(),
+                                                      payload.size()), 1));
+  check(c1.ok && c1.outputs.empty(), "set-config at threshold, no spend output");
+  {
+    auto st = ms::decode_state(inst.state());
+    check(st && st->config_epoch == 1, "config_epoch bumped");
+    check(st && st->members.size() == 3 && st->members[2] == s.pubs[3],
+          "member C replaced by D");
+    check(st && st->pending.empty(), "pending cleared after rotation");
+  }
+
+  // The new member D can now approve a spend. After rotation the member list is
+  // {A(0), B(1), D(2)}, so D is signer s.ids[3] claiming member index 2.
+  const Digest256 tx = tx_filled(0x77);
+  check(inst.submit(approve_req(s, tx, 0)).ok, "A approves spend post-rotation");
+  ApplyResult byD = inst.submit(approve_req(s, tx, /*signer=*/3, /*claim=*/2));
+  check(byD.ok && byD.outputs.size() == 1, "D (new member) completes the spend");
+
+  // Replaying the stale epoch-0 set-config is rejected (epoch is now 1).
+  ApplyResult stale = inst.submit(setcfg_req(s, ByteSpan(payload.data(),
+                                                         payload.size()), 0));
+  check(!stale.ok, "stale-epoch set-config rejected (replay guard)");
+}
+
 }  // namespace
 
 int main() {
@@ -184,6 +243,7 @@ int main() {
   test_concurrent_proposals();
   test_one_of_one();
   test_bad_config();
+  test_set_config_rotation();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);
     return 1;

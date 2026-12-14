@@ -64,9 +64,15 @@ class PbftReplica {
   // Invoked exactly once per committed seq, in ascending seq order.
   using DecideFn = std::function<void(const Decision&)>;
 
+  // `initial_committed_seq` seeds last_committed_seq() for recovery: a replica
+  // restarted from a durable log (or caught up from a peer) starts ordering at
+  // the next seq rather than re-proposing seq 1. The caller must have already
+  // folded the instance up to that seq (so ExecuteFn runs against the right
+  // committed state). 0 (the default) is a fresh replica.
   PbftReplica(tier::codec::CommitteeVersion committee, std::uint16_t self_index,
               const tier::crypto::Ed25519Signer& signer, PbftConfig cfg,
-              ExecuteFn execute, SendFn send, DecideFn decide);
+              ExecuteFn execute, SendFn send, DecideFn decide,
+              std::uint64_t initial_committed_seq = 0);
 
   // A client request enters this replica. It is queued; if this replica is the
   // current leader and the slot is free, it is proposed immediately. Clients are
@@ -80,6 +86,16 @@ class PbftReplica {
   // true if it was a well-formed PBFT message (handled or deliberately ignored),
   // false if it did not parse as one.
   bool handle(Clock::time_point now, std::uint16_t from, ByteSpan msg);
+
+  // Record a commit learned out-of-band during catch-up (design section 6): the
+  // owner (Shard) has independently verified a peer's committed entry - its
+  // shard certificate and a re-fold against the local state - and applied it, so
+  // this seq is now settled without the normal rounds. Advances last_committed
+  // only when `seq == last_committed_seq() + 1` (strictly in order; any other
+  // seq is ignored), drops the request from the local queue, and resets the
+  // active slot. The caller folds the module state; this only moves ordering.
+  void note_external_commit(Clock::time_point now, std::uint64_t seq,
+                            const tier::crypto::Digest256& req_digest);
 
   [[nodiscard]] std::uint64_t view() const noexcept { return view_; }
   [[nodiscard]] std::uint64_t last_committed_seq() const noexcept {

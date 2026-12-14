@@ -281,6 +281,7 @@ bool FailureDetector::handle(Clock::time_point now, const PeerId& from,
     case ControlType::transfer_submit:
     case ControlType::transfer_vote:
     case ControlType::transfer_commit:
+    case ControlType::shard_message:
       return false;  // not ours; the caller handles these
   }
   return false;
