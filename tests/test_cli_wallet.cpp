@@ -21,6 +21,7 @@ void check(bool ok, const char* what) {
 
 using tier::cli::OutgoingParcel;
 using tier::cli::WalletCoin;
+using tier::cli::WalletIdentity;
 using tier::cli::WalletStore;
 
 WalletCoin genesis_coin(const std::string& id, std::uint64_t amount,
@@ -87,6 +88,35 @@ int main() {
     check(store->pending_outgoing().size() == 1, "one pending parcel");
     store->mark_delivered("m1");
     check(store->pending_outgoing().empty(), "delivered parcel drops from pending");
+
+    // Identity keyring: add, dup-reject, list, active selection, remove.
+    WalletIdentity a;
+    a.label = "alice";
+    a.pubkey = std::string(64, 'a');
+    a.seed_path = "alice.key";
+    a.created_at = 1;
+    WalletIdentity b;
+    b.label = "bob";
+    b.pubkey = std::string(64, 'b');
+    b.seed_path = "bob.key";
+    b.created_at = 2;
+    check(store->add_identity(a), "add identity alice");
+    check(store->add_identity(b), "add identity bob");
+    check(!store->add_identity(a), "duplicate label rejected");
+    check(store->identities().size() == 2, "two identities listed");
+    const auto got = store->identity("bob");
+    check(got && got->pubkey == b.pubkey && got->seed_path == "bob.key",
+          "identity fields round-trip");
+    check(!store->active_identity().has_value(), "no active identity initially");
+    check(!store->set_active_identity("nope"), "cannot activate unknown label");
+    check(store->set_active_identity("bob"), "activate bob");
+    check(store->active_identity() == std::string("bob"), "bob is active");
+    // Removing the active identity clears the active selection.
+    check(store->remove_identity("bob"), "remove bob");
+    check(!store->active_identity().has_value(),
+          "active cleared when the active identity is removed");
+    check(!store->remove_identity("bob"), "removing a gone identity is false");
+    check(store->identities().size() == 1, "one identity remains");
   }
 
   // Reopen: coins persist and the network binding is still enforced.
@@ -99,6 +129,7 @@ int main() {
             "binding persisted across reopen");
       check(!store->bind_network("localnet", "ffff"),
             "still rejects wrong network after reopen");
+      check(store->identities().size() == 1, "identities persisted across reopen");
     }
   }
 

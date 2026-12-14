@@ -44,6 +44,12 @@ constexpr const char* kSchema =
     "  parcel    BLOB NOT NULL,"
     "  ts        INTEGER NOT NULL,"
     "  delivered INTEGER NOT NULL DEFAULT 0"
+    ");"
+    "CREATE TABLE IF NOT EXISTS identities("
+    "  label      TEXT PRIMARY KEY,"
+    "  pubkey     TEXT NOT NULL,"
+    "  seed_path  TEXT NOT NULL,"
+    "  created_at INTEGER NOT NULL"
     ");";
 
 void bind_text(sqlite3_stmt* st, int idx, const std::string& s) {
@@ -340,6 +346,99 @@ void WalletStore::mark_delivered(const std::string& msg_id) {
   bind_text(st, 1, msg_id);
   sqlite3_step(st);
   sqlite3_finalize(st);
+}
+
+bool WalletStore::add_identity(const WalletIdentity& id) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "INSERT OR IGNORE INTO identities(label, pubkey, "
+                         "seed_path, created_at) VALUES(?1,?2,?3,?4)",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  bind_text(st, 1, id.label);
+  bind_text(st, 2, id.pubkey);
+  bind_text(st, 3, id.seed_path);
+  sqlite3_bind_int64(st, 4, id.created_at);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+  return sqlite3_changes(db_) > 0;  // false if the label already existed
+}
+
+std::optional<WalletIdentity> WalletStore::identity(
+    const std::string& label) const {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "SELECT label, pubkey, seed_path, created_at FROM "
+                         "identities WHERE label=?1",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return std::nullopt;
+  }
+  bind_text(st, 1, label);
+  std::optional<WalletIdentity> out;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    WalletIdentity id;
+    id.label = column_text(st, 0);
+    id.pubkey = column_text(st, 1);
+    id.seed_path = column_text(st, 2);
+    id.created_at = sqlite3_column_int64(st, 3);
+    out = std::move(id);
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
+std::vector<WalletIdentity> WalletStore::identities() const {
+  std::vector<WalletIdentity> out;
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "SELECT label, pubkey, seed_path, created_at FROM "
+                         "identities ORDER BY label",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return out;
+  }
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    WalletIdentity id;
+    id.label = column_text(st, 0);
+    id.pubkey = column_text(st, 1);
+    id.seed_path = column_text(st, 2);
+    id.created_at = sqlite3_column_int64(st, 3);
+    out.push_back(std::move(id));
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
+bool WalletStore::remove_identity(const std::string& label) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_, "DELETE FROM identities WHERE label=?1", -1, &st,
+                         nullptr) != SQLITE_OK) {
+    return false;
+  }
+  bind_text(st, 1, label);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+  const bool existed = sqlite3_changes(db_) > 0;
+  if (existed && active_identity() == label) {
+    set_meta(db_, "active_identity", "");  // clear a dangling active selection
+  }
+  return existed;
+}
+
+std::optional<std::string> WalletStore::active_identity() const {
+  auto v = get_meta(db_, "active_identity");
+  if (!v || v->empty()) {
+    return std::nullopt;
+  }
+  return v;
+}
+
+bool WalletStore::set_active_identity(const std::string& label) {
+  if (!identity(label)) {
+    return false;  // only an existing identity can be made active
+  }
+  set_meta(db_, "active_identity", label);
+  return true;
 }
 
 }  // namespace tier::cli

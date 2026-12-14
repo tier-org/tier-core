@@ -1124,37 +1124,51 @@ int cmd_pay(const std::vector<std::string_view>& args) {
 // payee address (pay --to) use; the seed file is what a validator loads as its
 // node identity
 // and what `pay --key` spends with. Offline: touches no tierd and no network.
-int cmd_keygen(const std::vector<std::string_view>& args) {
-  if (args.size() != 1) {
-    return usage();
-  }
-  const std::string out_path(args[0]);
+// Generate a fresh Ed25519 identity, write its 32-byte seed to `path` (0600),
+// and return its 64-hex public key. nullopt (with a diagnostic under `cmd`) on a
+// write failure. Shared by `keygen` and `wallet id new`.
+std::optional<std::string> create_identity_file(const std::string& path,
+                                                const char* cmd) {
   const auto identity = tier::crypto::NodeIdentity::generate();
   const auto& seed = identity.seed();
   {
-    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) {
-      std::fprintf(stderr, "keygen: cannot write %s\n", out_path.c_str());
-      return 2;
+      std::fprintf(stderr, "%s: cannot write %s\n", cmd, path.c_str());
+      return std::nullopt;
     }
     out.write(reinterpret_cast<const char*>(seed.data()),
               static_cast<std::streamsize>(seed.size()));
     if (!out) {
-      std::fprintf(stderr, "keygen: write failed %s\n", out_path.c_str());
-      return 2;
+      std::fprintf(stderr, "%s: write failed %s\n", cmd, path.c_str());
+      return std::nullopt;
     }
   }
   std::error_code ec;
   std::filesystem::permissions(
-      out_path,
+      path,
       std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
       std::filesystem::perm_options::replace, ec);
 
-  const auto& pub = identity.public_key();
-  for (const auto b : pub) {
-    std::printf("%02x", static_cast<unsigned>(b));
+  std::string hex;
+  hex.reserve(64);
+  char buf[3];
+  for (const auto b : identity.public_key()) {
+    std::snprintf(buf, sizeof(buf), "%02x", static_cast<unsigned>(b));
+    hex += buf;
   }
-  std::printf("\n");
+  return hex;
+}
+
+int cmd_keygen(const std::vector<std::string_view>& args) {
+  if (args.size() != 1) {
+    return usage();
+  }
+  const auto pub = create_identity_file(std::string(args[0]), "keygen");
+  if (!pub) {
+    return 2;
+  }
+  std::printf("%s\n", pub->c_str());
   return 0;
 }
 
@@ -1909,6 +1923,110 @@ int cmd_wallet_resend(const std::string& sock,
   return 0;
 }
 
+// tierctl wallet id new <label> --wallet <db> [--seed-out <file>]
+//                    ls  --wallet <db>
+//                    rm  <label> --wallet <db>
+//                    use <label> --wallet <db>
+// The keyring of money/signing identities. `new` generates a key, writes its
+// seed to a 0600 file (default "<label>.key"), and records label+pubkey+path (no
+// secret in the DB). `use` sets the default signer. Offline; no tierd.
+int cmd_wallet_id(const std::vector<std::string_view>& args) {
+  if (args.empty()) {
+    return usage();
+  }
+  const std::string_view op = args[0];
+  std::string wallet_db;
+  std::string seed_out;
+  std::vector<std::string_view> pos;
+  for (std::size_t i = 1; i < args.size(); ++i) {
+    if (args[i] == "--wallet" && i + 1 < args.size()) {
+      wallet_db = std::string(args[++i]);
+    } else if (args[i] == "--seed-out" && i + 1 < args.size()) {
+      seed_out = std::string(args[++i]);
+    } else if (!args[i].empty() && args[i].front() != '-') {
+      pos.push_back(args[i]);
+    } else {
+      return usage();
+    }
+  }
+  if (wallet_db.empty()) {
+    return usage();
+  }
+  auto store = tier::cli::WalletStore::open(wallet_db);
+  if (!store) {
+    std::fprintf(stderr, "wallet id: cannot open wallet %s\n",
+                 wallet_db.c_str());
+    return 2;
+  }
+
+  if (op == "new") {
+    if (pos.size() != 1) {
+      return usage();
+    }
+    const std::string label(pos[0]);
+    if (store->identity(label)) {
+      std::fprintf(stderr, "wallet id: label '%s' already exists\n",
+                   label.c_str());
+      return 2;
+    }
+    const std::string path = seed_out.empty() ? (label + ".key") : seed_out;
+    const auto pub = create_identity_file(path, "wallet id new");
+    if (!pub) {
+      return 2;
+    }
+    tier::cli::WalletIdentity id;
+    id.label = label;
+    id.pubkey = *pub;
+    id.seed_path = path;
+    id.created_at = static_cast<std::int64_t>(std::time(nullptr));
+    if (!store->add_identity(id)) {
+      std::fprintf(stderr, "wallet id: could not record identity '%s'\n",
+                   label.c_str());
+      return 2;
+    }
+    std::printf("%s  %s  %s\n", id.label.c_str(), id.pubkey.c_str(),
+                id.seed_path.c_str());
+    return 0;
+  }
+  if (op == "ls") {
+    if (!pos.empty()) {
+      return usage();
+    }
+    const auto ids = store->identities();
+    const auto active = store->active_identity();
+    std::printf("%zu identity(ies)\n", ids.size());
+    for (const auto& id : ids) {
+      const bool is_active = active == id.label;  // optional==value: false if empty
+      std::printf("%s%s  %s  %s\n", is_active ? "* " : "  ", id.label.c_str(),
+                  id.pubkey.c_str(), id.seed_path.c_str());
+    }
+    return 0;
+  }
+  if (op == "rm") {
+    if (pos.size() != 1) {
+      return usage();
+    }
+    const std::string label(pos[0]);
+    const bool existed = store->remove_identity(label);
+    std::printf("%s %s\n", existed ? "removed" : "no such identity",
+                label.c_str());
+    return existed ? 0 : 2;
+  }
+  if (op == "use") {
+    if (pos.size() != 1) {
+      return usage();
+    }
+    const std::string label(pos[0]);
+    if (!store->set_active_identity(label)) {
+      std::fprintf(stderr, "wallet id: no such identity '%s'\n", label.c_str());
+      return 2;
+    }
+    std::printf("active identity: %s\n", label.c_str());
+    return 0;
+  }
+  return usage();
+}
+
 int cmd_wallet(const std::string& sock,
                const std::vector<std::string_view>& args) {
   if (args.empty()) {
@@ -1916,6 +2034,9 @@ int cmd_wallet(const std::string& sock,
   }
   const std::string_view sub = args[0];
   const std::vector<std::string_view> rest(args.begin() + 1, args.end());
+  if (sub == "id") {
+    return cmd_wallet_id(rest);
+  }
   if (sub == "balance") {
     return cmd_wallet_balance(rest);
   }
@@ -1975,6 +2096,16 @@ int usage() {
       "                             parse a genesis JSON file and print its "
       "network_id,\n"
       "                             committee hash and coin ids (offline)\n"
+      "  wallet id new <label> --wallet <db> [--seed-out <file>]\n"
+      "                             create a keyring identity: write its seed "
+      "(0600) and\n"
+      "                             record label+pubkey+path (secret stays a "
+      "file)\n"
+      "  wallet id ls --wallet <db> list keyring identities (active marked *)\n"
+      "  wallet id rm <label> --wallet <db>     forget a keyring identity "
+      "(seed file kept)\n"
+      "  wallet id use <label> --wallet <db>    set the default signing "
+      "identity\n"
       "  wallet balance --key <seed> --wallet <db>\n"
       "                             sum spendable coins by asset\n"
       "  wallet list --key <seed> --wallet <db>\n"

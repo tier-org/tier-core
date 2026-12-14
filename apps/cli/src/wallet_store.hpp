@@ -40,10 +40,22 @@ struct OutgoingParcel {
   bool delivered = false;            // a receipt came back
 };
 
+// One identity in the wallet keyring: a labelled Ed25519 money/signing key. Only
+// the PUBLIC key and a path to the seed file are recorded - the private seed is
+// NEVER stored in the DB (it stays a 0600 file, as the money key always has), so
+// the keyring is a non-secret registry the user can label and select from.
+struct WalletIdentity {
+  std::string label;      // unique, user-chosen
+  std::string pubkey;     // 64 hex Ed25519 public key
+  std::string seed_path;  // path to the 0600 seed file (the private key)
+  std::int64_t created_at = 0;  // unix seconds
+};
+
 // The wallet's local persistent store (SQLite): the coins it owns with their
-// proofs, and outgoing parcels pending delivery. Bound to one network. Mirrors
-// tier::messenger::Store (move-only RAII, schema applied on open). The seed (the
-// money key) is NEVER stored here; it stays a file the user passes per command.
+// proofs, outgoing parcels pending delivery, and the identity keyring. Bound to
+// one network. Mirrors tier::messenger::Store (move-only RAII, schema applied on
+// open). The seed (the money key) is NEVER stored here; it stays a file the user
+// passes per command - the keyring records only the public key and the path.
 class WalletStore {
  public:
   // Open (creating and migrating if needed) the database at `path`. nullopt on
@@ -73,6 +85,18 @@ class WalletStore {
   void add_outgoing(const OutgoingParcel& p);
   [[nodiscard]] std::vector<OutgoingParcel> pending_outgoing() const;
   void mark_delivered(const std::string& msg_id);
+
+  // Identity keyring. add_identity inserts only if the label is new (returns
+  // false if it already exists). remove_identity returns whether a row existed
+  // (and clears the active selection if it pointed at the removed label). The
+  // active identity is the default signer for commands that omit an explicit key.
+  [[nodiscard]] bool add_identity(const WalletIdentity& id);
+  [[nodiscard]] std::optional<WalletIdentity> identity(
+      const std::string& label) const;
+  [[nodiscard]] std::vector<WalletIdentity> identities() const;  // label order
+  [[nodiscard]] bool remove_identity(const std::string& label);
+  [[nodiscard]] std::optional<std::string> active_identity() const;
+  [[nodiscard]] bool set_active_identity(const std::string& label);
 
  private:
   explicit WalletStore(sqlite3* db) : db_(db) {}
