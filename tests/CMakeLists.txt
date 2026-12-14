@@ -18,6 +18,22 @@ add_executable(test_gateway_protocol test_gateway_protocol.cpp)
 target_link_libraries(test_gateway_protocol PRIVATE tier::gateway tier::options)
 add_test(NAME gateway_protocol COMMAND test_gateway_protocol)
 
+add_executable(test_mailbox test_mailbox.cpp "${CMAKE_SOURCE_DIR}/apps/node/src/mailbox.cpp")
+target_include_directories(test_mailbox PRIVATE "${CMAKE_SOURCE_DIR}/apps/node/src")
+target_link_libraries(test_mailbox PRIVATE tier::crypto tier::sqlite tier::options)
+add_test(NAME mailbox COMMAND test_mailbox)
+
+add_executable(test_gateway_listener test_gateway_listener.cpp)
+target_link_libraries(test_gateway_listener PRIVATE tier::net tier::options)
+add_test(NAME gateway_listener COMMAND test_gateway_listener)
+
+add_executable(test_gateway_server test_gateway_server.cpp
+  "${CMAKE_SOURCE_DIR}/apps/node/src/gateway_server.cpp"
+  "${CMAKE_SOURCE_DIR}/apps/node/src/mailbox.cpp")
+target_include_directories(test_gateway_server PRIVATE "${CMAKE_SOURCE_DIR}/apps/node/src")
+target_link_libraries(test_gateway_server PRIVATE tier::net tier::gateway tier::crypto tier::sqlite tier::options)
+add_test(NAME gateway_server COMMAND test_gateway_server)
+
 add_executable(test_ed25519_strict test_ed25519_strict.cpp)
 target_link_libraries(test_ed25519_strict PRIVATE tier::crypto tier::options)
 add_test(NAME ed25519_strict COMMAND test_ed25519_strict)

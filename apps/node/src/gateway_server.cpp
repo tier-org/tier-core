@@ -1,0 +1,185 @@
+#include "gateway_server.hpp"
+
+#include <algorithm>
+#include <stdexcept>
+#include <string>
+#include <variant>
+
+#include "tier/crypto/ed25519.hpp"
+#include "tier/crypto/random.hpp"
+
+namespace tier::node {
+namespace {
+
+// Gateway error codes (client-facing, for diagnostics).
+constexpr std::uint16_t kErrBadFrame = 1;
+constexpr std::uint16_t kErrUnauthenticated = 2;
+constexpr std::uint16_t kErrAuthFailed = 3;
+constexpr std::uint16_t kErrProtocol = 4;
+
+tier::crypto::Ed25519PublicKey as_pub(const gateway::Pubkey& p) {
+  tier::crypto::Ed25519PublicKey k{};
+  std::copy(p.begin(), p.end(), k.begin());
+  return k;
+}
+
+std::span<const std::uint8_t> span_of(const gateway::Pubkey& p) {
+  return std::span<const std::uint8_t>(p.data(), p.size());
+}
+
+}  // namespace
+
+MailboxStore GatewayServer::open_mailbox_or_throw(
+    const std::string& mailbox_path) {
+  auto mb = MailboxStore::open(mailbox_path);
+  if (!mb) {
+    throw std::runtime_error("gateway: cannot open mailbox " + mailbox_path);
+  }
+  return std::move(*mb);
+}
+
+GatewayServer::GatewayServer(const std::string& socket_path,
+                             const std::string& mailbox_path, SubmitFn submit,
+                             RegisterFn on_register)
+    : GatewayServer(socket_path, open_mailbox_or_throw(mailbox_path),
+                    std::move(submit), std::move(on_register)) {}
+
+GatewayServer::GatewayServer(const std::string& socket_path,
+                             MailboxStore&& mailbox, SubmitFn submit,
+                             RegisterFn on_register)
+    : listener_(socket_path),
+      mailbox_(std::move(mailbox)),
+      submit_(std::move(submit)),
+      on_register_(std::move(on_register)) {}
+
+void GatewayServer::reply(ConnId id, const gateway::Message& m) {
+  const auto bytes = gateway::encode(m);
+  listener_.send(id, bytes);
+}
+
+void GatewayServer::deliver_pending(ConnId id, const gateway::Pubkey& pubkey) {
+  for (const auto& item : mailbox_.pending(span_of(pubkey))) {
+    gateway::Deliver d;
+    d.id = item.id;
+    d.sealed = item.sealed;
+    reply(id, d);
+  }
+}
+
+void GatewayServer::on_close(ConnId id) {
+  const auto it = sessions_.find(id);
+  if (it != sessions_.end()) {
+    if (it->second.authed) {
+      const auto oit = online_.find(it->second.pubkey);
+      if (oit != online_.end() && oit->second == id) {
+        online_.erase(oit);
+      }
+    }
+    sessions_.erase(it);
+  }
+}
+
+void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
+  const auto decoded = gateway::decode(frame);
+  if (!decoded) {
+    reply(id, gateway::Error{kErrBadFrame, "malformed frame"});
+    listener_.close(id);
+    return;
+  }
+  Session& s = sessions_[id];  // created on first frame
+
+  std::visit(
+      [&](const auto& msg) {
+        using T = std::decay_t<decltype(msg)>;
+        if constexpr (std::is_same_v<T, gateway::Hello>) {
+          s.pubkey = msg.pubkey;
+          s.authed = false;
+          tier::crypto::random_bytes(s.challenge);
+          reply(id, gateway::Challenge{s.challenge});
+        } else if constexpr (std::is_same_v<T, gateway::Auth>) {
+          const bool ok = tier::crypto::ed25519_verify_strict(
+              as_pub(s.pubkey),
+              std::span<const Byte>(s.challenge.data(), s.challenge.size()),
+              std::span<const Byte>(msg.sig.data(), msg.sig.size()));
+          if (!ok) {
+            reply(id, gateway::Error{kErrAuthFailed, "bad challenge signature"});
+            listener_.close(id);
+            return;
+          }
+          s.authed = true;
+          online_[s.pubkey] = id;  // last attach wins for this identity
+          reply(id, gateway::AuthOk{});
+        } else if constexpr (std::is_same_v<T, gateway::Register>) {
+          if (!s.authed) {
+            reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
+            return;
+          }
+          if (on_register_) {
+            on_register_(s.pubkey, msg.record);
+          }
+        } else if constexpr (std::is_same_v<T, gateway::SendSealed>) {
+          if (!s.authed) {
+            reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
+            return;
+          }
+          // The node never reads `sealed`; it queues it for the recipient and,
+          // if that recipient is attached and subscribed, flushes now.
+          (void)mailbox_.enqueue(span_of(msg.recipient), msg.sealed);
+          const auto oit = online_.find(msg.recipient);
+          if (oit != online_.end()) {
+            const auto sit = sessions_.find(oit->second);
+            if (sit != sessions_.end() && sit->second.subscribed) {
+              deliver_pending(oit->second, msg.recipient);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, gateway::Subscribe>) {
+          if (!s.authed) {
+            reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
+            return;
+          }
+          s.subscribed = true;
+          deliver_pending(id, s.pubkey);
+        } else if constexpr (std::is_same_v<T, gateway::Ack>) {
+          if (!s.authed) {
+            reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
+            return;
+          }
+          (void)mailbox_.ack(span_of(s.pubkey), msg.id);
+        } else if constexpr (std::is_same_v<T, gateway::SubmitTransfer> ||
+                             std::is_same_v<T, gateway::SubmitShardEnvelope>) {
+          if (!s.authed) {
+            reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
+            return;
+          }
+          constexpr bool is_transfer =
+              std::is_same_v<T, gateway::SubmitTransfer>;
+          const auto& blob = [&]() -> const std::vector<Byte>& {
+            if constexpr (is_transfer) {
+              return msg.transfer;
+            } else {
+              return msg.frame;
+            }
+          }();
+          if (!submit_) {
+            const std::string why = "submit proxy not available";
+            reply(id, gateway::SubmitResult{
+                          false, std::vector<Byte>(why.begin(), why.end())});
+            return;
+          }
+          auto [ok, detail] = submit_(is_transfer, blob);
+          reply(id, gateway::SubmitResult{ok, std::move(detail)});
+        } else {
+          // Challenge/AuthOk/Deliver/SubmitResult/Error are server->client only.
+          reply(id, gateway::Error{kErrProtocol, "unexpected message"});
+          listener_.close(id);
+        }
+      },
+      *decoded);
+}
+
+void GatewayServer::poll() {
+  listener_.poll([this](ConnId id, std::span<const Byte> f) { handle(id, f); },
+                 [this](ConnId id) { on_close(id); });
+}
+
+}  // namespace tier::node

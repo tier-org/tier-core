@@ -52,6 +52,7 @@
 #include "tier/net/subscriber_hub.hpp"
 
 #include "config.hpp"
+#include "gateway_server.hpp"
 #include "roles.hpp"
 #include "shard_service.hpp"
 #include "witness_json.hpp"
@@ -388,6 +389,26 @@ std::string resolve_users_dir() {
   const auto parent =
       idp.has_parent_path() ? idp.parent_path() : std::filesystem::path(".");
   return (parent / "users").string();
+}
+
+// The thin-client mailbox lives in the node's state dir, beside the node key, so
+// queued sealed messages survive a restart. The node never reads their contents.
+std::string resolve_mailbox_path() {
+  const std::filesystem::path idp(resolve_id_path());
+  const auto parent =
+      idp.has_parent_path() ? idp.parent_path() : std::filesystem::path(".");
+  return (parent / "mailbox.db").string();
+}
+
+// Where thin clients (wallet/messenger) attach. Overridable with
+// TIER_CLIENT_SOCK. Distinct from the admin socket: this one is world-
+// connectable (identity is proven cryptographically, not by file mode), so the
+// containing directory must be reachable by client users - a packaging concern.
+std::string resolve_client_socket_path() {
+  if (const char* const env = std::getenv("TIER_CLIENT_SOCK"); env != nullptr) {
+    return env;
+  }
+  return "/run/tierd/client.sock";
 }
 
 // Load every persisted user seed from `dir` and host it on the node.
@@ -1257,10 +1278,29 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
     return true;
   };
 
+  // Thin-client gateway: wallet/messenger clients attach here, prove key
+  // possession, then exchange sealed messages (the node routes them by recipient
+  // pubkey to the attached session or the mailbox, never decrypting) and submit
+  // signed transactions. Optional: if the socket or mailbox cannot be set up the
+  // node runs without it. Submit/register proxying into the network is not wired
+  // yet (injected callbacks left empty); sealed routing and the mailbox are live.
+  std::optional<tier::node::GatewayServer> gateway;
+  const std::string client_sock = resolve_client_socket_path();
+  const std::string mailbox_path = resolve_mailbox_path();
+  try {
+    gateway.emplace(client_sock, mailbox_path);
+    std::printf("client gateway: %s (mailbox %s)\n", client_sock.c_str(),
+                mailbox_path.c_str());
+  } catch (const std::exception& e) {
+    std::printf("client gateway disabled (%s)\n", e.what());
+  }
+  std::fflush(stdout);
+
   // Plain pointers for the optional listeners, resolved once: the loop below
   // is long enough that clang-tidy's optional-access analysis cannot follow an
   // `if (opt) opt->...` check through it.
   tier::net::AdminListener* const admin_listener = admin ? &*admin : nullptr;
+  tier::node::GatewayServer* const gateway_server = gateway ? &*gateway : nullptr;
   tier::net::HttpListener* const status_listener =
       witness_http ? &*witness_http : nullptr;
   tier::node::ShardService* const shard_service = shard.service.get();
@@ -1285,6 +1325,9 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
     }
     if (admin_listener != nullptr) {
       admin_listener->serve(admin_handler, subscribe_hook);
+    }
+    if (gateway_server != nullptr) {
+      gateway_server->poll();
     }
     if (status_listener != nullptr) {
       status_listener->serve(witness_handler);
