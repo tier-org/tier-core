@@ -1414,6 +1414,16 @@ void Node::handle_relay_data(const tier::core::PeerId& from,
     handle_sealed(frame->src_key, frame->sealed);
     return;
   }
+  // Addressed to a device that attached to us out of band (a gateway client):
+  // hand the opaque blob to the egress callback. We never open it, and this is
+  // checked before the communicator-role gate so a node can serve clients
+  // whether or not it relays for the wider mesh.
+  if (local_clients_.find(frame->dst) != local_clients_.end()) {
+    if (on_relay_for_local_client_) {
+      on_relay_for_local_client_(frame->dst, frame->src_key, frame->sealed);
+    }
+    return;
+  }
   // Otherwise forward it, but only a communicator relays, and only to a target
   // already connected here. We re-send the frame verbatim (dst and src_key are
   // unchanged); the ciphertext stays opaque to us throughout.
@@ -1485,6 +1495,11 @@ bool Node::relay_sealed(const tier::core::PeerId& to, tier::msg::Suite suite,
   const auto frame = tier::msg::make_relay_frame(
       to, identity_.public_key(),
       tier::crypto::ByteSpan(sealed.data(), sealed.size()));
+  return send_relay_frame(to, frame);
+}
+
+bool Node::send_relay_frame(const tier::core::PeerId& to,
+                            const std::vector<tier::crypto::Byte>& frame) {
   // Hand the frame to one communicator responsible for `to` that the target can
   // also reach. The target enrolls its presence only with the responsible
   // communicators it can connect to, so a communicator reachable only over an
@@ -1537,6 +1552,44 @@ bool Node::relay_sealed(const tier::core::PeerId& to, tier::msg::Suite suite,
   endpoint_.send(conn->second,
                  std::span<const tier::crypto::Byte>(frame.data(), frame.size()));
   return true;
+}
+
+void Node::add_local_client(const tier::core::PeerId& device) {
+  local_clients_.insert(device);
+}
+
+void Node::remove_local_client(const tier::core::PeerId& device) {
+  local_clients_.erase(device);
+}
+
+bool Node::has_local_client(const tier::core::PeerId& device) const {
+  return local_clients_.find(device) != local_clients_.end();
+}
+
+void Node::on_relay_for_local_client(
+    std::function<void(const tier::core::PeerId& device,
+                       const tier::core::PeerId& src_key,
+                       std::span<const tier::crypto::Byte> sealed)>
+        cb) {
+  on_relay_for_local_client_ = std::move(cb);
+}
+
+Node::SendResult Node::forward_client_sealed(
+    const tier::core::PeerId& dst, const tier::core::PeerId& src_client,
+    std::span<const tier::crypto::Byte> sealed) {
+  // Recipient attached to this same node: loop the opaque blob straight back to
+  // the egress callback, no network hop.
+  if (local_clients_.find(dst) != local_clients_.end()) {
+    if (on_relay_for_local_client_) {
+      on_relay_for_local_client_(dst, src_client, sealed);
+    }
+    return SendResult::sent;
+  }
+  // Otherwise relay to a communicator responsible for `dst`. The client already
+  // sealed the blob; we only wrap it in a relay frame (src_key = the client's
+  // device key) and forward. We neither seal nor open anything.
+  const auto frame = tier::msg::make_relay_frame(dst, src_client, sealed);
+  return send_relay_frame(dst, frame) ? SendResult::sent : SendResult::failed;
 }
 
 void Node::handle_user_register(const tier::core::PeerId& from_device,

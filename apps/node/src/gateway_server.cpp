@@ -16,6 +16,7 @@ constexpr std::uint16_t kErrBadFrame = 1;
 constexpr std::uint16_t kErrUnauthenticated = 2;
 constexpr std::uint16_t kErrAuthFailed = 3;
 constexpr std::uint16_t kErrProtocol = 4;
+constexpr std::uint16_t kErrForward = 5;
 
 tier::crypto::Ed25519PublicKey as_pub(const gateway::Pubkey& p) {
   tier::crypto::Ed25519PublicKey k{};
@@ -40,17 +41,19 @@ MailboxStore GatewayServer::open_mailbox_or_throw(
 
 GatewayServer::GatewayServer(const std::string& socket_path,
                              const std::string& mailbox_path, SubmitFn submit,
-                             RegisterFn on_register)
+                             RegisterFn on_register, ForwardFn forward)
     : GatewayServer(socket_path, open_mailbox_or_throw(mailbox_path),
-                    std::move(submit), std::move(on_register)) {}
+                    std::move(submit), std::move(on_register),
+                    std::move(forward)) {}
 
 GatewayServer::GatewayServer(const std::string& socket_path,
                              MailboxStore&& mailbox, SubmitFn submit,
-                             RegisterFn on_register)
+                             RegisterFn on_register, ForwardFn forward)
     : listener_(socket_path),
       mailbox_(std::move(mailbox)),
       submit_(std::move(submit)),
-      on_register_(std::move(on_register)) {}
+      on_register_(std::move(on_register)),
+      forward_(std::move(forward)) {}
 
 void GatewayServer::reply(ConnId id, const gateway::Message& m) {
   const auto bytes = gateway::encode(m);
@@ -64,6 +67,23 @@ void GatewayServer::deliver_pending(ConnId id, const gateway::Pubkey& pubkey) {
     d.sealed = item.sealed;
     reply(id, d);
   }
+}
+
+void GatewayServer::queue_and_maybe_deliver(const gateway::Pubkey& recipient,
+                                            std::span<const Byte> sealed) {
+  (void)mailbox_.enqueue(span_of(recipient), sealed);
+  const auto oit = online_.find(recipient);
+  if (oit != online_.end()) {
+    const auto sit = sessions_.find(oit->second);
+    if (sit != sessions_.end() && sit->second.subscribed) {
+      deliver_pending(oit->second, recipient);
+    }
+  }
+}
+
+void GatewayServer::accept_incoming(const gateway::Pubkey& recipient,
+                                    std::span<const Byte> sealed) {
+  queue_and_maybe_deliver(recipient, sealed);
 }
 
 void GatewayServer::on_close(ConnId id) {
@@ -114,6 +134,7 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
             reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
             return;
           }
+          local_registered_.insert(s.pubkey);
           if (on_register_) {
             on_register_(s.pubkey, msg.record);
           }
@@ -122,15 +143,17 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
             reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
             return;
           }
-          // The node never reads `sealed`; it queues it for the recipient and,
-          // if that recipient is attached and subscribed, flushes now.
-          (void)mailbox_.enqueue(span_of(msg.recipient), msg.sealed);
-          const auto oit = online_.find(msg.recipient);
-          if (oit != online_.end()) {
-            const auto sit = sessions_.find(oit->second);
-            if (sit != sessions_.end() && sit->second.subscribed) {
-              deliver_pending(oit->second, msg.recipient);
-            }
+          // The node never reads `sealed`. If the recipient is a client of this
+          // node (attached or registered here), queue+deliver locally. Otherwise
+          // forward across the network; with no forwarder wired, fall back to a
+          // local queue so nothing is silently dropped in a single-node setup.
+          const bool local = local_registered_.find(msg.recipient) !=
+                                 local_registered_.end() ||
+                             online_.find(msg.recipient) != online_.end();
+          if (local || !forward_) {
+            queue_and_maybe_deliver(msg.recipient, msg.sealed);
+          } else if (!forward_(msg.recipient, s.pubkey, msg.sealed)) {
+            reply(id, gateway::Error{kErrForward, "no route to recipient"});
           }
         } else if constexpr (std::is_same_v<T, gateway::Subscribe>) {
           if (!s.authed) {

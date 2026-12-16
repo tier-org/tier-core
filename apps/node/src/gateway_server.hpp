@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -42,14 +43,30 @@ class GatewayServer {
                                                        std::span<const Byte>)>;
 
   // Publish a client's signed registration record (enc_keys announce +
-  // enrollment) into the network/directory so senders can reach it.
+  // enrollment) into the network/directory so senders can reach it, and mark it
+  // reachable through this node.
   using RegisterFn =
       std::function<void(const gateway::Pubkey&, std::span<const Byte>)>;
+
+  // Forward a sender's opaque sealed blob toward a recipient that is NOT a
+  // client of this node, across the network. (recipient, sender, sealed) ->
+  // true if handed off. Empty while cross-node relay is not wired; then an
+  // off-node recipient is queued locally as a best-effort fallback.
+  using ForwardFn = std::function<bool(const gateway::Pubkey& recipient,
+                                       const gateway::Pubkey& sender,
+                                       std::span<const Byte>)>;
 
   // Binds the client socket and opens the mailbox. Throws std::runtime_error if
   // either fails, so the daemon can decide to run without the gateway.
   GatewayServer(const std::string& socket_path, const std::string& mailbox_path,
-                SubmitFn submit = {}, RegisterFn on_register = {});
+                SubmitFn submit = {}, RegisterFn on_register = {},
+                ForwardFn forward = {});
+
+  // Egress entry: a sealed blob arrived from the network for a client of this
+  // node. Queue it and deliver now if that client is attached and subscribed.
+  // The blob is opaque; the node never opened it.
+  void accept_incoming(const gateway::Pubkey& recipient,
+                       std::span<const Byte> sealed);
   GatewayServer(const GatewayServer&) = delete;
   GatewayServer& operator=(const GatewayServer&) = delete;
   GatewayServer(GatewayServer&&) = delete;
@@ -72,7 +89,7 @@ class GatewayServer {
   // Delegated-to by the public constructor: opens the mailbox (throwing on
   // failure) before binding anything, so mailbox_ is a value, never empty.
   GatewayServer(const std::string& socket_path, MailboxStore&& mailbox,
-                SubmitFn submit, RegisterFn on_register);
+                SubmitFn submit, RegisterFn on_register, ForwardFn forward);
   [[nodiscard]] static MailboxStore open_mailbox_or_throw(
       const std::string& mailbox_path);
 
@@ -80,13 +97,19 @@ class GatewayServer {
   void on_close(ConnId id);
   void reply(ConnId id, const gateway::Message& m);
   void deliver_pending(ConnId id, const gateway::Pubkey& pubkey);
+  // Queue a sealed blob for a recipient and flush it if that recipient is
+  // attached and subscribed here.
+  void queue_and_maybe_deliver(const gateway::Pubkey& recipient,
+                               std::span<const Byte> sealed);
 
   net::GatewayListener listener_;
   MailboxStore mailbox_;
   SubmitFn submit_;
   RegisterFn on_register_;
+  ForwardFn forward_;
   std::map<ConnId, Session> sessions_;
   std::map<gateway::Pubkey, ConnId> online_;  // authed pubkey -> its connection
+  std::set<gateway::Pubkey> local_registered_;  // clients that registered here
 };
 
 }  // namespace tier::node

@@ -1287,8 +1287,55 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   std::optional<tier::node::GatewayServer> gateway;
   const std::string client_sock = resolve_client_socket_path();
   const std::string mailbox_path = resolve_mailbox_path();
+  // A client authenticates with its raw identity pubkey; the network routes by
+  // its device id = sha256(pubkey). sha256 is one-way, so keep the reverse map
+  // for the egress callback (which only learns the device id).
+  auto routing_id = [](const tier::gateway::Pubkey& p) {
+    const auto d =
+        tier::crypto::sha256(tier::crypto::ByteSpan(p.data(), p.size()));
+    tier::core::PeerId id{};
+    std::copy(d.begin(), d.end(), id.begin());
+    return id;
+  };
+  auto client_routing =
+      std::make_shared<std::map<tier::core::PeerId, tier::gateway::Pubkey>>();
+  // Register: mark the client reachable through this node. Publishing its signed
+  // enrollment + enc keys into the directory so off-node senders can discover it
+  // is the remaining networking step (see thin-client notes).
+  tier::node::GatewayServer::RegisterFn on_register =
+      [&node, client_routing, routing_id](
+          const tier::gateway::Pubkey& pk, std::span<const std::uint8_t>) {
+        const auto d = routing_id(pk);
+        (*client_routing)[d] = pk;
+        node.add_local_client(d);
+      };
+  // Forward a sender's opaque sealed blob to an off-node recipient. The client
+  // sealed it; we only relay. sender is the raw pubkey (relay-frame src hint).
+  tier::node::GatewayServer::ForwardFn forward =
+      [&node, routing_id](const tier::gateway::Pubkey& recipient,
+                          const tier::gateway::Pubkey& sender,
+                          std::span<const std::uint8_t> sealed) {
+        return node.forward_client_sealed(routing_id(recipient), sender,
+                                          sealed) ==
+               tier::net::Node::SendResult::sent;
+      };
   try {
-    gateway.emplace(client_sock, mailbox_path);
+    gateway.emplace(client_sock, mailbox_path, tier::node::GatewayServer::SubmitFn{},
+                    std::move(on_register), std::move(forward));
+    // Egress: a sealed blob relayed in for one of our clients -> hand it to the
+    // gateway (queue + deliver if attached). The node never opened it.
+    node.on_relay_for_local_client(
+        [&gateway, client_routing](const tier::core::PeerId& device,
+                                   const tier::core::PeerId& /*src_key*/,
+                                   std::span<const std::uint8_t> sealed) {
+          if (!gateway) {
+            return;
+          }
+          const auto it = client_routing->find(device);
+          if (it != client_routing->end()) {
+            gateway->accept_incoming(it->second, sealed);
+          }
+        });
     std::printf("client gateway: %s (mailbox %s)\n", client_sock.c_str(),
                 mailbox_path.c_str());
   } catch (const std::exception& e) {

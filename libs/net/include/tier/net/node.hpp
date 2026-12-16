@@ -251,6 +251,37 @@ class Node {
   [[nodiscard]] bool send_control(const tier::core::PeerId& peer,
                                   std::span<const tier::crypto::Byte> bytes);
 
+  // Thin-client relay support. A "local client" is a device that attaches to
+  // this node out of band (the gateway socket) rather than over QUIC: the node
+  // relays its traffic but never holds its key and never opens its sealed
+  // messages. The device id is the client's Ed25519 identity public key.
+  //
+  // While a device is registered here, an inbound relay frame addressed to it is
+  // handed to the on_relay_for_local_client callback (opaque, never opened)
+  // instead of being forwarded over QUIC or decrypted as ours.
+  void add_local_client(const tier::core::PeerId& device);
+  void remove_local_client(const tier::core::PeerId& device);
+  [[nodiscard]] bool has_local_client(const tier::core::PeerId& device) const;
+
+  // Set the egress callback (device, sender-device-key, opaque sealed blob). The
+  // node does not decrypt `sealed`; the attached client does.
+  void on_relay_for_local_client(
+      std::function<void(const tier::core::PeerId& device,
+                         const tier::core::PeerId& src_key,
+                         std::span<const tier::crypto::Byte> sealed)>
+          cb);
+
+  // Ingress: forward a client's already-sealed blob toward `dst`. The client did
+  // the sealing (src_client is its device key, carried in the relay frame as the
+  // inner-signature hint); the node seals and opens nothing. If `dst` is a
+  // device registered locally the blob is looped straight back through the
+  // egress callback; otherwise a relay frame is sent to one responsible
+  // communicator for `dst`. Returns sent on delivery/handoff, failed when no
+  // communicator for `dst` is reachable yet (the caller retries).
+  [[nodiscard]] SendResult forward_client_sealed(
+      const tier::core::PeerId& dst, const tier::core::PeerId& src_client,
+      std::span<const tier::crypto::Byte> sealed);
+
   // Witness role: start probing every backbone node's addresses each poll (see
   // WitnessProber). Whether this node may do so (allowlist, config) is the
   // caller's decision - see tier::core::witness_activation. Calling it again
@@ -477,6 +508,11 @@ class Node {
   // Best-effort: returns whether a relay frame was handed to a communicator.
   bool relay_sealed(const tier::core::PeerId& to, tier::msg::Suite suite,
                     std::span<const tier::crypto::Byte> plaintext);
+  // Send a prebuilt relay frame to one responsible communicator for `to` that is
+  // reachable over a shared address family (the shared tail of relay_sealed and
+  // forward_client_sealed). The frame's ciphertext stays opaque to us.
+  bool send_relay_frame(const tier::core::PeerId& to,
+                        const std::vector<tier::crypto::Byte>& frame);
   // Dial known peers we have learned of but are not yet connected to, forming a
   // mesh out of transitive discovery.
   void autodial(std::chrono::steady_clock::time_point now);
@@ -532,6 +568,13 @@ class Node {
   // handshake; required to seal a message to that peer. Also filled from a
   // resolved presence record when reaching a peer we are not yet connected to.
   std::map<tier::core::PeerId, tier::msg::PeerEncKeys> peer_enc_keys_;
+  // Devices attached out of band (gateway) that this node relays for. A relay
+  // frame addressed to one is handed to on_relay_for_local_client_ verbatim.
+  std::set<tier::core::PeerId> local_clients_;
+  std::function<void(const tier::core::PeerId& device,
+                     const tier::core::PeerId& src_key,
+                     std::span<const tier::crypto::Byte> sealed)>
+      on_relay_for_local_client_;
   // --- client-to-client discovery state (see docs/network.md) ---------
   // Communicator role only: the bounded store of client presence records.
   PresenceRegistry presence_registry_;

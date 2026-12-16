@@ -27,6 +27,10 @@ add_executable(test_gateway_listener test_gateway_listener.cpp)
 target_link_libraries(test_gateway_listener PRIVATE tier::net tier::options)
 add_test(NAME gateway_listener COMMAND test_gateway_listener)
 
+add_executable(test_thin_relay test_thin_relay.cpp)
+target_link_libraries(test_thin_relay PRIVATE tier::net tier::crypto tier::options)
+add_test(NAME thin_relay COMMAND test_thin_relay)
+
 add_executable(test_gateway_server test_gateway_server.cpp
   "${CMAKE_SOURCE_DIR}/apps/node/src/gateway_server.cpp"
   "${CMAKE_SOURCE_DIR}/apps/node/src/mailbox.cpp")
