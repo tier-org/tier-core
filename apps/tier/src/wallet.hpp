@@ -1,0 +1,128 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "tier/crypto/ed25519.hpp"
+#include "tier/crypto/identity.hpp"
+#include "tier/crypto/primitives.hpp"
+#include "tier/ledger/genesis.hpp"
+#include "tier/ledger/payment_wire.hpp"
+#include "tier/ledger/spend.hpp"
+#include "wallet_store.hpp"
+
+// The `tier wallet` logic, kept out of main.cpp so it can be tested: the local
+// coin store, building a signed spend, checking a committed parcel and taking
+// in the coins it creates. Nothing here talks to the network; main.cpp moves
+// the bytes through the tierd gateway (submit + sealed delivery).
+//
+// v0 ownership: a coin owner is a single key, owner_id = sha256(pubkey). The
+// wallet identity's pubkey is both its coin-owner key and its gateway
+// identity, so paying "<pubkey>" names the new owner and routes the parcel.
+namespace tier::client {
+
+// <home>/wallet/keystore and <home>/wallet/<network>.db.
+[[nodiscard]] std::string wallet_keystore_dir(const std::string& home);
+[[nodiscard]] std::string wallet_db_path(const std::string& home,
+                                         const std::string& network);
+
+// sha256(pubkey): the single-key coin owner id.
+[[nodiscard]] tier::crypto::Digest256 owner_id_of(
+    const tier::crypto::Ed25519PublicKey& pub);
+
+// Read and parse the network's genesis (committee 0 + genesis coins), from
+// $TIER_GENESIS or the packaged per-network file. nullopt with `err` set.
+std::optional<tier::ledger::GenesisFile> load_genesis(const std::string& network,
+                                                      std::string& err);
+
+// One owner's view of the wallet DB, bound to the network's genesis.
+struct Wallet {
+  tier::ledger::GenesisFile genesis;
+  tier::cli::WalletStore store;
+  tier::crypto::Digest256 owner_id{};
+  std::string owner_hex;
+};
+
+// Open (creating if needed) the wallet DB at `db_path`, check it belongs to
+// this network, and record any genesis coins `owner` holds (idempotent).
+std::optional<Wallet> open_wallet(const std::string& db_path,
+                                  const std::string& network,
+                                  tier::ledger::GenesisFile genesis,
+                                  const tier::crypto::Ed25519PublicKey& owner,
+                                  std::string& err);
+
+// A spend ready to submit: the signed transfer and the coin it consumes.
+struct PlannedSpend {
+  tier::ledger::Transfer transfer;
+  tier::cli::WalletCoin coin;
+};
+
+// Choose one spendable asset-0 coin covering amount + fee (smallest first) and
+// build the transfer paying `amount` to `to_owner`, change back to us. v0 has
+// single-input spends only. nullopt with `err` set.
+std::optional<PlannedSpend> plan_payment(const Wallet& w,
+                                         const tier::crypto::NodeIdentity& id,
+                                         const tier::crypto::Digest256& to_owner,
+                                         std::uint64_t amount, std::uint64_t fee,
+                                         std::string& err);
+
+// Decode a payment parcel (an encoded transfer_commit) and check it: the right
+// network, a certificate for exactly this transfer, valid under the genesis
+// committee. nullopt if any check fails.
+std::optional<tier::ledger::CommitMessage> verify_parcel(
+    const tier::ledger::GenesisFile& genesis, tier::crypto::ByteSpan parcel);
+
+// Our own spend committed: mark the input spent and record our change outputs
+// with the parcel as their proof.
+void apply_own_spend(Wallet& w, const PlannedSpend& spend,
+                     const std::vector<std::uint8_t>& parcel);
+
+// Take in a received parcel: verify it and record every output we own.
+// Returns the coins added (empty if the parcel is invalid or pays us nothing).
+std::vector<tier::cli::WalletCoin> ingest_parcel(
+    Wallet& w, const std::vector<std::uint8_t>& parcel);
+
+// ---- Multisig (the genesis-declared foundation instance) ----
+//
+// tierd runs one multisig shard: the instance declared in genesis "modules".
+// Members approve a spend of a module-owned coin by signing its tx_hash; once
+// the shard folds >= threshold approvals, the spend itself can be submitted and
+// the committee certifies it. Requests travel as shard_message/kSubmit frames
+// through tierd's gateway (Session::submit_shard).
+
+// The single multisig module in genesis. nullopt (with `err`) if there is none
+// or more than one.
+std::optional<tier::ledger::GenesisModule> genesis_multisig(
+    const tier::ledger::GenesisFile& genesis, std::string& err);
+
+// Wrap a module request as [ControlType::shard_message][kSubmit][request].
+[[nodiscard]] std::vector<std::uint8_t> shard_submit_frame(
+    const std::vector<std::uint8_t>& request);
+
+// A spend approval by `signer` (must be one of `members`; its index is its
+// position), as a ready shard frame.
+std::optional<std::vector<std::uint8_t>> multisig_approve_frame(
+    const std::vector<tier::crypto::Ed25519PublicKey>& members,
+    const tier::crypto::NodeIdentity& signer,
+    const tier::crypto::Digest256& tx_hash, std::string& err);
+
+// A set-config approval: change to `new_threshold` of `new_members` at config
+// epoch `epoch` (must equal the instance's current epoch; genesis is 0).
+std::optional<std::vector<std::uint8_t>> multisig_set_config_frame(
+    const std::vector<tier::crypto::Ed25519PublicKey>& members,
+    const tier::crypto::NodeIdentity& signer, std::uint64_t epoch,
+    std::uint16_t new_threshold,
+    const std::vector<tier::crypto::Ed25519PublicKey>& new_members,
+    std::string& err);
+
+// The (deterministic, unsigned) spend of module-owned genesis coin
+// `coin_index`: `amount` to `to_owner`, change back to the module. Everyone
+// who builds it from the same arguments gets the same tx_hash.
+std::optional<tier::ledger::Transfer> plan_module_spend(
+    const tier::ledger::GenesisFile& genesis, std::uint64_t coin_index,
+    const tier::crypto::Digest256& to_owner, std::uint64_t amount,
+    std::uint64_t fee, std::string& err);
+
+}  // namespace tier::client

@@ -110,6 +110,25 @@ void test_each_message() {
     check(g && g->code == 42 && g->message == "no quorum", "Error round-trips");
   }
   {
+    const auto* g = round_trip<Lookup>(Lookup{pk(0x77)});
+    check(g && g->pubkey == pk(0x77), "Lookup round-trips");
+  }
+  {
+    LookupResult r;
+    r.pubkey = pk(0x78);
+    r.found = true;
+    r.record = {6, 5, 4};
+    const auto* g = round_trip<LookupResult>(r);
+    check(g && g->pubkey == r.pubkey && g->found && g->record == r.record,
+          "LookupResult round-trips");
+  }
+  {
+    LookupResult r;
+    r.pubkey = pk(0x79);
+    const auto* g = round_trip<LookupResult>(r);
+    check(g && !g->found && g->record.empty(), "not-found LookupResult ok");
+  }
+  {
     // Empty variable fields are valid.
     SendSealed s;
     s.recipient = pk(0x01);

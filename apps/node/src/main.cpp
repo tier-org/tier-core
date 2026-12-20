@@ -18,6 +18,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <functional>
 #include <span>
 #include <sstream>
 #include <string>
@@ -53,6 +54,7 @@
 
 #include "config.hpp"
 #include "gateway_server.hpp"
+#include "transfer_proxy.hpp"
 #include "roles.hpp"
 #include "shard_service.hpp"
 #include "witness_json.hpp"
@@ -528,6 +530,13 @@ struct PaymentState {
   std::vector<tier::ledger::GenesisModule> modules;  // declared instances
   bool loaded = false;   // committee0/store/committees/genesis_coins are set
   bool voting = false;   // this node is a committee-0 member and may vote
+  // The validator vote/commit logic registered on the Node, kept so the
+  // gateway's transfer proxy can apply it to its own clients' transfers (a
+  // node cannot send itself a submit over the network). Empty unless voting.
+  std::function<std::optional<std::vector<tier::crypto::Byte>>(
+      std::span<const tier::crypto::Byte>)>
+      local_vote;
+  std::function<void(std::span<const tier::crypto::Byte>)> local_commit;
 };
 
 // Read and parse this network's genesis file (committee 0 + coins). Returns
@@ -635,9 +644,8 @@ void register_payment_hooks(const tier::node::Config& config,
     return;  // voting implies payments loaded; the guard also satisfies the optional check
   }
   const tier::crypto::Digest256 network_id = state.committee0.network_id;
-  node.on_transfer_submit(
+  state.local_vote =
       [&state, &identity, network_id, module_authority](
-          const tier::core::PeerId& /*from*/,
           std::span<const tier::crypto::Byte> payload)
           -> std::optional<std::vector<tier::crypto::Byte>> {
         const auto transfer = tier::ledger::decode_transfer_submit(payload);
@@ -652,16 +660,24 @@ void register_payment_hooks(const tier::node::Config& config,
           return std::nullopt;
         }
         return tier::ledger::encode_transfer_vote(*outcome.vote);
+      };
+  state.local_commit = [&state](std::span<const tier::crypto::Byte> payload) {
+    const auto msg = tier::ledger::decode_transfer_commit(payload);
+    if (!msg) {
+      return;
+    }
+    (void)tier::ledger::handle_commit(msg->transfer, msg->cert, *state.store,
+                                      *state.committees);
+  };
+  node.on_transfer_submit(
+      [&state](const tier::core::PeerId& /*from*/,
+               std::span<const tier::crypto::Byte> payload) {
+        return state.local_vote(payload);
       });
   node.on_transfer_commit(
       [&state](const tier::core::PeerId& /*from*/,
                std::span<const tier::crypto::Byte> payload) {
-        const auto msg = tier::ledger::decode_transfer_commit(payload);
-        if (!msg) {
-          return;
-        }
-        (void)tier::ledger::handle_commit(msg->transfer, msg->cert, *state.store,
-                                          *state.committees);
+        state.local_commit(payload);
       });
   std::printf(
       "payments: validator active (store=%s, committee 0 members=%zu%s)\n",
@@ -1319,9 +1335,70 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
                                           sealed) ==
                tier::net::Node::SendResult::sent;
       };
+  // Transfer proxy: drives a client's signed transfer through the payment
+  // committee on this node's connections (submit -> votes -> certificate ->
+  // commit). Needs this network's genesis for committee 0; without one the
+  // gateway answers submits with an error. A node that is itself a committee
+  // member votes and commits locally through the hooks kept in `payments`.
+  std::optional<tier::node::TransferProxy> transfer_proxy;
+  {
+    std::optional<tier::codec::CommitteeVersion> committee;
+    if (payments.loaded) {
+      committee = payments.committee0;
+    } else {
+      int grc = 0;
+      if (auto gen = load_network_genesis(network, "gateway", grc)) {
+        committee = gen->committee;
+      }
+    }
+    if (committee) {
+      transfer_proxy.emplace(node, std::move(*committee), payments.local_vote,
+                             payments.local_commit);
+      node.on_transfer_vote(
+          [&transfer_proxy](const tier::core::PeerId& /*from*/,
+                            std::span<const std::uint8_t> payload) {
+            if (transfer_proxy) {
+              transfer_proxy->on_vote(payload);
+            }
+          });
+      // A shard replica feeds client approvals to its own ShardService too.
+      if (shard.service) {
+        transfer_proxy->set_local_shard(
+            [&shard, &node](std::span<const std::uint8_t> frame) {
+              if (shard.service) {
+                shard.service->handle(
+                    std::chrono::steady_clock::now(), node.peer_id(),
+                    tier::codec::ByteSpan(frame.data(), frame.size()));
+              }
+            });
+      }
+    }
+  }
+  tier::node::GatewayServer::SubmitFn submit_fn;
+  if (transfer_proxy) {
+    submit_fn = [&transfer_proxy](bool is_transfer,
+                                  std::span<const std::uint8_t> blob,
+                                  tier::node::GatewayServer::SubmitDone done) {
+      if (!transfer_proxy) {
+        return;
+      }
+      if (is_transfer) {
+        transfer_proxy->submit(blob, std::move(done));
+      } else {
+        transfer_proxy->submit_shard(blob, std::move(done));
+      }
+    };
+  }
   try {
-    gateway.emplace(client_sock, mailbox_path, tier::node::GatewayServer::SubmitFn{},
+    gateway.emplace(client_sock, mailbox_path, std::move(submit_fn),
                     std::move(on_register), std::move(forward));
+    // Clients that registered before a restart (their records survive in the
+    // mailbox) are still relayed for here: restore the routing for each.
+    for (const auto& pk : gateway->local_clients()) {
+      const auto d = routing_id(pk);
+      (*client_routing)[d] = pk;
+      node.add_local_client(d);
+    }
     // Egress: a sealed blob relayed in for one of our clients -> hand it to the
     // gateway (queue + deliver if attached). The node never opened it.
     node.on_relay_for_local_client(
@@ -1348,6 +1425,8 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   // `if (opt) opt->...` check through it.
   tier::net::AdminListener* const admin_listener = admin ? &*admin : nullptr;
   tier::node::GatewayServer* const gateway_server = gateway ? &*gateway : nullptr;
+  tier::node::TransferProxy* const transfer_proxy_ptr =
+      transfer_proxy ? &*transfer_proxy : nullptr;
   tier::net::HttpListener* const status_listener =
       witness_http ? &*witness_http : nullptr;
   tier::node::ShardService* const shard_service = shard.service.get();
@@ -1375,6 +1454,9 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
     }
     if (gateway_server != nullptr) {
       gateway_server->poll();
+    }
+    if (transfer_proxy_ptr != nullptr) {
+      transfer_proxy_ptr->tick();
     }
     if (status_listener != nullptr) {
       status_listener->serve(witness_handler);

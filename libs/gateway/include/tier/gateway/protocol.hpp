@@ -45,6 +45,8 @@ enum class MsgType : std::uint8_t {
   kSubmitShardEnvelope = 11, // client -> node: forward a shard kSubmit frame
   kSubmitResult = 12,        // node -> client: outcome of a submit
   kError = 13,               // node -> client: a refusal / failure
+  kLookup = 14,              // client -> node: fetch a client's published record
+  kLookupResult = 15,        // node -> client: the record, if the node knows it
 };
 
 inline constexpr std::size_t kMsgIdLen = 16;
@@ -96,11 +98,24 @@ struct Error {
   std::uint16_t code = 0;
   std::string message;
 };
+// Ask for the record another client published with Register (its signed
+// enc_keys announce), so the asker can seal to it. Keyed by identity pubkey.
+struct Lookup {
+  Pubkey pubkey{};
+};
+// Answer to Lookup. `pubkey` echoes the request so a client can match replies;
+// `record` is the opaque published record when found, empty otherwise. The node
+// does not vouch for it: the asker verifies the signature against `pubkey`.
+struct LookupResult {
+  Pubkey pubkey{};
+  bool found = false;
+  std::vector<Byte> record;
+};
 
 using Message =
     std::variant<Hello, Challenge, Auth, AuthOk, Register, SendSealed, Subscribe,
                  Deliver, Ack, SubmitTransfer, SubmitShardEnvelope, SubmitResult,
-                 Error>;
+                 Error, Lookup, LookupResult>;
 
 // Encode exactly one message to its canonical bytes ([type:u8][body]).
 [[nodiscard]] std::vector<Byte> encode(const Message& m);

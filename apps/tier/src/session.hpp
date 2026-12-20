@@ -1,0 +1,148 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "gateway_client.hpp"
+#include "tier/app/frame.hpp"
+#include "tier/crypto/ed25519.hpp"
+#include "tier/crypto/identity.hpp"
+#include "tier/gateway/protocol.hpp"
+#include "tier/msg/sealed.hpp"
+
+namespace tier::client {
+
+using tier::crypto::Ed25519PublicKey;
+
+// What travels through tierd for one message. The node treats it as an opaque
+// blob; only the clients look inside:
+//
+//   [version:u8 = 1][sender identity pubkey:32][sealed message...]
+//
+// The sealed message (tier::msg::seal) authenticates the sender, but opening it
+// needs the sender's Ed25519 key up front, and the gateway delivers blobs with
+// no sender attached. So the sender puts its key in front; open() then checks
+// that the envelope was signed by exactly that key, so a forged prefix only
+// makes the message fail to open.
+inline constexpr std::uint8_t kEnvelopeVersion = 1;
+
+[[nodiscard]] std::vector<std::uint8_t> wrap_envelope(
+    const Ed25519PublicKey& sender, tier::crypto::ByteSpan sealed);
+
+struct Envelope {
+  Ed25519PublicKey sender{};
+  std::vector<std::uint8_t> sealed;
+};
+[[nodiscard]] std::optional<Envelope> unwrap_envelope(
+    tier::crypto::ByteSpan blob);
+
+// An authenticated gateway connection driven by one unlocked identity: publish
+// our encryption keys, look up a peer's, seal app frames to peers and open the
+// ones delivered to us. The node sees only opaque blobs in both directions.
+class Session {
+ public:
+  // Connect to `socket_path`, authenticate as `self` and publish our signed
+  // enc_keys announce (Register) so peers can seal to us. `self` must outlive
+  // the session. Throws std::runtime_error with a readable reason on failure.
+  Session(const std::string& socket_path, const tier::crypto::NodeIdentity& self,
+          std::string network, int timeout_ms = 5000);
+
+  [[nodiscard]] const Ed25519PublicKey& self_pubkey() const noexcept {
+    return self_.public_key();
+  }
+
+  // Fetch and verify `peer`'s published encryption keys. nullopt if the node
+  // does not know the peer or the record does not verify under `peer`.
+  std::optional<tier::msg::PeerEncKeys> lookup(const Ed25519PublicKey& peer);
+
+  enum class SendStatus : std::uint8_t {
+    sent,               // handed to tierd (queued or forwarded)
+    unknown_recipient,  // no verifiable enc keys for the peer
+    no_route,           // tierd could not forward it
+    failed,             // connection lost or the frame did not fit
+  };
+
+  // Seal `frame` to `peer` under `suite` and hand it to tierd. Waits until tierd
+  // has processed it, so a routing refusal is reported as no_route.
+  SendStatus send(const Ed25519PublicKey& peer, tier::msg::Suite suite,
+                  const tier::app::AppFrame& frame);
+
+  // Start the delivery stream: queued messages are pushed first.
+  bool subscribe();
+
+  struct Incoming {
+    gateway::MsgId mail_id{};  // ack this to drop it from the node's queue
+    Ed25519PublicKey sender{};
+    tier::msg::Suite suite{};
+    tier::app::AppFrame frame;
+  };
+
+  // The next delivered message that opens, waiting up to `timeout_ms`. Blobs
+  // that do not open (corrupt, not for us, forged sender) are acked and
+  // dropped; see dropped(). nullopt on timeout or a lost connection.
+  std::optional<Incoming> next(int timeout_ms);
+
+  // Tell tierd the message was handled so it leaves the mailbox.
+  bool ack(const gateway::MsgId& mail_id);
+
+  // Send a delivery receipt for `in` back to its sender if it asked for one.
+  // Best effort: false when the sender cannot be reached.
+  bool send_receipt(const Incoming& in);
+
+  // Hand a signed transfer (a transfer_submit control message) to tierd, which
+  // drives it through the payment committee. Waits up to `timeout_ms` for the
+  // outcome: ok=true with the encoded transfer_commit (transfer + quorum
+  // certificate), or ok=false with a reason. nullopt if tierd never answered.
+  struct SubmitOutcome {
+    bool ok = false;
+    std::vector<std::uint8_t> detail;
+  };
+  std::optional<SubmitOutcome> submit_transfer(
+      const std::vector<std::uint8_t>& transfer_submit, int timeout_ms = 20000);
+
+  // Hand a shard request frame ([shard_message][kSubmit][request], e.g. a
+  // multisig approve) to tierd, which forwards it to the committee. ok=true
+  // means it was delivered to at least one member (detail says how many); the
+  // shard decides acceptance later. nullopt if tierd never answered.
+  std::optional<SubmitOutcome> submit_shard(const std::vector<std::uint8_t>& frame,
+                                            int timeout_ms = 10000);
+
+  [[nodiscard]] bool connected() const noexcept { return !client_.closed(); }
+  [[nodiscard]] std::size_t dropped() const noexcept { return dropped_; }
+
+ private:
+  // Wait for a reply of type T, buffering pushed Deliver messages for next()
+  // and remembering any Error seen meanwhile in `last_error_`.
+  template <class T>
+  std::optional<T> await(int timeout_ms);
+
+  // Round trip that proves tierd processed everything sent before it.
+  bool sync();
+
+  // Unwrap, verify and decrypt one delivered blob. nullopt if it does not open.
+  [[nodiscard]] std::optional<Incoming> open_delivery(
+      const gateway::Deliver& d) const;
+
+  GatewayClient client_;
+  const tier::crypto::NodeIdentity& self_;
+  std::string network_;
+  int timeout_ms_;
+  std::deque<gateway::Deliver> backlog_;
+  std::optional<gateway::Error> last_error_;
+  std::size_t dropped_ = 0;
+};
+
+// Lowercase hex of `bytes`, and its inverse for exactly 32 bytes.
+[[nodiscard]] std::string to_hex(tier::crypto::ByteSpan bytes);
+[[nodiscard]] std::optional<Ed25519PublicKey> parse_pubkey_hex(
+    const std::string& hex);
+
+// A fresh random app-level message id.
+[[nodiscard]] std::array<std::uint8_t, tier::app::kMsgIdLen> new_msg_id();
+
+}  // namespace tier::client

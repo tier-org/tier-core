@@ -98,6 +98,8 @@ add_subdirectory(apps/node)
 add_subdirectory(apps/cli)
 add_subdirectory(apps/vanity)
 add_subdirectory(apps/agent)
+# tier: the user-side client (messenger/wallet) over the tierd gateway socket.
+add_subdirectory(apps/tier)
 
 # tier-messenger: an interactive TUI client (FTXUI) with a local SQLite store.
 # Built and packaged by default, like tierd and tierctl; it needs the vendored

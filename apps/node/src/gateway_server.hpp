@@ -35,12 +35,15 @@ class GatewayServer {
   using ConnId = net::GatewayListener::ConnId;
   using Byte = std::uint8_t;
 
-  // Proxy a client-signed submission into the network. is_transfer=true: an
-  // encoded ledger Transfer; false: a shard kSubmit control frame. Returns
-  // (ok, detail) - detail is e.g. an encoded certificate or a reason string.
-  using SubmitFn =
-      std::function<std::pair<bool, std::vector<Byte>>(bool is_transfer,
-                                                       std::span<const Byte>)>;
+  // Proxy a client-signed submission into the network. is_transfer=true: a
+  // transfer_submit control message (tier::ledger::encode_transfer_submit);
+  // false: a shard kSubmit control frame. Asynchronous: the proxy calls `done`
+  // exactly once, possibly many loop iterations later, with (ok, detail) -
+  // detail is e.g. the encoded transfer_commit or a reason string. The reply
+  // is dropped if the client disconnected meanwhile.
+  using SubmitDone = std::function<void(bool ok, std::vector<Byte> detail)>;
+  using SubmitFn = std::function<void(bool is_transfer, std::span<const Byte>,
+                                      SubmitDone done)>;
 
   // Publish a client's signed registration record (enc_keys announce +
   // enrollment) into the network/directory so senders can reach it, and mark it
@@ -56,11 +59,17 @@ class GatewayServer {
                                        const gateway::Pubkey& sender,
                                        std::span<const Byte>)>;
 
+  // Resolve a client that never registered on THIS node (its record lives in
+  // the network directory). nullopt when unknown. Empty while directory publish
+  // is not wired; then Lookup answers only for clients registered here.
+  using LookupFn = std::function<std::optional<std::vector<Byte>>(
+      const gateway::Pubkey&)>;
+
   // Binds the client socket and opens the mailbox. Throws std::runtime_error if
   // either fails, so the daemon can decide to run without the gateway.
   GatewayServer(const std::string& socket_path, const std::string& mailbox_path,
                 SubmitFn submit = {}, RegisterFn on_register = {},
-                ForwardFn forward = {});
+                ForwardFn forward = {}, LookupFn lookup = {});
 
   // Egress entry: a sealed blob arrived from the network for a client of this
   // node. Queue it and deliver now if that client is attached and subscribed.
@@ -78,6 +87,13 @@ class GatewayServer {
 
   [[nodiscard]] std::size_t session_count() const { return sessions_.size(); }
 
+  // Clients that registered on this node, including those restored from the
+  // mailbox at startup, so the daemon can re-announce them to the network
+  // (add_local_client) after a restart.
+  [[nodiscard]] std::vector<gateway::Pubkey> local_clients() const {
+    return {local_registered_.begin(), local_registered_.end()};
+  }
+
  private:
   struct Session {
     gateway::Pubkey pubkey{};
@@ -89,7 +105,8 @@ class GatewayServer {
   // Delegated-to by the public constructor: opens the mailbox (throwing on
   // failure) before binding anything, so mailbox_ is a value, never empty.
   GatewayServer(const std::string& socket_path, MailboxStore&& mailbox,
-                SubmitFn submit, RegisterFn on_register, ForwardFn forward);
+                SubmitFn submit, RegisterFn on_register, ForwardFn forward,
+                LookupFn lookup);
   [[nodiscard]] static MailboxStore open_mailbox_or_throw(
       const std::string& mailbox_path);
 
@@ -107,6 +124,7 @@ class GatewayServer {
   SubmitFn submit_;
   RegisterFn on_register_;
   ForwardFn forward_;
+  LookupFn lookup_;
   std::map<ConnId, Session> sessions_;
   std::map<gateway::Pubkey, ConnId> online_;  // authed pubkey -> its connection
   std::set<gateway::Pubkey> local_registered_;  // clients that registered here

@@ -38,6 +38,32 @@ target_include_directories(test_gateway_server PRIVATE "${CMAKE_SOURCE_DIR}/apps
 target_link_libraries(test_gateway_server PRIVATE tier::net tier::gateway tier::crypto tier::sqlite tier::options)
 add_test(NAME gateway_server COMMAND test_gateway_server)
 
+# apps/tier client core against an in-process gateway: keyring encrypt/unlock,
+# envelope wrap/unwrap, and two clients exchanging a sealed message and its
+# receipt through tierd's gateway without the node ever opening it.
+add_executable(test_tier_client test_tier_client.cpp
+  "${CMAKE_SOURCE_DIR}/apps/node/src/gateway_server.cpp"
+  "${CMAKE_SOURCE_DIR}/apps/node/src/mailbox.cpp")
+target_include_directories(test_tier_client PRIVATE "${CMAKE_SOURCE_DIR}/apps/node/src")
+target_link_libraries(test_tier_client PRIVATE tier::client_core tier::net
+  tier::gateway tier::crypto tier::sqlite tier::options Threads::Threads)
+add_test(NAME tier_client COMMAND test_tier_client)
+
+# apps/tier wallet logic without a network: genesis ingest, payment planning,
+# parcel verification, change, receipt of coins and spending them again.
+add_executable(test_tier_wallet test_tier_wallet.cpp)
+target_link_libraries(test_tier_wallet PRIVATE tier::client_core tier::options)
+add_test(NAME tier_wallet COMMAND test_tier_wallet)
+
+# apps/node TransferProxy against an in-process committee on loopback: quorum
+# commit, no-quorum timeout, and the local vote of a member proxy node.
+add_executable(test_transfer_proxy test_transfer_proxy.cpp
+  "${CMAKE_SOURCE_DIR}/apps/node/src/transfer_proxy.cpp")
+target_include_directories(test_transfer_proxy PRIVATE "${CMAKE_SOURCE_DIR}/apps/node/src")
+target_link_libraries(test_transfer_proxy PRIVATE tier::net tier::ledger tier::codec
+  tier::crypto tier::core tier::options)
+add_test(NAME transfer_proxy COMMAND test_transfer_proxy)
+
 add_executable(test_ed25519_strict test_ed25519_strict.cpp)
 target_link_libraries(test_ed25519_strict PRIVATE tier::crypto tier::options)
 add_test(NAME ed25519_strict COMMAND test_ed25519_strict)
@@ -334,7 +360,7 @@ endif()
 
 # Every Tier application binary reports the version baked at configure time.
 foreach(_version_target IN ITEMS
-    tierd tierctl tier-agent tier-messenger tier-vanity)
+    tierd tierctl tier-agent tier-messenger tier-vanity tier)
   if(TARGET ${_version_target})
     add_test(NAME "${_version_target}_version"
       COMMAND "${CMAKE_COMMAND}"

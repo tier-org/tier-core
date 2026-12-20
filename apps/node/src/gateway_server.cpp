@@ -41,19 +41,28 @@ MailboxStore GatewayServer::open_mailbox_or_throw(
 
 GatewayServer::GatewayServer(const std::string& socket_path,
                              const std::string& mailbox_path, SubmitFn submit,
-                             RegisterFn on_register, ForwardFn forward)
+                             RegisterFn on_register, ForwardFn forward,
+                             LookupFn lookup)
     : GatewayServer(socket_path, open_mailbox_or_throw(mailbox_path),
                     std::move(submit), std::move(on_register),
-                    std::move(forward)) {}
+                    std::move(forward), std::move(lookup)) {}
 
 GatewayServer::GatewayServer(const std::string& socket_path,
                              MailboxStore&& mailbox, SubmitFn submit,
-                             RegisterFn on_register, ForwardFn forward)
+                             RegisterFn on_register, ForwardFn forward,
+                             LookupFn lookup)
     : listener_(socket_path),
       mailbox_(std::move(mailbox)),
       submit_(std::move(submit)),
       on_register_(std::move(on_register)),
-      forward_(std::move(forward)) {}
+      forward_(std::move(forward)),
+      lookup_(std::move(lookup)) {
+  // Clients that registered before a restart are still ours: their records and
+  // queues live in the mailbox.
+  for (const auto& pk : mailbox_.record_pubkeys()) {
+    local_registered_.insert(pk);
+  }
+}
 
 void GatewayServer::reply(ConnId id, const gateway::Message& m) {
   const auto bytes = gateway::encode(m);
@@ -135,6 +144,10 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
             return;
           }
           local_registered_.insert(s.pubkey);
+          // Keep the record so other clients can Lookup this one, also while
+          // it is offline and after a restart. Opaque: the node does not parse
+          // it; whoever looks it up verifies it against the pubkey.
+          (void)mailbox_.put_record(span_of(s.pubkey), msg.record);
           if (on_register_) {
             on_register_(s.pubkey, msg.record);
           }
@@ -155,6 +168,22 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
           } else if (!forward_(msg.recipient, s.pubkey, msg.sealed)) {
             reply(id, gateway::Error{kErrForward, "no route to recipient"});
           }
+        } else if constexpr (std::is_same_v<T, gateway::Lookup>) {
+          if (!s.authed) {
+            reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
+            return;
+          }
+          gateway::LookupResult r;
+          r.pubkey = msg.pubkey;
+          auto rec = mailbox_.get_record(span_of(msg.pubkey));
+          if (!rec && lookup_) {
+            rec = lookup_(msg.pubkey);
+          }
+          if (rec) {
+            r.found = true;
+            r.record = std::move(*rec);
+          }
+          reply(id, r);
         } else if constexpr (std::is_same_v<T, gateway::Subscribe>) {
           if (!s.authed) {
             reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
@@ -189,10 +218,16 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
                           false, std::vector<Byte>(why.begin(), why.end())});
             return;
           }
-          auto [ok, detail] = submit_(is_transfer, blob);
-          reply(id, gateway::SubmitResult{ok, std::move(detail)});
+          submit_(is_transfer, blob,
+                  [this, id](bool ok, std::vector<Byte> detail) {
+                    // The client may have gone while the committee answered.
+                    if (sessions_.find(id) != sessions_.end()) {
+                      reply(id, gateway::SubmitResult{ok, std::move(detail)});
+                    }
+                  });
         } else {
-          // Challenge/AuthOk/Deliver/SubmitResult/Error are server->client only.
+          // Challenge/AuthOk/Deliver/SubmitResult/Error/LookupResult are
+          // server->client only.
           reply(id, gateway::Error{kErrProtocol, "unexpected message"});
           listener_.close(id);
         }

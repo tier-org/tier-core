@@ -26,7 +26,12 @@ constexpr const char* kSchema =
     "  ts        INTEGER NOT NULL"
     ");"
     "CREATE INDEX IF NOT EXISTS idx_mailbox_recipient"
-    "  ON mailbox(recipient, seq);";
+    "  ON mailbox(recipient, seq);"
+    "CREATE TABLE IF NOT EXISTS client_records("
+    "  pubkey BLOB PRIMARY KEY,"  // 32-byte client identity pubkey
+    "  record BLOB NOT NULL,"     // opaque published record (enc_keys announce)
+    "  ts     INTEGER NOT NULL"
+    ");";
 
 void bind_blob(sqlite3_stmt* st, int idx, std::span<const std::uint8_t> b) {
   sqlite3_bind_blob(st, idx, b.data(), static_cast<int>(b.size()), kTransient);
@@ -150,6 +155,69 @@ std::size_t MailboxStore::count(std::span<const std::uint8_t> recipient) const {
   }
   sqlite3_finalize(st);
   return n;
+}
+
+bool MailboxStore::put_record(std::span<const std::uint8_t> pubkey,
+                              std::span<const std::uint8_t> record) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "INSERT INTO client_records(pubkey, record, ts) "
+                         "VALUES(?1,?2,?3) ON CONFLICT(pubkey) DO UPDATE SET "
+                         "record=excluded.record, ts=excluded.ts",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  bind_blob(st, 1, pubkey);
+  bind_blob(st, 2, record);
+  sqlite3_bind_int64(st, 3, static_cast<sqlite3_int64>(std::time(nullptr)));
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  return ok;
+}
+
+std::optional<std::vector<std::uint8_t>> MailboxStore::get_record(
+    std::span<const std::uint8_t> pubkey) const {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "SELECT record FROM client_records WHERE pubkey=?1",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return std::nullopt;
+  }
+  bind_blob(st, 1, pubkey);
+  std::optional<std::vector<std::uint8_t>> out;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    const void* blob = sqlite3_column_blob(st, 0);
+    const int len = sqlite3_column_bytes(st, 0);
+    std::vector<std::uint8_t> rec;
+    if (blob != nullptr && len > 0) {
+      const auto* p = static_cast<const std::uint8_t*>(blob);
+      rec.assign(p, p + len);
+    }
+    out = std::move(rec);
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
+std::vector<std::array<std::uint8_t, 32>> MailboxStore::record_pubkeys() const {
+  std::vector<std::array<std::uint8_t, 32>> out;
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_, "SELECT pubkey FROM client_records", -1, &st,
+                         nullptr) != SQLITE_OK) {
+    return out;
+  }
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    const void* blob = sqlite3_column_blob(st, 0);
+    if (blob == nullptr || sqlite3_column_bytes(st, 0) != 32) {
+      continue;
+    }
+    const auto* p = static_cast<const std::uint8_t*>(blob);
+    std::array<std::uint8_t, 32> pk{};
+    std::copy(p, p + 32, pk.begin());
+    out.push_back(pk);
+  }
+  sqlite3_finalize(st);
+  return out;
 }
 
 }  // namespace tier::node

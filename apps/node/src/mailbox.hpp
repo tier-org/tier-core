@@ -53,6 +53,18 @@ class MailboxStore {
   // How many messages are queued for `recipient`.
   [[nodiscard]] std::size_t count(std::span<const std::uint8_t> recipient) const;
 
+  // Published client records (the opaque blob a client sent with Register,
+  // normally its signed enc_keys announce), keyed by the client's 32-byte
+  // pubkey. Kept here, beside the queue, so a client that registered once stays
+  // resolvable and keeps receiving into its queue across a tierd restart.
+  // put_record replaces any earlier record for the same pubkey.
+  bool put_record(std::span<const std::uint8_t> pubkey,
+                  std::span<const std::uint8_t> record);
+  [[nodiscard]] std::optional<std::vector<std::uint8_t>> get_record(
+      std::span<const std::uint8_t> pubkey) const;
+  // Every pubkey that has a published record.
+  [[nodiscard]] std::vector<std::array<std::uint8_t, 32>> record_pubkeys() const;
+
  private:
   explicit MailboxStore(sqlite3* db) : db_(db) {}
   sqlite3* db_ = nullptr;
