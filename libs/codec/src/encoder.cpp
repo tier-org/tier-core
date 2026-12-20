@@ -6,7 +6,7 @@ void Encoder::u8(std::uint8_t v) { buf_.push_back(v); }
 
 void Encoder::u16(std::uint16_t v) {
   for (int s = 8; s >= 0; s -= 8) {
-    buf_.push_back(static_cast<Byte>((v >> s) & 0xFFu));
+    buf_.push_back(static_cast<Byte>((static_cast<unsigned>(v) >> s) & 0xFFu));
   }
 }
 

@@ -21,15 +21,17 @@ only want to run a node, use the packages described in [Install](install.md).
   and newer distributions also work for development builds.
 - A C++20 compiler. CI uses the GCC that ships with Ubuntu 22.04. Fuzzing and
   clang-tidy need Clang.
-- CMake 3.25 or newer, Ninja (recommended), Git and Perl (the vendored OpenSSL
-  build needs Perl).
+- CMake 3.25 or newer, Git and Perl (the vendored OpenSSL build needs Perl).
+- Optional: Ninja. Any CMake generator works; Ninja makes rebuilds faster and
+  is what CI and the Docker images use.
 - Docker with the Compose plugin, only for the Docker-based gates and the
   end-to-end tests.
 
 On Debian or Ubuntu:
 
 ```sh
-sudo apt-get install build-essential cmake git ninja-build perl
+sudo apt-get install build-essential cmake git perl
+sudo apt-get install ninja-build    # optional
 ```
 
 Ubuntu 22.04 ships CMake 3.22, which is too old. Install a newer one from pip
@@ -66,9 +68,16 @@ configure time; see [Troubleshooting](#troubleshooting).
 ## Building on the host
 
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
-cmake --build build -j
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build -j4
 ```
+
+This uses the default generator (Unix Makefiles). With Ninja installed, add
+`-G Ninja` to the first command. The generator is stored in the build
+directory, so to switch generators remove the directory first.
+
+`-j4` runs four compile jobs. See [Low Memory Build](#low-memory-build) before
+raising it or using a bare `-j`.
 
 `Debug` is the default build type when none is given. Build directories named
 `build*` are ignored by Git, so you can keep several side by side (for example
@@ -123,7 +132,7 @@ The release build is static Release with sanitizers and `-Werror` off, and with
 the C++ runtime linked statically:
 
 ```sh
-cmake -S . -B build-release -G Ninja \
+cmake -S . -B build-release \
   -DCMAKE_BUILD_TYPE=Release \
   -DTIER_SANITIZE=OFF \
   -DTIER_WERROR=OFF \
@@ -402,9 +411,24 @@ local build going, configure with `-DTIER_WERROR=OFF`, or downgrade a single
 warning, for example `-DCMAKE_CXX_FLAGS=-Wno-error=sign-conversion`. Please fix
 or report the warning so that CI stays clean.
 
-**`CMake Error: ... CMakeFiles/VerifyGlobs.cmake` or paths from another machine**
-The build directory was configured from a different checkout path. CMake
-caches absolute paths, so remove the build directory and configure again.
+**`The current CMakeCache.txt directory ... is different than the directory ... where CMakeCache.txt was created`**
+(or `The source ... does not match the source ... used to generate cache`, or
+`Not a file: .../CMakeFiles/VerifyGlobs.cmake`)
+The build directory was configured from a different checkout path, for example
+after the repository was copied or moved together with its `build*`
+directories. CMake caches absolute paths, so such a directory cannot be reused.
+Remove it and configure again:
+
+```sh
+rm -rf build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+```
+
+**`CMake was unable to find a build program corresponding to "Ninja"`**
+The command uses `-G Ninja` but Ninja is not installed. The
+`CMAKE_C_COMPILER not set` errors that follow are a consequence of the same
+failure. Either install `ninja-build` or drop `-G Ninja`, and remove the build
+directory before configuring again.
 
 **The build or the tests get killed, or the whole machine freezes**
 The system ran out of memory. See [Low Memory Build](#low-memory-build).
