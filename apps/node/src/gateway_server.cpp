@@ -218,8 +218,13 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
                           false, std::vector<Byte>(why.begin(), why.end())});
             return;
           }
-          auto [ok, detail] = submit_(is_transfer, blob);
-          reply(id, gateway::SubmitResult{ok, std::move(detail)});
+          submit_(is_transfer, blob,
+                  [this, id](bool ok, std::vector<Byte> detail) {
+                    // The client may have gone while the committee answered.
+                    if (sessions_.find(id) != sessions_.end()) {
+                      reply(id, gateway::SubmitResult{ok, std::move(detail)});
+                    }
+                  });
         } else {
           // Challenge/AuthOk/Deliver/SubmitResult/Error/LookupResult are
           // server->client only.

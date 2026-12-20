@@ -49,6 +49,15 @@ target_link_libraries(test_tier_client PRIVATE tier::client_core tier::net
   tier::gateway tier::crypto tier::sqlite tier::options Threads::Threads)
 add_test(NAME tier_client COMMAND test_tier_client)
 
+# apps/node TransferProxy against an in-process committee on loopback: quorum
+# commit, no-quorum timeout, and the local vote of a member proxy node.
+add_executable(test_transfer_proxy test_transfer_proxy.cpp
+  "${CMAKE_SOURCE_DIR}/apps/node/src/transfer_proxy.cpp")
+target_include_directories(test_transfer_proxy PRIVATE "${CMAKE_SOURCE_DIR}/apps/node/src")
+target_link_libraries(test_transfer_proxy PRIVATE tier::net tier::ledger tier::codec
+  tier::crypto tier::core tier::options)
+add_test(NAME transfer_proxy COMMAND test_transfer_proxy)
+
 add_executable(test_ed25519_strict test_ed25519_strict.cpp)
 target_link_libraries(test_ed25519_strict PRIVATE tier::crypto tier::options)
 add_test(NAME ed25519_strict COMMAND test_ed25519_strict)

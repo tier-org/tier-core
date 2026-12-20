@@ -94,6 +94,17 @@ class Session {
   // Best effort: false when the sender cannot be reached.
   bool send_receipt(const Incoming& in);
 
+  // Hand a signed transfer (a transfer_submit control message) to tierd, which
+  // drives it through the payment committee. Waits up to `timeout_ms` for the
+  // outcome: ok=true with the encoded transfer_commit (transfer + quorum
+  // certificate), or ok=false with a reason. nullopt if tierd never answered.
+  struct SubmitOutcome {
+    bool ok = false;
+    std::vector<std::uint8_t> detail;
+  };
+  std::optional<SubmitOutcome> submit_transfer(
+      const std::vector<std::uint8_t>& transfer_submit, int timeout_ms = 20000);
+
   [[nodiscard]] bool connected() const noexcept { return !client_.closed(); }
   [[nodiscard]] std::size_t dropped() const noexcept { return dropped_; }
 

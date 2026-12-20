@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -296,6 +297,52 @@ void run_restart(const std::string& sock, const std::string& mbox) {
   }
 }
 
+// The submit proxy answers asynchronously: the result reaches the client when
+// the proxy calls `done`, not when the request was read; a result for a client
+// that disconnected meanwhile is dropped without harm.
+void run_submit(const std::string& sock, const std::string& mbox) {
+  std::vector<tier::node::GatewayServer::SubmitDone> pending;
+  std::vector<std::vector<Byte>> seen;
+  tier::node::GatewayServer gw(
+      sock, mbox,
+      [&](bool is_transfer, std::span<const Byte> blob,
+          tier::node::GatewayServer::SubmitDone done) {
+        check(is_transfer, "transfer submit flagged as transfer");
+        seen.emplace_back(blob.begin(), blob.end());
+        pending.push_back(std::move(done));
+      });
+  const auto alice = tier::crypto::NodeIdentity::generate();
+  const int a = dial(sock);
+  check(handshake(gw, a, alice, false), "alice authenticated (submit)");
+
+  SubmitTransfer st;
+  st.transfer = {5, 6, 7};
+  send_msg(a, st);
+  const auto early = recv_msg(gw, a);
+  check(!early.has_value(), "no result before the proxy finishes");
+  check(pending.size() == 1 && seen.size() == 1 && seen[0] == st.transfer,
+        "proxy got the submitted bytes");
+  if (pending.size() == 1) {
+    pending[0](true, {0xC0, 0xDE});
+  }
+  const auto got = recv_msg(gw, a);
+  check(got && std::holds_alternative<SubmitResult>(*got) &&
+            std::get<SubmitResult>(*got).ok &&
+            std::get<SubmitResult>(*got).detail == std::vector<Byte>({0xC0, 0xDE}),
+        "deferred result delivered to the client");
+
+  // A second submit whose client leaves before the proxy answers.
+  send_msg(a, st);
+  for (int i = 0; i < 5; ++i) gw.poll();
+  ::close(a);
+  for (int i = 0; i < 5; ++i) gw.poll();
+  check(pending.size() == 2, "second submit reached the proxy");
+  if (pending.size() == 2) {
+    pending[1](false, {});  // must not crash or reach anyone
+  }
+  for (int i = 0; i < 5; ++i) gw.poll();
+}
+
 void cleanup(const std::string& sock, const std::string& mbox) {
   std::filesystem::remove(sock);
   std::filesystem::remove(mbox);
@@ -313,6 +360,8 @@ int main() {
   run(sock, mbox);
   cleanup(sock, mbox);
   run_restart(sock, mbox);
+  cleanup(sock, mbox);
+  run_submit(sock, mbox);
   cleanup(sock, mbox);
   if (g_failures == 0) {
     std::puts("gateway_server: all checks passed");

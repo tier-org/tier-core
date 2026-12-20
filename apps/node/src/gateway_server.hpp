@@ -35,12 +35,15 @@ class GatewayServer {
   using ConnId = net::GatewayListener::ConnId;
   using Byte = std::uint8_t;
 
-  // Proxy a client-signed submission into the network. is_transfer=true: an
-  // encoded ledger Transfer; false: a shard kSubmit control frame. Returns
-  // (ok, detail) - detail is e.g. an encoded certificate or a reason string.
-  using SubmitFn =
-      std::function<std::pair<bool, std::vector<Byte>>(bool is_transfer,
-                                                       std::span<const Byte>)>;
+  // Proxy a client-signed submission into the network. is_transfer=true: a
+  // transfer_submit control message (tier::ledger::encode_transfer_submit);
+  // false: a shard kSubmit control frame. Asynchronous: the proxy calls `done`
+  // exactly once, possibly many loop iterations later, with (ok, detail) -
+  // detail is e.g. the encoded transfer_commit or a reason string. The reply
+  // is dropped if the client disconnected meanwhile.
+  using SubmitDone = std::function<void(bool ok, std::vector<Byte> detail)>;
+  using SubmitFn = std::function<void(bool is_transfer, std::span<const Byte>,
+                                      SubmitDone done)>;
 
   // Publish a client's signed registration record (enc_keys announce +
   // enrollment) into the network/directory so senders can reach it, and mark it

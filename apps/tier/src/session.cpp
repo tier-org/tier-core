@@ -166,6 +166,20 @@ Session::SendStatus Session::send(const Ed25519PublicKey& peer,
 
 bool Session::subscribe() { return client_.send(gateway::Subscribe{}); }
 
+std::optional<Session::SubmitOutcome> Session::submit_transfer(
+    const std::vector<std::uint8_t>& transfer_submit, int timeout_ms) {
+  gateway::SubmitTransfer st;
+  st.transfer = transfer_submit;
+  if (!client_.send(st)) {
+    return std::nullopt;
+  }
+  auto r = await<gateway::SubmitResult>(timeout_ms);
+  if (!r) {
+    return std::nullopt;
+  }
+  return SubmitOutcome{r->ok, std::move(r->detail)};
+}
+
 bool Session::ack(const gateway::MsgId& mail_id) {
   return client_.send(gateway::Ack{mail_id});
 }
