@@ -84,4 +84,45 @@ void apply_own_spend(Wallet& w, const PlannedSpend& spend,
 std::vector<tier::cli::WalletCoin> ingest_parcel(
     Wallet& w, const std::vector<std::uint8_t>& parcel);
 
+// ---- Multisig (the genesis-declared foundation instance) ----
+//
+// tierd runs one multisig shard: the instance declared in genesis "modules".
+// Members approve a spend of a module-owned coin by signing its tx_hash; once
+// the shard folds >= threshold approvals, the spend itself can be submitted and
+// the committee certifies it. Requests travel as shard_message/kSubmit frames
+// through tierd's gateway (Session::submit_shard).
+
+// The single multisig module in genesis. nullopt (with `err`) if there is none
+// or more than one.
+std::optional<tier::ledger::GenesisModule> genesis_multisig(
+    const tier::ledger::GenesisFile& genesis, std::string& err);
+
+// Wrap a module request as [ControlType::shard_message][kSubmit][request].
+[[nodiscard]] std::vector<std::uint8_t> shard_submit_frame(
+    const std::vector<std::uint8_t>& request);
+
+// A spend approval by `signer` (must be one of `members`; its index is its
+// position), as a ready shard frame.
+std::optional<std::vector<std::uint8_t>> multisig_approve_frame(
+    const std::vector<tier::crypto::Ed25519PublicKey>& members,
+    const tier::crypto::NodeIdentity& signer,
+    const tier::crypto::Digest256& tx_hash, std::string& err);
+
+// A set-config approval: change to `new_threshold` of `new_members` at config
+// epoch `epoch` (must equal the instance's current epoch; genesis is 0).
+std::optional<std::vector<std::uint8_t>> multisig_set_config_frame(
+    const std::vector<tier::crypto::Ed25519PublicKey>& members,
+    const tier::crypto::NodeIdentity& signer, std::uint64_t epoch,
+    std::uint16_t new_threshold,
+    const std::vector<tier::crypto::Ed25519PublicKey>& new_members,
+    std::string& err);
+
+// The (deterministic, unsigned) spend of module-owned genesis coin
+// `coin_index`: `amount` to `to_owner`, change back to the module. Everyone
+// who builds it from the same arguments gets the same tx_hash.
+std::optional<tier::ledger::Transfer> plan_module_spend(
+    const tier::ledger::GenesisFile& genesis, std::uint64_t coin_index,
+    const tier::crypto::Digest256& to_owner, std::uint64_t amount,
+    std::uint64_t fee, std::string& err);
+
 }  // namespace tier::client

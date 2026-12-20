@@ -1361,6 +1361,17 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
               transfer_proxy->on_vote(payload);
             }
           });
+      // A shard replica feeds client approvals to its own ShardService too.
+      if (shard.service) {
+        transfer_proxy->set_local_shard(
+            [&shard, &node](std::span<const std::uint8_t> frame) {
+              if (shard.service) {
+                shard.service->handle(
+                    std::chrono::steady_clock::now(), node.peer_id(),
+                    tier::codec::ByteSpan(frame.data(), frame.size()));
+              }
+            });
+      }
     }
   }
   tier::node::GatewayServer::SubmitFn submit_fn;
@@ -1368,13 +1379,13 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
     submit_fn = [&transfer_proxy](bool is_transfer,
                                   std::span<const std::uint8_t> blob,
                                   tier::node::GatewayServer::SubmitDone done) {
-      if (!is_transfer) {
-        const std::string why = "shard submit is not proxied yet";
-        done(false, std::vector<std::uint8_t>(why.begin(), why.end()));
+      if (!transfer_proxy) {
         return;
       }
-      if (transfer_proxy) {
+      if (is_transfer) {
         transfer_proxy->submit(blob, std::move(done));
+      } else {
+        transfer_proxy->submit_shard(blob, std::move(done));
       }
     };
   }

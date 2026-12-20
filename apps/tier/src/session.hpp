@@ -105,6 +105,13 @@ class Session {
   std::optional<SubmitOutcome> submit_transfer(
       const std::vector<std::uint8_t>& transfer_submit, int timeout_ms = 20000);
 
+  // Hand a shard request frame ([shard_message][kSubmit][request], e.g. a
+  // multisig approve) to tierd, which forwards it to the committee. ok=true
+  // means it was delivered to at least one member (detail says how many); the
+  // shard decides acceptance later. nullopt if tierd never answered.
+  std::optional<SubmitOutcome> submit_shard(const std::vector<std::uint8_t>& frame,
+                                            int timeout_ms = 10000);
+
   [[nodiscard]] bool connected() const noexcept { return !client_.closed(); }
   [[nodiscard]] std::size_t dropped() const noexcept { return dropped_; }
 

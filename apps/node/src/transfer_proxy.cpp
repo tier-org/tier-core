@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <string>
 
+#include "tier/core/control.hpp"
 #include "tier/ledger/payment_wire.hpp"
 #include "tier/ledger/quorum.hpp"
 
@@ -10,6 +11,12 @@ namespace tier::node {
 namespace {
 
 constexpr auto kRedialInterval = std::chrono::seconds(3);
+// How long a shard request waits for members to become reachable. It needs no
+// reply, so this is only a delivery window.
+constexpr auto kShardWindow = std::chrono::seconds(3);
+// shard_message control frame: [ControlType::shard_message][kind][request];
+// kind 2 is a client submit (ShardService::Kind::kSubmit).
+constexpr std::uint8_t kShardKindSubmit = 2;
 
 std::vector<std::uint8_t> reason(const std::string& s) {
   return {s.begin(), s.end()};
@@ -128,8 +135,56 @@ void TransferProxy::dial_missing(Clock::time_point now,
   }
 }
 
+void TransferProxy::submit_shard(std::span<const Byte> frame, Done done) {
+  if (frame.size() < 3 ||
+      frame[0] != static_cast<Byte>(core::ControlType::shard_message) ||
+      frame[1] != kShardKindSubmit) {
+    done(false, reason("not a shard submit frame"));
+    return;
+  }
+  ShardJob job;
+  job.frame.assign(frame.begin(), frame.end());
+  job.deadline = Clock::now() + kShardWindow;
+  job.done = std::move(done);
+  if (local_shard_) {
+    local_shard_(frame);
+    job.local = true;
+  }
+  shard_jobs_.push_back(std::move(job));
+  tick();
+}
+
+void TransferProxy::tick_shard(Clock::time_point now,
+                               const std::vector<core::PeerId>& reachable) {
+  const core::PeerId& self = node_.peer_id();
+  const std::size_t others = static_cast<std::size_t>(
+      std::count_if(members_.begin(), members_.end(),
+                    [&self](const core::PeerId& id) { return id != self; }));
+  for (auto it = shard_jobs_.begin(); it != shard_jobs_.end();) {
+    ShardJob& job = *it;
+    for (const auto& id : reachable) {
+      if (id != self && job.sent.insert(id).second) {
+        (void)node_.send_control(id, job.frame);
+      }
+    }
+    if (job.sent.size() < others && now < job.deadline) {
+      ++it;
+      continue;
+    }
+    const std::size_t total = job.sent.size() + (job.local ? 1U : 0U);
+    const bool ok = total > 0;
+    const std::string why =
+        ok ? "submitted to " + std::to_string(total) + " of " +
+                 std::to_string(members_.size()) + " committee member(s)"
+           : "no committee member reachable";
+    Done done = std::move(job.done);
+    it = shard_jobs_.erase(it);
+    done(ok, reason(why));
+  }
+}
+
 void TransferProxy::tick() {
-  if (jobs_.empty()) {
+  if (jobs_.empty() && shard_jobs_.empty()) {
     return;
   }
   const auto now = Clock::now();
@@ -141,6 +196,7 @@ void TransferProxy::tick() {
     }
   }
   dial_missing(now, connected);
+  tick_shard(now, reachable);
 
   for (auto it = jobs_.begin(); it != jobs_.end();) {
     Job& job = *it;

@@ -8,11 +8,13 @@
 #include "session.hpp"
 #include "tier/codec/coin.hpp"
 #include "tier/codec/committee.hpp"
+#include "tier/core/control.hpp"
 #include "tier/core/genesis_path.hpp"
 #include "tier/crypto/hash.hpp"
 #include "tier/ledger/genesis_json.hpp"
 #include "tier/ledger/payment_client.hpp"
 #include "tier/ledger/quorum.hpp"
+#include "tier/modules/multisig/multisig.hpp"
 
 namespace tier::client {
 namespace {
@@ -211,6 +213,119 @@ std::vector<tier::cli::WalletCoin> ingest_parcel(
     added.push_back(std::move(c));
   }
   return added;
+}
+
+namespace {
+
+std::optional<std::uint16_t> member_index(
+    const std::vector<tier::crypto::Ed25519PublicKey>& members,
+    const tier::crypto::NodeIdentity& signer, std::string& err) {
+  const auto& pub = signer.public_key();
+  for (std::size_t i = 0; i < members.size(); ++i) {
+    if (members[i] == pub) {
+      return static_cast<std::uint16_t>(i);
+    }
+  }
+  err = "the signer is not a member of the multisig";
+  return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<tier::ledger::GenesisModule> genesis_multisig(
+    const tier::ledger::GenesisFile& genesis, std::string& err) {
+  std::optional<tier::ledger::GenesisModule> found;
+  for (const auto& m : genesis.modules) {
+    if (m.type != tier::modules::multisig::kType) {
+      continue;
+    }
+    if (found) {
+      err = "genesis declares more than one multisig module";
+      return std::nullopt;
+    }
+    found = m;
+  }
+  if (!found) {
+    err = "genesis declares no multisig module";
+  }
+  return found;
+}
+
+std::vector<std::uint8_t> shard_submit_frame(
+    const std::vector<std::uint8_t>& request) {
+  constexpr std::uint8_t kSubmit = 2;  // ShardService::Kind::kSubmit
+  std::vector<std::uint8_t> frame;
+  frame.reserve(request.size() + 2);
+  frame.push_back(
+      static_cast<std::uint8_t>(tier::core::ControlType::shard_message));
+  frame.push_back(kSubmit);
+  frame.insert(frame.end(), request.begin(), request.end());
+  return frame;
+}
+
+std::optional<std::vector<std::uint8_t>> multisig_approve_frame(
+    const std::vector<tier::crypto::Ed25519PublicKey>& members,
+    const tier::crypto::NodeIdentity& signer,
+    const tier::crypto::Digest256& tx_hash, std::string& err) {
+  const auto idx = member_index(members, signer, err);
+  if (!idx) {
+    return std::nullopt;
+  }
+  const auto sig =
+      signer.signer().sign(tier::crypto::ByteSpan(tx_hash.data(), tx_hash.size()));
+  return shard_submit_frame(tier::modules::multisig::encode_spend_approve(
+      tx_hash, *idx, tier::crypto::ByteSpan(sig.data(), sig.size())));
+}
+
+std::optional<std::vector<std::uint8_t>> multisig_set_config_frame(
+    const std::vector<tier::crypto::Ed25519PublicKey>& members,
+    const tier::crypto::NodeIdentity& signer, std::uint64_t epoch,
+    std::uint16_t new_threshold,
+    const std::vector<tier::crypto::Ed25519PublicKey>& new_members,
+    std::string& err) {
+  namespace ms = tier::modules::multisig;
+  if (new_members.empty() || new_members.size() > ms::kMaxMembers ||
+      new_threshold == 0 || new_threshold > new_members.size()) {
+    err = "need 1..64 members and a threshold in 1..members";
+    return std::nullopt;
+  }
+  const auto idx = member_index(members, signer, err);
+  if (!idx) {
+    return std::nullopt;
+  }
+  const auto payload =
+      ms::encode_set_config_payload(epoch, new_threshold, new_members);
+  const auto digest =
+      ms::set_config_digest(tier::crypto::ByteSpan(payload.data(), payload.size()));
+  const auto sig =
+      signer.signer().sign(tier::crypto::ByteSpan(digest.data(), digest.size()));
+  return shard_submit_frame(ms::encode_set_config_approve(
+      tier::crypto::ByteSpan(payload.data(), payload.size()), *idx,
+      tier::crypto::ByteSpan(sig.data(), sig.size())));
+}
+
+std::optional<tier::ledger::Transfer> plan_module_spend(
+    const tier::ledger::GenesisFile& genesis, std::uint64_t coin_index,
+    const tier::crypto::Digest256& to_owner, std::uint64_t amount,
+    std::uint64_t fee, std::string& err) {
+  if (coin_index >= genesis.outputs.size()) {
+    err = "coin index " + std::to_string(coin_index) + " out of range (" +
+          std::to_string(genesis.outputs.size()) + " genesis coins)";
+    return std::nullopt;
+  }
+  const auto& coin = genesis.outputs[coin_index];
+  if (coin.owner.kind != tier::codec::kOwnerKindModule) {
+    err = "genesis coin " + std::to_string(coin_index) +
+          " is not module-owned; use `tier wallet pay` for key-owned coins";
+    return std::nullopt;
+  }
+  auto t = tier::ledger::build_genesis_module_spend(
+      genesis.committee, static_cast<std::uint16_t>(coin_index), coin,
+      tier::ledger::Owner{1, to_owner}, amount, fee);
+  if (!t) {
+    err = "cannot build the spend (amount 0, or amount + fee exceeds the coin)";
+  }
+  return t;
 }
 
 }  // namespace tier::client

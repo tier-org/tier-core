@@ -16,6 +16,7 @@
 #include "tier/codec/coin.hpp"
 #include "tier/codec/committee.hpp"
 #include "tier/codec/transfer.hpp"
+#include "tier/core/control.hpp"
 #include "tier/core/membership.hpp"
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/identity.hpp"
@@ -90,6 +91,7 @@ struct Validator {
   NodeIdentity id;
   tier::net::Node node;
   int commits = 0;
+  std::vector<std::vector<Byte>> shard_frames;
 
   Validator(const NodeIdentity& ident, const tier::codec::CommitteeVersion& v)
       : id(ident),
@@ -111,6 +113,10 @@ struct Validator {
     node.on_transfer_commit(
         [this](const tier::core::PeerId& /*from*/, std::span<const Byte>) {
           ++commits;
+        });
+    node.on_shard_message(
+        [this](const tier::core::PeerId& /*from*/, std::span<const Byte> frame) {
+          shard_frames.emplace_back(frame.begin(), frame.end());
         });
   }
 };
@@ -284,6 +290,72 @@ void test_local_vote() {
   check(local_commits == 1, "commit applied locally");
 }
 
+// A client shard request (multisig approve) goes to every remote member and
+// to the local shard replica; other frame kinds are refused; with nobody
+// reachable it fails after the delivery window.
+void test_shard_submit() {
+  const auto c = make_committee();
+  const auto& me = c.ids[3];
+  tier::net::Node client(
+      NodeIdentity::from_seed(
+          tier::crypto::ByteSpan(me.seed().data(), me.seed().size())),
+      tier::core::role_bit(tier::core::Role::validator), "127.0.0.1", 0, {},
+      kNetwork);
+  auto vals = start(c, {0, 1, 2}, client);
+  tier::node::TransferProxy proxy(client, c.version);
+  std::vector<std::vector<Byte>> local;
+  proxy.set_local_shard([&local](std::span<const Byte> frame) {
+    local.emplace_back(frame.begin(), frame.end());
+  });
+
+  const std::vector<Byte> frame = {
+      static_cast<Byte>(tier::core::ControlType::shard_message), 2, 0xAA, 0xBB};
+  Result r;
+  proxy.submit_shard(frame, [&r](bool ok, std::vector<Byte> detail) {
+    r.finished = true;
+    r.ok = ok;
+    r.detail = std::move(detail);
+  });
+  run_until_done(client, vals, proxy, r, std::chrono::seconds(10));
+  const std::string why(r.detail.begin(), r.detail.end());
+  check(r.finished && r.ok, "shard submit delivered");
+  check(why.find("4 of 4") != std::string::npos, "detail counts every member");
+  check(local.size() == 1 && local[0] == frame, "local replica got the frame");
+  for (const auto& v : vals) {
+    check(v->shard_frames.size() == 1 && v->shard_frames[0] == frame,
+          "remote member got the frame verbatim");
+  }
+
+  Result pbft;
+  proxy.submit_shard(
+      std::vector<Byte>{static_cast<Byte>(tier::core::ControlType::shard_message),
+                        0, 1},
+      [&pbft](bool ok, std::vector<Byte>) {
+        pbft.finished = true;
+        pbft.ok = ok;
+      });
+  check(pbft.finished && !pbft.ok, "non-submit shard kind refused");
+  check(proxy.pending() == 0, "nothing left pending");
+
+  // Nobody reachable, no local replica: fails once the window closes.
+  tier::net::Node lonely(NodeIdentity::generate(),
+                         tier::core::role_bit(tier::core::Role::client),
+                         "127.0.0.1", 0, {}, kNetwork);
+  tier::node::TransferProxy lonely_proxy(lonely, c.version);
+  Result none;
+  lonely_proxy.submit_shard(frame, [&none](bool ok, std::vector<Byte> d) {
+    none.finished = true;
+    none.ok = ok;
+    none.detail = std::move(d);
+  });
+  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+  while (!none.finished && std::chrono::steady_clock::now() < end) {
+    lonely.poll(10);
+    lonely_proxy.tick();
+  }
+  check(none.finished && !none.ok, "unreachable committee reported");
+}
+
 void test_split_host_port() {
   const auto v4 = tier::node::split_host_port("10.0.0.1:7777");
   check(v4 && v4->first == "10.0.0.1" && v4->second == 7777, "ipv4 split");
@@ -302,6 +374,7 @@ int main() {
   test_quorum_commit();
   test_no_quorum();
   test_local_vote();
+  test_shard_submit();
   if (g_failures == 0) {
     std::puts("transfer_proxy: all checks passed");
   }

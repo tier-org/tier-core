@@ -180,6 +180,20 @@ std::optional<Session::SubmitOutcome> Session::submit_transfer(
   return SubmitOutcome{r->ok, std::move(r->detail)};
 }
 
+std::optional<Session::SubmitOutcome> Session::submit_shard(
+    const std::vector<std::uint8_t>& frame, int timeout_ms) {
+  gateway::SubmitShardEnvelope env;
+  env.frame = frame;
+  if (!client_.send(env)) {
+    return std::nullopt;
+  }
+  auto r = await<gateway::SubmitResult>(timeout_ms);
+  if (!r) {
+    return std::nullopt;
+  }
+  return SubmitOutcome{r->ok, std::move(r->detail)};
+}
+
 bool Session::ack(const gateway::MsgId& mail_id) {
   return client_.send(gateway::Ack{mail_id});
 }

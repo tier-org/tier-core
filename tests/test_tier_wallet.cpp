@@ -11,10 +11,12 @@
 
 #include "tier/codec/coin.hpp"
 #include "tier/codec/committee.hpp"
+#include "tier/core/control.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/ledger/genesis.hpp"
 #include "tier/ledger/payment_wire.hpp"
 #include "tier/ledger/quorum.hpp"
+#include "tier/modules/multisig/multisig.hpp"
 #include "wallet.hpp"
 
 namespace {
@@ -178,6 +180,102 @@ void run(const fs::path& dir) {
         "wallet for another network id refused");
 }
 
+// The genesis multisig: approvals are framed for the shard, only members may
+// sign, set-config is validated, and a module-coin spend is deterministic.
+void run_multisig() {
+  namespace ms = tier::modules::multisig;
+  const auto c = make_committee(0x41);
+  const auto m1 = NodeIdentity::generate();
+  const auto m2 = NodeIdentity::generate();
+  const auto outsider = NodeIdentity::generate();
+  const auto bob = NodeIdentity::generate();
+
+  tier::ledger::GenesisFile gen;
+  gen.committee = c.version;
+  tier::ledger::GenesisModule mod;
+  mod.type = ms::kType;
+  mod.salt.fill(0x05);
+  mod.threshold = 2;
+  mod.members = {m1.public_key(), m2.public_key()};
+  mod.mda = tier::codec::compute_module_address(
+      ms::kType, tier::crypto::ByteSpan(mod.salt.data(), mod.salt.size()));
+  gen.modules.push_back(mod);
+  gen.outputs.push_back(tier::codec::Output{
+      tier::ledger::Owner{tier::codec::kOwnerKindModule, mod.mda}, 0, 5000});
+  gen.outputs.push_back(tier::codec::Output{
+      tier::ledger::Owner{1, tier::client::owner_id_of(bob.public_key())}, 0, 7});
+
+  std::string err;
+  const auto found = tier::client::genesis_multisig(gen, err);
+  check(found && found->members.size() == 2 && found->threshold == 2,
+        "genesis multisig found");
+  {
+    auto two = gen;
+    two.modules.push_back(mod);
+    check(!tier::client::genesis_multisig(two, err).has_value(),
+          "two multisig modules refused");
+    auto none = gen;
+    none.modules.clear();
+    check(!tier::client::genesis_multisig(none, err).has_value(),
+          "missing multisig module reported");
+  }
+
+  const auto bob_owner = tier::client::owner_id_of(bob.public_key());
+  const auto t1 = tier::client::plan_module_spend(gen, 0, bob_owner, 1200, 0, err);
+  const auto t2 = tier::client::plan_module_spend(gen, 0, bob_owner, 1200, 0, err);
+  check(t1 && t2, "module spend builds");
+  if (t1 && t2) {
+    check(tier::ledger::transfer_hash(*t1) == tier::ledger::transfer_hash(*t2),
+          "module spend is deterministic (same tx hash for every member)");
+  }
+  check(!tier::client::plan_module_spend(gen, 1, bob_owner, 1, 0, err).has_value(),
+        "key-owned coin refused for a module spend");
+  check(!tier::client::plan_module_spend(gen, 9, bob_owner, 1, 0, err).has_value(),
+        "out-of-range coin refused");
+  check(!tier::client::plan_module_spend(gen, 0, bob_owner, 6000, 0, err)
+             .has_value(),
+        "module overspend refused");
+
+  tier::crypto::Digest256 tx{};
+  if (t1) {
+    tx = tier::ledger::transfer_hash(*t1);
+  }
+  const auto f2 = tier::client::multisig_approve_frame(mod.members, m2, tx, err);
+  check(f2.has_value(), "member approves");
+  if (f2) {
+    check(f2->size() > 2 &&
+              (*f2)[0] == static_cast<tier::crypto::Byte>(
+                              tier::core::ControlType::shard_message) &&
+              (*f2)[1] == 2,
+          "approval is a shard kSubmit frame");
+    const auto direct = ms::encode_spend_approve(
+        tx, 1,
+        [&] {
+          const auto sig =
+              m2.signer().sign(tier::crypto::ByteSpan(tx.data(), tx.size()));
+          return std::vector<tier::crypto::Byte>(sig.begin(), sig.end());
+        }());
+    check(std::vector<tier::crypto::Byte>(f2->begin() + 2, f2->end()) == direct,
+          "approval carries the member index and signature");
+  }
+  check(!tier::client::multisig_approve_frame(mod.members, outsider, tx, err)
+             .has_value(),
+        "outsider cannot approve");
+
+  check(tier::client::multisig_set_config_frame(
+            mod.members, m1, 0, 1, {m1.public_key()}, err)
+            .has_value(),
+        "member approves a set-config");
+  check(!tier::client::multisig_set_config_frame(mod.members, m1, 0, 2,
+                                                 {m1.public_key()}, err)
+             .has_value(),
+        "set-config threshold above members refused");
+  check(!tier::client::multisig_set_config_frame(mod.members, outsider, 0, 1,
+                                                 {m1.public_key()}, err)
+             .has_value(),
+        "outsider cannot approve a set-config");
+}
+
 }  // namespace
 
 int main() {
@@ -185,6 +283,7 @@ int main() {
   fs::remove_all(dir);
   fs::create_directories(dir);
   run(dir);
+  run_multisig();
   fs::remove_all(dir);
   if (g_failures == 0) {
     std::puts("tier_wallet: all checks passed");
