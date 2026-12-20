@@ -1,0 +1,338 @@
+#include "tier/modules/multisig/multisig.hpp"
+
+#include <array>
+#include <cstddef>
+#include <utility>
+
+#include "tier/codec/decoder.hpp"
+#include "tier/codec/defs.hpp"
+#include "tier/codec/encoder.hpp"
+#include "tier/codec/hash.hpp"  // tagged_hash
+#include "tier/crypto/ed25519.hpp"
+
+namespace tier::modules::multisig {
+
+namespace {
+
+using tier::codec::CodecError;
+using tier::codec::Decoder;
+using tier::codec::Encoder;
+
+constexpr std::size_t kHashLen = 32;
+constexpr std::size_t kSigLen = 64;
+// A set-config payload is epoch(8) + threshold(2) + count(2) + <=64 members*32.
+constexpr std::size_t kMaxPayload = 16 + (kMaxMembers * kHashLen);
+
+void put_fixed(Encoder& e, ByteSpan data) { e.fixed(data); }
+
+std::vector<Byte> encode_state(const MultisigState& st) {
+  Encoder e;
+  e.u64(st.config_epoch);
+  e.u16(st.threshold);
+  e.u16(static_cast<std::uint16_t>(st.members.size()));
+  for (const auto& m : st.members) {
+    put_fixed(e, ByteSpan(m.data(), m.size()));
+  }
+  e.u16(static_cast<std::uint16_t>(st.authorized.size()));
+  for (const auto& h : st.authorized) {
+    put_fixed(e, ByteSpan(h.data(), h.size()));
+  }
+  e.u16(static_cast<std::uint16_t>(st.pending.size()));
+  for (const auto& p : st.pending) {
+    e.u8(p.op);
+    put_fixed(e, ByteSpan(p.digest.data(), p.digest.size()));
+    e.bytes_u16(ByteSpan(p.payload.data(), p.payload.size()));
+    e.u16(static_cast<std::uint16_t>(p.approvers.size()));
+    for (const auto idx : p.approvers) {
+      e.u16(idx);
+    }
+  }
+  return e.bytes();
+}
+
+}  // namespace
+
+std::vector<Byte> encode_config(std::uint16_t threshold,
+                                const std::vector<Ed25519PublicKey>& members,
+                                const Digest256& salt) {
+  Encoder e;
+  e.u16(threshold);
+  e.u16(static_cast<std::uint16_t>(members.size()));
+  for (const auto& m : members) {
+    put_fixed(e, ByteSpan(m.data(), m.size()));
+  }
+  put_fixed(e, ByteSpan(salt.data(), salt.size()));
+  return e.bytes();
+}
+
+namespace {
+
+// One request on the wire: op + member + the signed digest + signature + an
+// op-specific payload (empty for a spend, the set-config bytes otherwise).
+std::vector<Byte> encode_request(std::uint8_t op, const Digest256& digest,
+                                 std::uint16_t member_index, ByteSpan signature,
+                                 ByteSpan payload) {
+  Encoder e;
+  e.u8(op);
+  e.u16(member_index);
+  put_fixed(e, ByteSpan(digest.data(), digest.size()));
+  put_fixed(e, signature);  // caller supplies a 64-byte Ed25519 signature
+  e.bytes_u16(payload);
+  return e.bytes();
+}
+
+}  // namespace
+
+std::vector<Byte> encode_spend_approve(const Digest256& tx_hash,
+                                       std::uint16_t member_index,
+                                       ByteSpan signature) {
+  return encode_request(kOpSpend, tx_hash, member_index, signature, ByteSpan{});
+}
+
+std::vector<Byte> encode_set_config_payload(
+    std::uint64_t epoch, std::uint16_t new_threshold,
+    const std::vector<Ed25519PublicKey>& new_members) {
+  Encoder e;
+  e.u64(epoch);
+  e.u16(new_threshold);
+  e.u16(static_cast<std::uint16_t>(new_members.size()));
+  for (const auto& m : new_members) {
+    put_fixed(e, ByteSpan(m.data(), m.size()));
+  }
+  return e.bytes();
+}
+
+Digest256 set_config_digest(ByteSpan payload) {
+  return tier::codec::tagged_hash(kSetConfigDomain, payload);
+}
+
+std::vector<Byte> encode_set_config_approve(ByteSpan payload,
+                                            std::uint16_t member_index,
+                                            ByteSpan signature) {
+  return encode_request(kOpSetConfig, set_config_digest(payload), member_index,
+                        signature, payload);
+}
+
+std::optional<MultisigState> decode_state(ByteSpan state) {
+  try {
+    Decoder d(state);
+    MultisigState st;
+    st.config_epoch = d.u64();
+    st.threshold = d.u16();
+    const std::size_t n = d.count_u16(kMaxMembers);
+    st.members.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      st.members.push_back(d.fixed<kHashLen>());
+    }
+    const std::size_t na = d.count_u16(kMaxAuthorized);
+    st.authorized.reserve(na);
+    for (std::size_t i = 0; i < na; ++i) {
+      st.authorized.push_back(d.fixed<kHashLen>());
+    }
+    const std::size_t np = d.count_u16(kMaxPending);
+    st.pending.reserve(np);
+    for (std::size_t i = 0; i < np; ++i) {
+      Proposal p;
+      p.op = d.u8();
+      p.digest = d.fixed<kHashLen>();
+      p.payload = d.bytes_u16(kMaxPayload);
+      const std::size_t ac = d.count_u16(n);  // at most one approval per member
+      p.approvers.reserve(ac);
+      for (std::size_t j = 0; j < ac; ++j) {
+        const std::uint16_t idx = d.u16();
+        if (idx >= n) {
+          return std::nullopt;  // approver index out of range
+        }
+        p.approvers.push_back(idx);
+      }
+      st.pending.push_back(std::move(p));
+    }
+    d.expect_end();
+    return st;
+  } catch (const CodecError&) {
+    return std::nullopt;
+  }
+}
+
+std::optional<Digest256> decode_authorize_spend(ByteSpan payload) {
+  try {
+    Decoder d(payload);
+    Digest256 h = d.fixed<kHashLen>();
+    d.expect_end();
+    return h;
+  } catch (const CodecError&) {
+    return std::nullopt;
+  }
+}
+
+std::vector<Byte> MultisigModule::init(ByteSpan config) const {
+  Decoder d(config);
+  const std::uint16_t threshold = d.u16();
+  const std::size_t n = d.count_u16(kMaxMembers);  // throws if n > kMaxMembers
+  MultisigState st;
+  st.config_epoch = 0;
+  st.threshold = threshold;
+  st.members.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    st.members.push_back(d.fixed<kHashLen>());
+  }
+  // The creation salt (MDA seed) trails the config. It does not enter the state
+  // - the address is derived from it by the caller - but it must be present and
+  // exact, so init() consumes it and rejects a config without it.
+  std::array<Byte, kSaltLen> salt{};
+  d.fixed(std::span<Byte>(salt));
+  d.expect_end();
+  if (n == 0 || threshold == 0 || threshold > n) {
+    throw CodecError("multisig: bad threshold/member count");
+  }
+  return encode_state(st);
+}
+
+namespace {
+
+// Validate and decode a set-config payload against the instance's current epoch.
+// Returns the new (threshold, members) or throws CodecError on any problem (so
+// apply()'s catch turns it into a clean reject).
+struct SetConfig {
+  std::uint16_t threshold = 0;
+  std::vector<Ed25519PublicKey> members;
+};
+
+SetConfig decode_set_config(ByteSpan payload, std::uint64_t current_epoch) {
+  Decoder d(payload);
+  const std::uint64_t epoch = d.u64();
+  SetConfig cfg;
+  cfg.threshold = d.u16();
+  const std::size_t m = d.count_u16(kMaxMembers);
+  cfg.members.reserve(m);
+  for (std::size_t i = 0; i < m; ++i) {
+    cfg.members.push_back(d.fixed<kHashLen>());
+  }
+  d.expect_end();
+  if (epoch != current_epoch || m == 0 || cfg.threshold == 0 ||
+      cfg.threshold > m) {
+    throw CodecError("multisig: bad/stale set-config");
+  }
+  return cfg;
+}
+
+}  // namespace
+
+tier::state::ApplyResult MultisigModule::apply(ByteSpan state,
+                                               ByteSpan request) const {
+  tier::state::ApplyResult r;  // ok=false until proven
+  try {
+    Decoder dr(request);
+    const std::uint8_t op = dr.u8();
+    const std::uint16_t mi = dr.u16();
+    const Digest256 digest = dr.fixed<kHashLen>();
+    const std::array<Byte, kSigLen> sig = dr.fixed<kSigLen>();
+    const std::vector<Byte> payload = dr.bytes_u16(kMaxPayload);
+    dr.expect_end();
+
+    if (op != kOpSpend && op != kOpSetConfig) {
+      return r;  // unknown op
+    }
+
+    auto sto = decode_state(state);
+    if (!sto) {
+      return r;  // our own state should always decode; be safe regardless
+    }
+    MultisigState st = std::move(*sto);
+
+    if (mi >= st.members.size()) {
+      return r;  // unknown member index
+    }
+
+    // Op-specific preconditions and digest binding. A spend signs the tx_hash
+    // directly (no payload). A set-config signs a domain-separated hash of its
+    // payload, which must decode and apply to the current epoch; this both binds
+    // the member's signature to the exact change and blocks replay/stale edits.
+    if (op == kOpSpend) {
+      if (!payload.empty()) {
+        return r;
+      }
+      for (const auto& h : st.authorized) {
+        if (h == digest) {
+          return r;  // already authorized: idempotent no-op / replay guard
+        }
+      }
+    } else {  // kOpSetConfig
+      if (set_config_digest(ByteSpan(payload.data(), payload.size())) !=
+          digest) {
+        return r;  // digest does not bind this payload
+      }
+      (void)decode_set_config(ByteSpan(payload.data(), payload.size()),
+                              st.config_epoch);  // validate now; throws->reject
+    }
+
+    if (!tier::crypto::ed25519_verify_strict(
+            st.members[mi], ByteSpan(digest.data(), digest.size()),
+            ByteSpan(sig.data(), sig.size()))) {
+      return r;  // bad member signature
+    }
+
+    // Find (or open) the proposal for this (op, digest).
+    std::size_t pidx = st.pending.size();
+    for (std::size_t i = 0; i < st.pending.size(); ++i) {
+      if (st.pending[i].op == op && st.pending[i].digest == digest) {
+        pidx = i;
+        break;
+      }
+    }
+    if (pidx < st.pending.size()) {
+      for (const auto idx : st.pending[pidx].approvers) {
+        if (idx == mi) {
+          return r;  // this member already approved this proposal
+        }
+      }
+      st.pending[pidx].approvers.push_back(mi);
+    } else {
+      if (st.pending.size() >= kMaxPending) {
+        return r;  // too many open proposals
+      }
+      Proposal p;
+      p.op = op;
+      p.digest = digest;
+      p.payload = payload;
+      p.approvers.push_back(mi);
+      st.pending.push_back(std::move(p));
+      pidx = st.pending.size() - 1;
+    }
+
+    if (st.pending[pidx].approvers.size() >= st.threshold) {
+      if (op == kOpSpend) {
+        if (st.authorized.size() >= kMaxAuthorized) {
+          return r;  // retention bound reached
+        }
+        tier::state::Output out;
+        out.type = kOutputAuthorizeSpend;
+        out.payload.assign(digest.begin(), digest.end());
+        r.outputs.push_back(std::move(out));
+        st.authorized.push_back(digest);
+        st.pending.erase(st.pending.begin() +
+                         static_cast<std::ptrdiff_t>(pidx));
+      } else {  // kOpSetConfig reached threshold: rotate the signer set.
+        const SetConfig cfg = decode_set_config(
+            ByteSpan(st.pending[pidx].payload.data(),
+                     st.pending[pidx].payload.size()),
+            st.config_epoch);
+        st.threshold = cfg.threshold;
+        st.members = cfg.members;
+        st.config_epoch += 1;
+        // Every other open proposal was approved under the OLD signer set and by
+        // now-possibly-stale member indices; drop them all so nothing executes
+        // against the new set with stale approvals. New proposals re-open fresh.
+        st.pending.clear();
+      }
+    }
+
+    r.ok = true;
+    r.state = encode_state(st);
+    return r;
+  } catch (const CodecError&) {
+    return r;  // malformed request is a clean reject
+  }
+}
+
+}  // namespace tier::modules::multisig

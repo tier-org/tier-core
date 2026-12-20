@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -15,19 +17,40 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <random>
 #include <string>
+#include <thread>
 #include <string_view>
 #include <vector>
 
 #include "tier/app/frame.hpp"
+#include "tier/codec/coin.hpp"
+#include "tier/codec/committee.hpp"
+#include "tier/codec/hash.hpp"
 #include "tier/core/admin.hpp"
+#include "tier/core/control.hpp"
+#include "tier/core/genesis_path.hpp"
 #include "tier/core/membership.hpp"
+#include "tier/core/seeds.hpp"
 #include "tier/core/version.hpp"
+#include "tier/crypto/hash.hpp"
+#include "tier/crypto/identity.hpp"
+#include "tier/ledger/genesis.hpp"
+#include "tier/ledger/genesis_json.hpp"
+#include "tier/ledger/payment_client.hpp"
+#include "tier/ledger/payment_wire.hpp"
+#include "tier/ledger/quorum.hpp"
+#include "tier/ledger/spend.hpp"
+#include "tier/modules/multisig/multisig.hpp"
 #include "tier/msg/registration.hpp"
+#include "tier/net/node.hpp"
+#include "wallet_store.hpp"
 
 namespace {
 
@@ -226,6 +249,29 @@ std::optional<tier::core::PeerId> parse_peer_id(std::string_view s) {
     return -1;
   };
   tier::core::PeerId id{};
+  for (std::size_t i = 0; i < id.size(); ++i) {
+    const int hi = nib(s[2 * i]);
+    const int lo = nib(s[2 * i + 1]);
+    if (hi < 0 || lo < 0) {
+      return std::nullopt;
+    }
+    id[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+  }
+  return id;
+}
+
+std::optional<std::array<std::uint8_t, tier::app::kMsgIdLen>> parse_msg_id(
+    std::string_view s) {
+  if (s.size() != tier::app::kMsgIdLen * 2) {
+    return std::nullopt;
+  }
+  auto nib = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  std::array<std::uint8_t, tier::app::kMsgIdLen> id{};
   for (std::size_t i = 0; i < id.size(); ++i) {
     const int hi = nib(s[2 * i]);
     const int lo = nib(s[2 * i + 1]);
@@ -770,6 +816,1756 @@ int cmd_validator_verify(const std::vector<std::string_view>& args) {
   return failures == 0 ? 0 : 1;
 }
 
+// ---- pay: build a transfer, gather votes into a certificate, commit ----
+
+int usage();  // defined below; cmd_pay reports it on a bad invocation
+
+std::optional<std::array<tier::crypto::Byte, 32>> parse_hex32(std::string_view s) {
+  if (s.size() != 64) {
+    return std::nullopt;
+  }
+  const auto nib = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  std::array<tier::crypto::Byte, 32> out{};
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    const int hi = nib(s[2 * i]);
+    const int lo = nib(s[2 * i + 1]);
+    if (hi < 0 || lo < 0) {
+      return std::nullopt;
+    }
+    out[i] = static_cast<tier::crypto::Byte>((hi << 4) | lo);
+  }
+  return out;
+}
+
+std::optional<std::uint64_t> parse_u64(std::string_view s) {
+  if (s.empty() || s.size() > 20) {
+    return std::nullopt;
+  }
+  std::uint64_t v = 0;
+  for (const char c : s) {
+    if (c < '0' || c > '9') {
+      return std::nullopt;
+    }
+    const std::uint64_t d = static_cast<std::uint64_t>(c - '0');
+    if (v > (std::numeric_limits<std::uint64_t>::max() - d) / 10) {
+      return std::nullopt;  // overflow
+    }
+    v = v * 10 + d;
+  }
+  return v;
+}
+
+// Split "host:port", stripping [..] around an IPv6 literal. Port is 1..65535.
+std::optional<std::pair<std::string, std::uint16_t>> parse_ip_port(
+    std::string_view s) {
+  const std::size_t colon = s.rfind(':');
+  if (colon == std::string_view::npos || colon + 1 >= s.size()) {
+    return std::nullopt;
+  }
+  std::string_view host = s.substr(0, colon);
+  const std::string_view port_str = s.substr(colon + 1);
+  if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+    host = host.substr(1, host.size() - 2);
+  }
+  const auto port = parse_u64(port_str);
+  if (host.empty() || !port || *port == 0 || *port > 65535) {
+    return std::nullopt;
+  }
+  return std::make_pair(std::string(host), static_cast<std::uint16_t>(*port));
+}
+
+// Bring up an ephemeral client node, submit `transfer` to each validator,
+// gather votes, assemble a quorum certificate, then broadcast the commit to
+// every validator reached. Returns the certificate (nullopt on no quorum).
+// `votes_out`/`reached_out` report how many votes arrived and how many
+// validators were submitted to, for diagnostics. The transport identity is
+// unrelated to the coin owner; the spend is authorized by the owner witness in
+// the body.
+std::optional<tier::codec::Certificate> submit_and_commit(
+    const std::string& network, const tier::codec::CommitteeVersion& committee,
+    const tier::ledger::Transfer& transfer,
+    const std::vector<std::pair<std::string, std::uint16_t>>& validators,
+    std::size_t& votes_out, std::size_t& reached_out) {
+  const tier::crypto::Digest256 tx_hash = tier::ledger::transfer_hash(transfer);
+  const auto submit = tier::ledger::encode_transfer_submit(transfer);
+
+  tier::net::Node node(tier::crypto::NodeIdentity::generate(),
+                       tier::core::role_bit(tier::core::Role::client), "::", 0,
+                       {}, network, {});
+  std::vector<tier::codec::Vote> votes;
+  node.on_transfer_vote(
+      [&votes](const tier::core::PeerId& /*from*/,
+               std::span<const tier::crypto::Byte> payload) {
+        if (auto vote = tier::ledger::decode_transfer_vote(payload)) {
+          votes.push_back(*vote);
+        }
+      });
+  for (const auto& hp : validators) {
+    node.connect(hp.first, hp.second);
+  }
+
+  std::set<tier::core::PeerId> submitted_to;
+  std::optional<tier::codec::Certificate> cert;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    node.poll(100);
+    for (const auto& p : node.connected_peers()) {
+      if (submitted_to.insert(p).second) {
+        (void)node.send_control(p, submit);
+      }
+    }
+    if (!submitted_to.empty()) {
+      if (auto c =
+              tier::ledger::assemble_certificate(votes, committee, tx_hash)) {
+        cert = std::move(c);
+        break;
+      }
+    }
+  }
+  votes_out = votes.size();
+  reached_out = submitted_to.size();
+  if (!cert) {
+    return std::nullopt;
+  }
+
+  const auto commit = tier::ledger::encode_transfer_commit(transfer, *cert);
+  for (const auto& p : node.connected_peers()) {
+    (void)node.send_control(p, commit);
+  }
+  const auto flush_until =
+      std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (std::chrono::steady_clock::now() < flush_until) {
+    node.poll(100);
+  }
+  return cert;
+}
+
+// Parse a list of "ip:port" validator addresses; nullopt (and a message) on the
+// first bad one.
+std::optional<std::vector<std::pair<std::string, std::uint16_t>>>
+parse_validators(const std::vector<std::string>& addrs, const char* cmd) {
+  std::vector<std::pair<std::string, std::uint16_t>> out;
+  out.reserve(addrs.size());
+  for (const auto& addr : addrs) {
+    const auto hp = parse_ip_port(addr);
+    if (!hp) {
+      std::fprintf(stderr, "%s: bad --validator address %s\n", cmd,
+                   addr.c_str());
+      return std::nullopt;
+    }
+    out.push_back(*hp);
+  }
+  return out;
+}
+
+// tierctl pay --key <seed> --coin <genesis-index> --to <pubkey-hex>
+//             --amount <n> [--fee <n>] --validator <ip:port> [--validator ...]
+// The genesis (committee 0 + coins) is resolved by network, not passed in.
+int cmd_pay(const std::vector<std::string_view>& args) {
+  std::string key_file;
+  std::string to_hex;
+  std::vector<std::string> validators;
+  std::optional<std::uint64_t> amount;
+  std::uint64_t fee = 0;
+  std::optional<std::uint64_t> coin_index;
+
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const auto need = [&](std::string_view& dst) -> bool {
+      if (i + 1 >= args.size()) {
+        return false;
+      }
+      dst = args[++i];
+      return true;
+    };
+    std::string_view v;
+    if (args[i] == "--key") {
+      if (!need(v)) return usage();
+      key_file = std::string(v);
+    } else if (args[i] == "--to") {
+      if (!need(v)) return usage();
+      to_hex = std::string(v);
+    } else if (args[i] == "--validator") {
+      if (!need(v)) return usage();
+      validators.emplace_back(v);
+    } else if (args[i] == "--amount") {
+      if (!need(v)) return usage();
+      amount = parse_u64(v);
+      if (!amount) { std::fputs("pay: bad --amount\n", stderr); return 2; }
+    } else if (args[i] == "--fee") {
+      if (!need(v)) return usage();
+      const auto f = parse_u64(v);
+      if (!f) { std::fputs("pay: bad --fee\n", stderr); return 2; }
+      fee = *f;
+    } else if (args[i] == "--coin") {
+      if (!need(v)) return usage();
+      coin_index = parse_u64(v);
+      if (!coin_index || *coin_index > 0xFFFF) {
+        std::fputs("pay: bad --coin (genesis index 0..65535)\n", stderr);
+        return 2;
+      }
+    } else {
+      return usage();
+    }
+  }
+  if (key_file.empty() || to_hex.empty() || !amount || !coin_index ||
+      validators.empty()) {
+    return usage();
+  }
+
+  const std::string network = [] {
+    const char* const env = std::getenv("TIER_NETWORK");
+    return (env != nullptr && *env != '\0')
+               ? std::string(env)
+               : std::string(tier::core::kDefaultNetwork);
+  }();
+
+  const auto genesis_path = tier::core::genesis_path_for(network);
+  if (!genesis_path) {
+    std::fprintf(stderr,
+                 "pay: no genesis for network %s (set TIER_GENESIS)\n",
+                 network.c_str());
+    return 2;
+  }
+  std::string raw;
+  {
+    std::ifstream in(*genesis_path, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "pay: cannot open genesis %s\n",
+                   genesis_path->c_str());
+      return 2;
+    }
+    raw.assign(std::istreambuf_iterator<char>(in),
+               std::istreambuf_iterator<char>());
+  }
+  std::string gen_error;
+  const auto gen = tier::ledger::load_genesis_json(raw, network, &gen_error);
+  if (!gen) {
+    std::fprintf(stderr, "pay: bad genesis %s: %s\n", genesis_path->c_str(),
+                 gen_error.c_str());
+    return 2;
+  }
+  if (*coin_index >= gen->outputs.size()) {
+    std::fprintf(stderr, "pay: coin index %llu out of range (%zu genesis coins)\n",
+                 static_cast<unsigned long long>(*coin_index),
+                 gen->outputs.size());
+    return 2;
+  }
+  const tier::codec::Output coin = gen->outputs[*coin_index];
+
+  // The owner key (the coin's owner) from a 32-byte seed file.
+  std::vector<tier::crypto::Byte> seed_bytes;
+  {
+    std::ifstream in(key_file, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "pay: cannot open key file %s\n", key_file.c_str());
+      return 2;
+    }
+    seed_bytes.assign(std::istreambuf_iterator<char>(in),
+                      std::istreambuf_iterator<char>());
+  }
+  if (seed_bytes.size() != tier::crypto::kEd25519SeedSize) {
+    std::fprintf(stderr, "pay: key file must be a %zu-byte Ed25519 seed\n",
+                 static_cast<std::size_t>(tier::crypto::kEd25519SeedSize));
+    return 2;
+  }
+  tier::crypto::NodeIdentity owner = tier::crypto::NodeIdentity::from_seed(
+      tier::crypto::ByteSpan(seed_bytes.data(), seed_bytes.size()));
+
+  const auto to_pub = parse_hex32(to_hex);
+  if (!to_pub) {
+    std::fputs("pay: --to must be a 64-hex Ed25519 public key\n", stderr);
+    return 2;
+  }
+  const tier::ledger::Owner recipient{
+      1, tier::crypto::sha256(
+             tier::crypto::ByteSpan(to_pub->data(), to_pub->size()))};
+
+  const auto transfer = tier::ledger::build_genesis_spend(
+      gen->committee, owner.signer(), static_cast<std::uint16_t>(*coin_index),
+      coin, recipient, *amount, fee);
+  if (!transfer) {
+    std::fputs("pay: cannot build transfer (check that the key owns the coin "
+               "and amount+fee <= coin value)\n",
+               stderr);
+    return 2;
+  }
+  const auto parsed = parse_validators(validators, "pay");
+  if (!parsed) {
+    return 2;
+  }
+  std::size_t n_votes = 0;
+  std::size_t n_reached = 0;
+  const auto cert =
+      submit_and_commit(network, gen->committee, *transfer, *parsed, n_votes,
+                        n_reached);
+  if (!cert) {
+    std::fprintf(stderr,
+                 "pay: no quorum - %zu vote(s) from %zu connected validator(s)\n",
+                 n_votes, n_reached);
+    return 1;
+  }
+
+  const tier::crypto::Digest256 tx_hash = tier::ledger::transfer_hash(*transfer);
+  std::fputs("committed tx ", stdout);
+  for (const auto b : tx_hash) {
+    std::printf("%02x", static_cast<unsigned>(b));
+  }
+  std::printf("\n  %zu vote(s), %zu validator(s)\n", n_votes, n_reached);
+  return 0;
+}
+
+// tierctl keygen <seed-out>
+// Generate a fresh Ed25519 identity, write its 32-byte seed to <seed-out>
+// (mode 0600), and print the 64-hex public key on stdout. The public key is
+// what a committee member (the "key" field in genesis/<network>.json) and a
+// payee address (pay --to) use; the seed file is what a validator loads as its
+// node identity
+// and what `pay --key` spends with. Offline: touches no tierd and no network.
+// Generate a fresh Ed25519 identity, write its 32-byte seed to `path` (0600),
+// and return its 64-hex public key. nullopt (with a diagnostic under `cmd`) on a
+// write failure. Shared by `keygen` and `wallet id new`.
+std::optional<std::string> create_identity_file(const std::string& path,
+                                                const char* cmd) {
+  const auto identity = tier::crypto::NodeIdentity::generate();
+  const auto& seed = identity.seed();
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      std::fprintf(stderr, "%s: cannot write %s\n", cmd, path.c_str());
+      return std::nullopt;
+    }
+    out.write(reinterpret_cast<const char*>(seed.data()),
+              static_cast<std::streamsize>(seed.size()));
+    if (!out) {
+      std::fprintf(stderr, "%s: write failed %s\n", cmd, path.c_str());
+      return std::nullopt;
+    }
+  }
+  std::error_code ec;
+  std::filesystem::permissions(
+      path,
+      std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+      std::filesystem::perm_options::replace, ec);
+
+  std::string hex;
+  hex.reserve(64);
+  char buf[3];
+  for (const auto b : identity.public_key()) {
+    std::snprintf(buf, sizeof(buf), "%02x", static_cast<unsigned>(b));
+    hex += buf;
+  }
+  return hex;
+}
+
+int cmd_keygen(const std::vector<std::string_view>& args) {
+  if (args.size() != 1) {
+    return usage();
+  }
+  const auto pub = create_identity_file(std::string(args[0]), "keygen");
+  if (!pub) {
+    return 2;
+  }
+  std::printf("%s\n", pub->c_str());
+  return 0;
+}
+
+// tierctl genesis show <file> [--network <name>]
+// Parse a genesis JSON file (genesis/<network>.json) and print its derived
+// identity for inspection: network_id (computed from the content), the committee
+// hash, member/coin counts, and each coin's genesis_index -> coin_id. There is
+// no generator: a genesis file is authored by hand and committed to the repo as
+// the single source of truth. Offline: touches no tierd and no network. With
+// --network, the file's "network" field must match (same check tierd makes).
+int cmd_genesis_show(const std::vector<std::string_view>& args) {
+  std::string path;
+  std::string network;  // empty = do not cross-check the "network" field
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (args[i] == "--network") {
+      if (i + 1 >= args.size()) return usage();
+      network = std::string(args[++i]);
+    } else if (path.empty() && !args[i].empty() && args[i][0] != '-') {
+      path = std::string(args[i]);
+    } else {
+      return usage();
+    }
+  }
+  if (path.empty()) {
+    return usage();
+  }
+
+  std::string raw;
+  {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "genesis show: cannot open %s\n", path.c_str());
+      return 2;
+    }
+    raw.assign(std::istreambuf_iterator<char>(in),
+               std::istreambuf_iterator<char>());
+  }
+  std::string err;
+  const auto loaded = tier::ledger::load_genesis_json(raw, network, &err);
+  if (!loaded) {
+    std::fprintf(stderr, "genesis show: %s\n", err.c_str());
+    return 2;
+  }
+  const tier::ledger::GenesisFile& gen = *loaded;
+
+  const auto print_hex = [](const tier::crypto::Digest256& d) {
+    for (const auto b : d) {
+      std::printf("%02x", static_cast<unsigned>(b));
+    }
+  };
+  std::printf("genesis %s\n  members=%zu modules=%zu coins=%zu\n  network_id=",
+              path.c_str(), gen.committee.members.size(), gen.modules.size(),
+              gen.outputs.size());
+  print_hex(gen.committee.network_id);
+  std::printf("\n  committee_hash=");
+  print_hex(tier::codec::committee_version_hash(gen.committee));
+  std::printf("\n");
+  for (std::size_t i = 0; i < gen.modules.size(); ++i) {
+    const auto& m = gen.modules[i];
+    std::printf("  module[%zu] type=%u %u-of-%zu mda=", i,
+                static_cast<unsigned>(m.type),
+                static_cast<unsigned>(m.threshold), m.members.size());
+    print_hex(m.mda);
+    std::printf("\n");
+  }
+  for (std::size_t i = 0; i < gen.outputs.size(); ++i) {
+    const auto coin_id = tier::codec::compute_coin_id(
+        gen.committee.network_id, static_cast<std::uint16_t>(i));
+    std::printf("  coin[%zu] amount=%llu asset=%u owner(kind=%u,id=", i,
+                static_cast<unsigned long long>(gen.outputs[i].amount),
+                gen.outputs[i].asset_id,
+                static_cast<unsigned>(gen.outputs[i].owner.kind));
+    print_hex(gen.outputs[i].owner.id);
+    std::printf(") coin_id=");
+    print_hex(coin_id);
+    std::printf("\n");
+  }
+  return 0;
+}
+
+// ---- wallet: a persistent owned-object wallet (SQLite) ----
+
+std::string hex_of(tier::crypto::ByteSpan b) {
+  static const char* const hex = "0123456789abcdef";
+  std::string out;
+  out.reserve(b.size() * 2);
+  for (const auto v : b) {
+    out += hex[v >> 4];
+    out += hex[v & 0x0F];
+  }
+  return out;
+}
+
+std::string current_network() {
+  const char* const env = std::getenv("TIER_NETWORK");
+  return (env != nullptr && *env != '\0')
+             ? std::string(env)
+             : std::string(tier::core::kDefaultNetwork);
+}
+
+// Resolve and parse the genesis (committee + coins) for a network. Prints a
+// diagnostic prefixed with `cmd` on failure.
+std::optional<tier::ledger::GenesisFile> load_genesis_for(
+    const std::string& network, const char* cmd) {
+  const auto genesis_path = tier::core::genesis_path_for(network);
+  if (!genesis_path) {
+    std::fprintf(stderr, "%s: no genesis for network %s (set TIER_GENESIS)\n",
+                 cmd, network.c_str());
+    return std::nullopt;
+  }
+  std::string raw;
+  {
+    std::ifstream in(*genesis_path, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "%s: cannot open genesis %s\n", cmd,
+                   genesis_path->c_str());
+      return std::nullopt;
+    }
+    raw.assign(std::istreambuf_iterator<char>(in),
+               std::istreambuf_iterator<char>());
+  }
+  std::string err;
+  auto gen = tier::ledger::load_genesis_json(raw, network, &err);
+  if (!gen) {
+    std::fprintf(stderr, "%s: bad genesis: %s\n", cmd, err.c_str());
+    return std::nullopt;
+  }
+  return gen;
+}
+
+// Load a 32-byte Ed25519 seed file into a node identity (the money key).
+std::optional<tier::crypto::NodeIdentity> load_seed_identity(
+    const std::string& key_file, const char* cmd) {
+  std::vector<tier::crypto::Byte> seed;
+  {
+    std::ifstream in(key_file, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "%s: cannot open key file %s\n", cmd,
+                   key_file.c_str());
+      return std::nullopt;
+    }
+    seed.assign(std::istreambuf_iterator<char>(in),
+                std::istreambuf_iterator<char>());
+  }
+  if (seed.size() != tier::crypto::kEd25519SeedSize) {
+    std::fprintf(stderr, "%s: key file must be a %zu-byte Ed25519 seed\n", cmd,
+                 static_cast<std::size_t>(tier::crypto::kEd25519SeedSize));
+    return std::nullopt;
+  }
+  return tier::crypto::NodeIdentity::from_seed(
+      tier::crypto::ByteSpan(seed.data(), seed.size()));
+}
+
+// Open the wallet DB, bind it to the network, and ingest (idempotently) any
+// genesis coins owned by owner_id. Returns the open store->
+std::optional<tier::cli::WalletStore> open_wallet(
+    const std::string& db_path, const std::string& network,
+    const tier::ledger::GenesisFile& gen,
+    const tier::crypto::Digest256& owner_id, const char* cmd) {
+  auto store = tier::cli::WalletStore::open(db_path);
+  if (!store) {
+    std::fprintf(stderr, "%s: cannot open wallet %s\n", cmd, db_path.c_str());
+    return std::nullopt;
+  }
+  if (!store->bind_network(network, hex_of(gen.committee.network_id))) {
+    std::fprintf(stderr, "%s: wallet %s belongs to a different network\n", cmd,
+                 db_path.c_str());
+    return std::nullopt;
+  }
+  const std::string owner_hex = hex_of(owner_id);
+  for (std::size_t i = 0; i < gen.outputs.size(); ++i) {
+    const auto& out = gen.outputs[i];
+    if (out.owner.kind != 1 || out.owner.id != owner_id) {
+      continue;
+    }
+    tier::cli::WalletCoin c;
+    c.coin_id = hex_of(tier::codec::compute_coin_id(
+        gen.committee.network_id, static_cast<std::uint16_t>(i)));
+    c.owner_id = owner_hex;
+    c.asset_id = out.asset_id;
+    c.amount = out.amount;
+    c.source = 0;
+    c.genesis_index = static_cast<std::uint16_t>(i);
+    c.status = 0;
+    store->add_coin(c);
+  }
+  return store;
+}
+
+// Parse "--key <f> --wallet <db>" plus optional extras shared by wallet reads.
+struct WalletCommon {
+  std::string key_file;
+  std::string wallet_db;
+};
+
+bool parse_wallet_common(const std::vector<std::string_view>& args,
+                         WalletCommon& common) {
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (args[i] == "--key" && i + 1 < args.size()) {
+      common.key_file = std::string(args[++i]);
+    } else if (args[i] == "--wallet" && i + 1 < args.size()) {
+      common.wallet_db = std::string(args[++i]);
+    } else {
+      return false;
+    }
+  }
+  return !common.key_file.empty() && !common.wallet_db.empty();
+}
+
+// Load identity + genesis + open the (ingested) wallet. Shared prologue of the
+// wallet commands. On success returns the store and sets owner_id.
+std::optional<tier::cli::WalletStore> wallet_prologue(
+    const std::string& key_file, const std::string& wallet_db, const char* cmd,
+    tier::crypto::NodeIdentity& identity_out,
+    tier::ledger::GenesisFile& gen_out, tier::crypto::Digest256& owner_id_out) {
+  const std::string network = current_network();
+  auto gen = load_genesis_for(network, cmd);
+  if (!gen) {
+    return std::nullopt;
+  }
+  auto identity = load_seed_identity(key_file, cmd);
+  if (!identity) {
+    return std::nullopt;
+  }
+  const auto owner_id = tier::crypto::sha256(identity->public_key());
+  auto store = open_wallet(wallet_db, network, *gen, owner_id, cmd);
+  if (!store) {
+    return std::nullopt;
+  }
+  identity_out = std::move(*identity);
+  gen_out = std::move(*gen);
+  owner_id_out = owner_id;
+  return store;
+}
+
+int cmd_wallet_balance(const std::vector<std::string_view>& args) {
+  WalletCommon common;
+  if (!parse_wallet_common(args, common)) {
+    return usage();
+  }
+  tier::crypto::NodeIdentity identity = tier::crypto::NodeIdentity::generate();
+  tier::ledger::GenesisFile gen;
+  tier::crypto::Digest256 owner_id{};
+  auto store = wallet_prologue(common.key_file, common.wallet_db,
+                               "wallet balance", identity, gen, owner_id);
+  if (!store) {
+    return 2;
+  }
+  std::map<std::uint32_t, std::uint64_t> by_asset;
+  for (const auto& c : store->spendable(hex_of(owner_id))) {
+    by_asset[c.asset_id] += c.amount;
+  }
+  if (by_asset.empty()) {
+    std::printf("no spendable coins\n");
+    return 0;
+  }
+  for (const auto& [asset, total] : by_asset) {
+    std::printf("asset %u: %llu\n", asset,
+                static_cast<unsigned long long>(total));
+  }
+  return 0;
+}
+
+int cmd_wallet_list(const std::vector<std::string_view>& args) {
+  WalletCommon common;
+  if (!parse_wallet_common(args, common)) {
+    return usage();
+  }
+  tier::crypto::NodeIdentity identity = tier::crypto::NodeIdentity::generate();
+  tier::ledger::GenesisFile gen;
+  tier::crypto::Digest256 owner_id{};
+  auto store = wallet_prologue(common.key_file, common.wallet_db,
+                               "wallet list", identity, gen, owner_id);
+  if (!store) {
+    return 2;
+  }
+  const char* const kStatus[] = {"spendable", "?", "spent"};
+  for (const auto& c : store->coins()) {
+    const char* st = c.status <= 2 ? kStatus[c.status] : "?";
+    std::printf("%s  asset=%u amount=%llu %s %s\n", c.coin_id.c_str(),
+                c.asset_id, static_cast<unsigned long long>(c.amount),
+                c.source == 0 ? "genesis" : "tx", st);
+  }
+  return 0;
+}
+
+// Subscribe as from_user and watch for a delivery receipt for `target` up to
+// `deadline`. Returns true if the receipt arrived. Best-effort.
+bool await_receipt(const std::string& path, const tier::core::PeerId& from_user,
+                   const std::array<std::uint8_t, tier::app::kMsgIdLen>& target,
+                   std::chrono::seconds window) {
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return false;
+  }
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  if (path.size() + 1 > sizeof(addr.sun_path)) {
+    ::close(fd);
+    return false;
+  }
+  std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return false;
+  }
+  const auto req = tier::core::encode_admin_subscribe(from_user);
+  if (::send(fd, req.data(), req.size(), 0) !=
+      static_cast<ssize_t>(req.size())) {
+    ::close(fd);
+    return false;
+  }
+  ::shutdown(fd, SHUT_WR);
+
+  const auto deadline = std::chrono::steady_clock::now() + window;
+  std::vector<std::uint8_t> buf;
+  std::array<std::uint8_t, 4096> tmp{};
+  bool got = false;
+  while (!got && std::chrono::steady_clock::now() < deadline) {
+    const ssize_t n = ::recv(fd, tmp.data(), tmp.size(), MSG_DONTWAIT);
+    if (n > 0) {
+      buf.insert(buf.end(), tmp.data(), tmp.data() + n);
+    } else if (n == 0) {
+      break;
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    for (;;) {
+      if (buf.size() < 4) {
+        break;
+      }
+      const std::uint32_t len = (static_cast<std::uint32_t>(buf[0]) << 24) |
+                                (static_cast<std::uint32_t>(buf[1]) << 16) |
+                                (static_cast<std::uint32_t>(buf[2]) << 8) |
+                                static_cast<std::uint32_t>(buf[3]);
+      if (buf.size() < 4 + len) {
+        break;
+      }
+      const auto ev = tier::core::decode_admin_stream_event(
+          std::span<const std::uint8_t>(buf.data() + 4, len));
+      if (ev && ev->kind == tier::core::AdminStreamKind::receipt &&
+          ev->receipt.msg_id == target) {
+        got = true;
+      }
+      buf.erase(buf.begin(), buf.begin() + 4 + static_cast<std::ptrdiff_t>(len));
+    }
+  }
+  ::close(fd);
+  return got;
+}
+
+// Deliver a payment parcel to `to_id` on behalf of `from_user` over the admin
+// socket, correlating the delivery receipt by `msg_id`. Returns true iff a
+// receipt arrived within `window`. Best-effort: a false result means the parcel
+// is undelivered (recipient offline), to be retried later from the outgoing
+// queue.
+bool deliver_parcel(const std::string& sock, const tier::core::PeerId& from_user,
+                    const tier::crypto::Digest256& to_id,
+                    const std::array<std::uint8_t, tier::app::kMsgIdLen>& msg_id,
+                    const std::vector<std::uint8_t>& parcel,
+                    std::chrono::seconds window) {
+  tier::app::AppFrame frame;
+  frame.type = tier::app::AppType::payment;
+  frame.flags = tier::app::kFlagWantsReceipt;
+  frame.msg_id = msg_id;
+  frame.payload = parcel;
+  const auto framed = tier::app::encode_app_frame(frame);
+  if (framed.size() > tier::core::kMaxAdminMessageBytes) {
+    std::fputs("deliver: parcel too large for a single message\n", stderr);
+    return false;
+  }
+  constexpr std::uint8_t kHybrid = 2;
+  const auto req = tier::core::encode_admin_send_as(
+      from_user, to_id, kHybrid,
+      std::span<const std::uint8_t>(framed.data(), framed.size()));
+  std::vector<std::uint8_t> reply;
+  const bool sent = query_bytes(sock, req, reply) &&
+                    tier::core::decode_admin_send_as_reply(reply) ==
+                        tier::core::SendStatus::accepted;
+  if (!sent) {
+    return false;
+  }
+  return await_receipt(sock, from_user, msg_id, window);
+}
+
+// tierctl wallet pay --key <seed> --wallet <db> --from-user <user-id>
+//   --to <user-id> --amount <n> [--fee <n>] --validator <ip:port>... [--sock p]
+// Spends a coin the wallet owns (auto-selected), commits it with the validators,
+// records the change, and delivers the payment parcel to the recipient user over
+// the messaging path. --to is the recipient's user id (= the coin owner id).
+int cmd_wallet_pay(const std::string& sock,
+                   const std::vector<std::string_view>& args) {
+  std::string key_file;
+  std::string wallet_db;
+  std::string from_hex;
+  std::string to_hex;
+  std::optional<std::uint64_t> amount;
+  std::uint64_t fee = 0;
+  std::vector<std::string> validators;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const auto need = [&](std::string& dst) -> bool {
+      if (i + 1 >= args.size()) return false;
+      dst = std::string(args[++i]);
+      return true;
+    };
+    if (args[i] == "--key") {
+      if (!need(key_file)) return usage();
+    } else if (args[i] == "--wallet") {
+      if (!need(wallet_db)) return usage();
+    } else if (args[i] == "--from-user") {
+      if (!need(from_hex)) return usage();
+    } else if (args[i] == "--to") {
+      if (!need(to_hex)) return usage();
+    } else if (args[i] == "--validator") {
+      std::string v;
+      if (!need(v)) return usage();
+      validators.push_back(v);
+    } else if (args[i] == "--amount") {
+      std::string v;
+      if (!need(v)) return usage();
+      amount = parse_u64(v);
+      if (!amount) { std::fputs("wallet pay: bad --amount\n", stderr); return 2; }
+    } else if (args[i] == "--fee") {
+      std::string v;
+      if (!need(v)) return usage();
+      const auto f = parse_u64(v);
+      if (!f) { std::fputs("wallet pay: bad --fee\n", stderr); return 2; }
+      fee = *f;
+    } else {
+      return usage();
+    }
+  }
+  if (key_file.empty() || wallet_db.empty() || from_hex.empty() ||
+      to_hex.empty() || !amount || validators.empty()) {
+    return usage();
+  }
+  const auto from_user_opt = parse_peer_id(from_hex);
+  const auto to_id_opt = parse_hex32(to_hex);
+  if (!from_user_opt || !to_id_opt) {
+    std::fputs("wallet pay: --from-user and --to must be 64-hex user ids\n",
+               stderr);
+    return 2;
+  }
+  // Bind the checked values so later use does not re-trip the optional-access
+  // analysis across this long function.
+  const tier::core::PeerId from_user = *from_user_opt;
+  const tier::crypto::Digest256 to_id = *to_id_opt;
+
+  tier::crypto::NodeIdentity identity = tier::crypto::NodeIdentity::generate();
+  tier::ledger::GenesisFile gen;
+  tier::crypto::Digest256 owner_id{};
+  auto store = wallet_prologue(key_file, wallet_db, "wallet pay", identity, gen,
+                               owner_id);
+  if (!store) {
+    return 2;
+  }
+
+  // Conservation check up front (amount + fee must not overflow).
+  if (fee > std::numeric_limits<std::uint64_t>::max() - *amount) {
+    std::fputs("wallet pay: amount + fee overflows\n", stderr);
+    return 2;
+  }
+  const std::uint64_t need_total = *amount + fee;
+
+  // Select one spendable coin that covers amount + fee (smallest-first).
+  std::optional<tier::cli::WalletCoin> chosen;
+  for (const auto& c : store->spendable(hex_of(owner_id))) {
+    if (c.asset_id == 0 && c.amount >= need_total) {
+      chosen = c;
+      break;
+    }
+  }
+  if (!chosen) {
+    std::fprintf(stderr,
+                 "wallet pay: no single spendable coin covers %llu (asset 0); "
+                 "multi-input spends are not in v0\n",
+                 static_cast<unsigned long long>(need_total));
+    return 1;
+  }
+
+  const tier::ledger::Owner recipient{1, to_id};
+  std::optional<tier::ledger::Transfer> transfer;
+  if (chosen->source == 0) {
+    const tier::codec::Output coin{
+        tier::ledger::Owner{1, owner_id}, chosen->asset_id, chosen->amount};
+    transfer = tier::ledger::build_genesis_spend(
+        gen.committee, identity.signer(),
+        chosen->genesis_index.value_or(0), coin, recipient, *amount, fee);
+  } else {
+    const auto parent = tier::ledger::decode_transfer_commit(
+        tier::crypto::ByteSpan(chosen->proof.data(), chosen->proof.size()));
+    if (!parent) {
+      std::fputs("wallet pay: stored coin proof is corrupt\n", stderr);
+      return 1;
+    }
+    transfer = tier::ledger::build_tx_spend(
+        gen.committee, identity.signer(), parent->transfer.body, parent->cert,
+        chosen->output_index.value_or(0), recipient, *amount, fee);
+  }
+  if (!transfer) {
+    std::fputs("wallet pay: cannot build transfer\n", stderr);
+    return 1;
+  }
+
+  const auto parsed = parse_validators(validators, "wallet pay");
+  if (!parsed) {
+    return 2;
+  }
+  std::size_t n_votes = 0;
+  std::size_t n_reached = 0;
+  const auto cert = submit_and_commit(current_network(), gen.committee,
+                                      *transfer, *parsed, n_votes, n_reached);
+  if (!cert) {
+    std::fprintf(stderr,
+                 "wallet pay: no quorum - %zu vote(s) from %zu validator(s)\n",
+                 n_votes, n_reached);
+    return 1;
+  }
+
+  const auto tx_hash = tier::ledger::transfer_hash(*transfer);
+  const std::string tx_hex = hex_of(tx_hash);
+  store->mark_spent(chosen->coin_id, tx_hex);
+
+  // Record our own change outputs as new spendable coins, with the committed
+  // parcel as their proof (the input proof a later spend will need).
+  const auto parcel = tier::ledger::encode_transfer_commit(*transfer, *cert);
+  for (const auto& owned :
+       tier::ledger::scan_owned_outputs(transfer->body, owner_id)) {
+    tier::cli::WalletCoin c;
+    c.coin_id = hex_of(owned.coin_id);
+    c.owner_id = hex_of(owner_id);
+    c.asset_id = owned.output.asset_id;
+    c.amount = owned.output.amount;
+    c.source = 1;
+    c.output_index = owned.output_index;
+    c.proof = parcel;
+    c.status = 0;
+    store->add_coin(c);
+  }
+
+  // Deliver the parcel to the recipient over the messaging path. Record it in
+  // the outgoing queue first so an undelivered parcel can be resent later
+  // (wallet resend) once the recipient comes online.
+  std::array<std::uint8_t, tier::app::kMsgIdLen> msg_id{};
+  {
+    std::random_device rd;
+    for (auto& b : msg_id) {
+      b = static_cast<std::uint8_t>(rd());
+    }
+  }
+  tier::cli::OutgoingParcel op;
+  op.msg_id = hex_of(msg_id);
+  op.to_user = to_hex;
+  op.parcel = parcel;
+  op.ts = static_cast<std::int64_t>(std::time(nullptr));
+  op.delivered = false;
+  store->add_outgoing(op);
+  const bool delivered =
+      deliver_parcel(sock, from_user, to_id, msg_id, parcel,
+                     std::chrono::seconds(5));
+  if (delivered) {
+    store->mark_delivered(op.msg_id);
+  }
+
+  std::printf("committed tx %s\n  %zu vote(s), %zu validator(s); delivery %s\n",
+              tx_hex.c_str(), n_votes, n_reached,
+              delivered ? "confirmed"
+                        : "pending (recipient offline? run wallet resend "
+                          "later to retry)");
+  return 0;
+}
+
+// tierctl wallet receive --key <seed> --wallet <db> --user <user-id> [--sock p]
+// Subscribe as the local user and ingest payment parcels addressed to it: verify
+// the certificate, record the owned coins, and acknowledge. Runs until the
+// daemon closes or the process is stopped.
+int cmd_wallet_receive(const std::string& sock,
+                       const std::vector<std::string_view>& args) {
+  std::string key_file;
+  std::string wallet_db;
+  std::string user_hex;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (args[i] == "--key" && i + 1 < args.size()) {
+      key_file = std::string(args[++i]);
+    } else if (args[i] == "--wallet" && i + 1 < args.size()) {
+      wallet_db = std::string(args[++i]);
+    } else if (args[i] == "--user" && i + 1 < args.size()) {
+      user_hex = std::string(args[++i]);
+    } else {
+      return usage();
+    }
+  }
+  if (key_file.empty() || wallet_db.empty() || user_hex.empty()) {
+    return usage();
+  }
+  const auto user_opt = parse_peer_id(user_hex);
+  if (!user_opt) {
+    std::fputs("wallet receive: --user must be a 64-hex user id\n", stderr);
+    return 2;
+  }
+  const tier::core::PeerId user = *user_opt;
+
+  tier::crypto::NodeIdentity identity = tier::crypto::NodeIdentity::generate();
+  tier::ledger::GenesisFile gen;
+  tier::crypto::Digest256 owner_id{};
+  auto store_opt = wallet_prologue(key_file, wallet_db, "wallet receive",
+                                   identity, gen, owner_id);
+  if (!store_opt) {
+    return 2;
+  }
+  // Bind past the optional checks so the long receive loop below does not
+  // re-trip the optional-access analysis.
+  tier::cli::WalletStore& store = *store_opt;
+  const auto committee_hash =
+      tier::codec::committee_version_hash(gen.committee);
+
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    std::perror("socket");
+    return 1;
+  }
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  if (sock.size() + 1 > sizeof(addr.sun_path)) {
+    std::fprintf(stderr, "socket path too long\n");
+    ::close(fd);
+    return 1;
+  }
+  std::memcpy(addr.sun_path, sock.c_str(), sock.size() + 1);
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    std::fprintf(stderr, "cannot connect to tierd at %s: %s\n", sock.c_str(),
+                 std::strerror(errno));
+    ::close(fd);
+    return 1;
+  }
+  const auto req = tier::core::encode_admin_subscribe(user);
+  if (::send(fd, req.data(), req.size(), 0) !=
+      static_cast<ssize_t>(req.size())) {
+    std::perror("send");
+    ::close(fd);
+    return 1;
+  }
+  ::shutdown(fd, SHUT_WR);
+  std::printf("receiving for user %s\n", short_id(user).c_str());
+  std::fflush(stdout);
+
+  std::vector<std::uint8_t> buf;
+  std::array<std::uint8_t, 4096> tmp{};
+  for (;;) {
+    const ssize_t n = ::recv(fd, tmp.data(), tmp.size(), 0);
+    if (n < 0) {
+      std::perror("recv");
+      ::close(fd);
+      return 1;
+    }
+    if (n == 0) {
+      break;
+    }
+    buf.insert(buf.end(), tmp.data(), tmp.data() + n);
+    for (;;) {
+      if (buf.size() < 4) {
+        break;
+      }
+      const std::uint32_t len = (static_cast<std::uint32_t>(buf[0]) << 24) |
+                                (static_cast<std::uint32_t>(buf[1]) << 16) |
+                                (static_cast<std::uint32_t>(buf[2]) << 8) |
+                                static_cast<std::uint32_t>(buf[3]);
+      if (buf.size() < 4 + len) {
+        break;
+      }
+      const auto ev = tier::core::decode_admin_stream_event(
+          std::span<const std::uint8_t>(buf.data() + 4, len));
+      if (ev && ev->kind == tier::core::AdminStreamKind::message &&
+          ev->message.type ==
+              static_cast<std::uint16_t>(tier::app::AppType::payment)) {
+        const tier::core::AdminStreamMessage& msg = ev->message;
+        const auto parcel = tier::ledger::decode_transfer_commit(
+            tier::crypto::ByteSpan(msg.payload.data(), msg.payload.size()));
+        bool ingested = false;
+        if (parcel &&
+            parcel->transfer.body.network_id == gen.committee.network_id &&
+            parcel->cert.committee_hash == committee_hash &&
+            parcel->cert.tx_hash ==
+                tier::ledger::transfer_hash(parcel->transfer) &&
+            tier::ledger::verify_certificate(parcel->cert, gen.committee)) {
+          const auto received = tier::ledger::encode_transfer_commit(
+              parcel->transfer, parcel->cert);
+          for (const auto& owned : tier::ledger::scan_owned_outputs(
+                   parcel->transfer.body, owner_id)) {
+            tier::cli::WalletCoin c;
+            c.coin_id = hex_of(owned.coin_id);
+            c.owner_id = hex_of(owner_id);
+            c.asset_id = owned.output.asset_id;
+            c.amount = owned.output.amount;
+            c.source = 1;
+            c.output_index = owned.output_index;
+            c.proof = received;
+            c.status = 0;
+            store.add_coin(c);
+            ingested = true;
+            std::printf("received coin %s amount=%llu\n", c.coin_id.c_str(),
+                        static_cast<unsigned long long>(c.amount));
+          }
+        }
+        if (ingested) {
+          stream_ack(sock, user, msg.sender_user, msg.suite, msg.msg_id);
+        }
+        std::fflush(stdout);
+      }
+      buf.erase(buf.begin(), buf.begin() + 4 + static_cast<std::ptrdiff_t>(len));
+    }
+  }
+  ::close(fd);
+  return 0;
+}
+
+// tierctl wallet resend --key <seed> --wallet <db> [--sock <path>]
+// Re-deliver every payment parcel still pending in the outgoing queue (the
+// recipient was offline when it was paid). A delivery receipt marks the parcel
+// delivered. In v0 the sender's user id equals its coin-owner id, so from_user
+// is the wallet owner id and no --from-user is needed.
+int cmd_wallet_resend(const std::string& sock,
+                      const std::vector<std::string_view>& args) {
+  WalletCommon common;
+  if (!parse_wallet_common(args, common)) {
+    return usage();
+  }
+  tier::crypto::NodeIdentity identity = tier::crypto::NodeIdentity::generate();
+  tier::ledger::GenesisFile gen;
+  tier::crypto::Digest256 owner_id{};
+  auto store = wallet_prologue(common.key_file, common.wallet_db,
+                               "wallet resend", identity, gen, owner_id);
+  if (!store) {
+    return 2;
+  }
+  const tier::core::PeerId from_user = owner_id;
+  const auto pending = store->pending_outgoing();
+  if (pending.empty()) {
+    std::printf("no pending parcels\n");
+    return 0;
+  }
+  std::size_t delivered_count = 0;
+  for (const auto& op : pending) {
+    const auto to_id_opt = parse_hex32(op.to_user);
+    const auto msg_id_opt = parse_msg_id(op.msg_id);
+    if (!to_id_opt || !msg_id_opt) {
+      std::fprintf(stderr, "wallet resend: skipping malformed parcel %s\n",
+                   op.msg_id.c_str());
+      continue;
+    }
+    const tier::crypto::Digest256 to_id = *to_id_opt;
+    const std::array<std::uint8_t, tier::app::kMsgIdLen> msg_id = *msg_id_opt;
+    const bool delivered = deliver_parcel(sock, from_user, to_id, msg_id,
+                                          op.parcel, std::chrono::seconds(5));
+    if (delivered) {
+      store->mark_delivered(op.msg_id);
+      ++delivered_count;
+    }
+    std::printf("parcel %s -> %s: %s\n", op.msg_id.c_str(), op.to_user.c_str(),
+                delivered ? "delivered" : "still pending");
+  }
+  std::printf("resend: %zu delivered, %zu still pending\n", delivered_count,
+              pending.size() - delivered_count);
+  return 0;
+}
+
+// tierctl wallet id new <label> --wallet <db> [--seed-out <file>]
+//                    ls  --wallet <db>
+//                    rm  <label> --wallet <db>
+//                    use <label> --wallet <db>
+// The keyring of money/signing identities. `new` generates a key, writes its
+// seed to a 0600 file (default "<label>.key"), and records label+pubkey+path (no
+// secret in the DB). `use` sets the default signer. Offline; no tierd.
+int cmd_wallet_id(const std::vector<std::string_view>& args) {
+  if (args.empty()) {
+    return usage();
+  }
+  const std::string_view op = args[0];
+  std::string wallet_db;
+  std::string seed_out;
+  std::vector<std::string_view> pos;
+  for (std::size_t i = 1; i < args.size(); ++i) {
+    if (args[i] == "--wallet" && i + 1 < args.size()) {
+      wallet_db = std::string(args[++i]);
+    } else if (args[i] == "--seed-out" && i + 1 < args.size()) {
+      seed_out = std::string(args[++i]);
+    } else if (!args[i].empty() && args[i].front() != '-') {
+      pos.push_back(args[i]);
+    } else {
+      return usage();
+    }
+  }
+  if (wallet_db.empty()) {
+    return usage();
+  }
+  auto store = tier::cli::WalletStore::open(wallet_db);
+  if (!store) {
+    std::fprintf(stderr, "wallet id: cannot open wallet %s\n",
+                 wallet_db.c_str());
+    return 2;
+  }
+
+  if (op == "new") {
+    if (pos.size() != 1) {
+      return usage();
+    }
+    const std::string label(pos[0]);
+    if (store->identity(label)) {
+      std::fprintf(stderr, "wallet id: label '%s' already exists\n",
+                   label.c_str());
+      return 2;
+    }
+    const std::string path = seed_out.empty() ? (label + ".key") : seed_out;
+    const auto pub = create_identity_file(path, "wallet id new");
+    if (!pub) {
+      return 2;
+    }
+    tier::cli::WalletIdentity id;
+    id.label = label;
+    id.pubkey = *pub;
+    id.seed_path = path;
+    id.created_at = static_cast<std::int64_t>(std::time(nullptr));
+    if (!store->add_identity(id)) {
+      std::fprintf(stderr, "wallet id: could not record identity '%s'\n",
+                   label.c_str());
+      return 2;
+    }
+    std::printf("%s  %s  %s\n", id.label.c_str(), id.pubkey.c_str(),
+                id.seed_path.c_str());
+    return 0;
+  }
+  if (op == "ls") {
+    if (!pos.empty()) {
+      return usage();
+    }
+    const auto ids = store->identities();
+    const auto active = store->active_identity();
+    std::printf("%zu identity(ies)\n", ids.size());
+    for (const auto& id : ids) {
+      const bool is_active = active == id.label;  // optional==value: false if empty
+      std::printf("%s%s  %s  %s\n", is_active ? "* " : "  ", id.label.c_str(),
+                  id.pubkey.c_str(), id.seed_path.c_str());
+    }
+    return 0;
+  }
+  if (op == "rm") {
+    if (pos.size() != 1) {
+      return usage();
+    }
+    const std::string label(pos[0]);
+    const bool existed = store->remove_identity(label);
+    std::printf("%s %s\n", existed ? "removed" : "no such identity",
+                label.c_str());
+    return existed ? 0 : 2;
+  }
+  if (op == "use") {
+    if (pos.size() != 1) {
+      return usage();
+    }
+    const std::string label(pos[0]);
+    if (!store->set_active_identity(label)) {
+      std::fprintf(stderr, "wallet id: no such identity '%s'\n", label.c_str());
+      return 2;
+    }
+    std::printf("active identity: %s\n", label.c_str());
+    return 0;
+  }
+  return usage();
+}
+
+std::string hex32(const std::array<tier::crypto::Byte, 32>& b) {
+  static const char* const hx = "0123456789abcdef";
+  std::string out;
+  out.reserve(64);
+  for (const auto x : b) {
+    out += hx[x >> 4];
+    out += hx[x & 0x0F];
+  }
+  return out;
+}
+
+// Resolve a --member argument to a 64-hex pubkey: a 64-hex literal passes
+// through; anything else is looked up as a keyring label. nullopt (with a
+// message) if a label is unknown or the literal is malformed.
+std::optional<std::string> resolve_member(const std::string& arg,
+                                          tier::cli::WalletStore& store) {
+  if (arg.size() == 64 && parse_hex32(arg)) {
+    std::string lower;
+    lower.reserve(64);
+    for (const char c : arg) {
+      lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return lower;
+  }
+  if (const auto id = store.identity(arg)) {
+    return id->pubkey;
+  }
+  std::fprintf(stderr, "multisig: member '%s' is not a 64-hex key or a known "
+                       "keyring label\n",
+               arg.c_str());
+  return std::nullopt;
+}
+
+// Send pre-framed control bytes to each validator, fire-and-forget (approvals
+// enter consensus; there is no synchronous reply). Returns how many validators
+// we managed to connect to. Mirrors submit_and_commit's transport.
+std::size_t submit_control(
+    const std::string& network, const std::vector<tier::crypto::Byte>& frame,
+    const std::vector<std::pair<std::string, std::uint16_t>>& validators) {
+  tier::net::Node node(tier::crypto::NodeIdentity::generate(),
+                       tier::core::role_bit(tier::core::Role::client), "::", 0,
+                       {}, network, {});
+  for (const auto& hp : validators) {
+    node.connect(hp.first, hp.second);
+  }
+  std::set<tier::core::PeerId> sent;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    node.poll(100);
+    for (const auto& p : node.connected_peers()) {
+      if (sent.insert(p).second) {
+        (void)node.send_control(
+            p, std::span<const tier::crypto::Byte>(frame.data(), frame.size()));
+      }
+    }
+    if (sent.size() >= validators.size()) {
+      break;
+    }
+  }
+  // Give the sends a moment to flush before the node tears down.
+  const auto flush_until =
+      std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (std::chrono::steady_clock::now() < flush_until) {
+    node.poll(100);
+  }
+  return sent.size();
+}
+
+// Wrap an encoded multisig request as a shard_message/kSubmit control frame.
+// The envelope is [ControlType::shard_message][kind][payload]; kind 2 = submit
+// (a client request for the shard leader). Mirrors ShardService::Kind::kSubmit.
+std::vector<tier::crypto::Byte> frame_shard_submit(
+    const std::vector<tier::crypto::Byte>& request) {
+  constexpr tier::crypto::Byte kSubmit = 2;
+  std::vector<tier::crypto::Byte> frame;
+  frame.reserve(request.size() + 2);
+  frame.push_back(
+      static_cast<tier::crypto::Byte>(tier::core::ControlType::shard_message));
+  frame.push_back(kSubmit);
+  frame.insert(frame.end(), request.begin(), request.end());
+  return frame;
+}
+
+// tierctl wallet multisig create --label <name> --threshold <n>
+//                    --member <label|64hex> [--member ...] --wallet <db>
+//                 ls --wallet <db>
+//                 approve --multisig <label> --tx <64hex> (--key <f>|--signer <label>)
+//                    --wallet <db> --validator <ip:port>...
+//                 set-config --multisig <label> --threshold <n> --member <...>...
+//                    [--epoch <n>] (--key <f>|--signer <label>) --wallet <db>
+//                    --validator <ip:port>...
+int cmd_wallet_multisig(const std::string& /*sock*/,
+                        const std::vector<std::string_view>& args) {
+  if (args.empty()) {
+    return usage();
+  }
+  const std::string_view op = args[0];
+
+  // Shared flag parsing.
+  std::string wallet_db;
+  std::string label;        // create: instance label
+  std::string ms_label;     // approve/set-config: which instance
+  std::string key_file;     // signer seed file
+  std::string signer_label;  // or signer by keyring label
+  std::string tx_hex;       // approve: the tx_hash
+  std::uint64_t threshold = 0;
+  std::uint64_t epoch = 0;
+  std::vector<std::string> member_args;
+  std::vector<std::string> validators;
+  const auto need = [&](std::size_t& i, std::string& dst) -> bool {
+    if (i + 1 >= args.size()) {
+      return false;
+    }
+    dst = std::string(args[++i]);
+    return true;
+  };
+  for (std::size_t i = 1; i < args.size(); ++i) {
+    if (args[i] == "--wallet") {
+      if (!need(i, wallet_db)) return usage();
+    } else if (args[i] == "--label") {
+      if (!need(i, label)) return usage();
+    } else if (args[i] == "--multisig") {
+      if (!need(i, ms_label)) return usage();
+    } else if (args[i] == "--key") {
+      if (!need(i, key_file)) return usage();
+    } else if (args[i] == "--signer") {
+      if (!need(i, signer_label)) return usage();
+    } else if (args[i] == "--tx") {
+      if (!need(i, tx_hex)) return usage();
+    } else if (args[i] == "--threshold") {
+      std::string v;
+      if (!need(i, v)) return usage();
+      threshold = std::strtoull(v.c_str(), nullptr, 10);
+    } else if (args[i] == "--epoch") {
+      std::string v;
+      if (!need(i, v)) return usage();
+      epoch = std::strtoull(v.c_str(), nullptr, 10);
+    } else if (args[i] == "--member") {
+      std::string v;
+      if (!need(i, v)) return usage();
+      member_args.push_back(v);
+    } else if (args[i] == "--validator") {
+      std::string v;
+      if (!need(i, v)) return usage();
+      validators.push_back(v);
+    } else {
+      return usage();
+    }
+  }
+  if (wallet_db.empty()) {
+    return usage();
+  }
+  auto store_opt = tier::cli::WalletStore::open(wallet_db);
+  if (!store_opt) {
+    std::fprintf(stderr, "multisig: cannot open wallet %s\n", wallet_db.c_str());
+    return 2;
+  }
+  tier::cli::WalletStore& store = *store_opt;
+
+  namespace ms = tier::modules::multisig;
+
+  if (op == "create") {
+    if (label.empty() || member_args.empty() || threshold == 0 ||
+        threshold > member_args.size() ||
+        member_args.size() > ms::kMaxMembers) {
+      std::fprintf(stderr, "multisig create: need --label, 1..64 --member and "
+                           "--threshold in 1..members\n");
+      return 2;
+    }
+    if (store.multisig(label)) {
+      std::fprintf(stderr, "multisig create: label '%s' already exists\n",
+                   label.c_str());
+      return 2;
+    }
+    std::vector<std::string> members;
+    members.reserve(member_args.size());
+    for (const auto& m : member_args) {
+      const auto pk = resolve_member(m, store);
+      if (!pk) {
+        return 2;
+      }
+      members.push_back(*pk);
+    }
+    // A fresh random 32 bytes (CSPRNG via Ed25519 keygen) as the opaque MDA salt.
+    const auto salt = tier::crypto::NodeIdentity::generate().seed();
+    std::array<tier::crypto::Byte, 32> salt32{};
+    std::copy(salt.begin(), salt.end(), salt32.begin());
+    const auto mda = tier::codec::compute_module_address(
+        ms::kType, tier::codec::ByteSpan(salt32.data(), salt32.size()));
+    std::array<tier::crypto::Byte, 32> mda32{};
+    std::copy(mda.begin(), mda.end(), mda32.begin());
+
+    tier::cli::WalletMultisig inst;
+    inst.label = label;
+    inst.salt = hex32(salt32);
+    inst.threshold = static_cast<std::uint16_t>(threshold);
+    inst.members = members;
+    inst.mda = hex32(mda32);
+    if (!store.add_multisig(inst)) {
+      std::fprintf(stderr, "multisig create: could not record instance\n");
+      return 2;
+    }
+    std::printf("multisig '%s' created\n", label.c_str());
+    std::printf("  MDA (owner id): %s\n", inst.mda.c_str());
+    std::printf("  threshold: %u of %zu\n", static_cast<unsigned>(threshold),
+                members.size());
+    // Ready-to-paste genesis modules[] entry (its MDA owns the emission coin).
+    std::printf("\n  genesis modules[] entry:\n");
+    std::printf("    { \"type\": %u, \"salt\": \"%s\", \"threshold\": %u,\n",
+                static_cast<unsigned>(ms::kType), inst.salt.c_str(),
+                static_cast<unsigned>(threshold));
+    std::printf("      \"members\": [");
+    for (std::size_t i = 0; i < members.size(); ++i) {
+      std::printf("%s\"%s\"", i == 0 ? "" : ", ", members[i].c_str());
+    }
+    std::printf("] }\n");
+    std::printf(
+        "  a coin owned by it: { \"module\": <index>, \"asset\": 0, "
+        "\"amount\": <n> }\n");
+    return 0;
+  }
+
+  if (op == "ls") {
+    const auto all = store.multisigs();
+    std::printf("%zu multisig(s)\n", all.size());
+    for (const auto& m : all) {
+      std::printf("  %s  mda=%s  %u-of-%zu\n", m.label.c_str(), m.mda.c_str(),
+                  static_cast<unsigned>(m.threshold), m.members.size());
+    }
+    return 0;
+  }
+
+  if (op == "approve" || op == "set-config") {
+    const auto inst_opt = store.multisig(ms_label);
+    if (!inst_opt) {
+      std::fprintf(stderr, "multisig: no instance '%s' in this wallet\n",
+                   ms_label.c_str());
+      return 2;
+    }
+    const tier::cli::WalletMultisig& inst = *inst_opt;
+    // Resolve the signer: --key <file> or --signer <keyring-label>.
+    std::string seed_path = key_file;
+    if (seed_path.empty() && !signer_label.empty()) {
+      const auto id = store.identity(signer_label);
+      if (!id) {
+        std::fprintf(stderr, "multisig: no keyring identity '%s'\n",
+                     signer_label.c_str());
+        return 2;
+      }
+      seed_path = id->seed_path;
+    }
+    if (seed_path.empty()) {
+      std::fprintf(stderr, "multisig: need --key <file> or --signer <label>\n");
+      return 2;
+    }
+    const auto signer_opt = load_seed_identity(seed_path, "multisig");
+    if (!signer_opt) {
+      return 2;
+    }
+    const tier::crypto::NodeIdentity& signer = *signer_opt;
+    // The signer must be a current member; its index is its position in the set.
+    std::array<tier::crypto::Byte, 32> signer_pub{};
+    std::copy(signer.public_key().begin(), signer.public_key().end(),
+              signer_pub.begin());
+    const std::string signer_hex = hex32(signer_pub);
+    bool is_member = false;
+    std::uint16_t midx = 0;
+    for (std::size_t i = 0; i < inst.members.size(); ++i) {
+      if (inst.members[i] == signer_hex) {
+        midx = static_cast<std::uint16_t>(i);
+        is_member = true;
+        break;
+      }
+    }
+    if (!is_member) {
+      std::fprintf(stderr, "multisig: the signer is not a member of '%s'\n",
+                   ms_label.c_str());
+      return 2;
+    }
+
+    std::vector<tier::crypto::Byte> request;
+    if (op == "approve") {
+      const auto tx = parse_hex32(tx_hex);
+      if (!tx) {
+        std::fprintf(stderr, "multisig approve: --tx must be 64 hex chars\n");
+        return 2;
+      }
+      const auto& tx_bytes = *tx;
+      tier::crypto::Digest256 tx_digest{};
+      std::copy(tx_bytes.begin(), tx_bytes.end(), tx_digest.begin());
+      const auto sig = signer.signer().sign(
+          tier::codec::ByteSpan(tx_digest.data(), tx_digest.size()));
+      request = ms::encode_spend_approve(
+          tx_digest, midx, tier::codec::ByteSpan(sig.data(), sig.size()));
+    } else {  // set-config
+      if (member_args.empty() || threshold == 0 ||
+          threshold > member_args.size() ||
+          member_args.size() > ms::kMaxMembers) {
+        std::fprintf(stderr, "multisig set-config: need 1..64 --member and "
+                             "--threshold in 1..members\n");
+        return 2;
+      }
+      std::vector<tier::crypto::Ed25519PublicKey> new_members;
+      new_members.reserve(member_args.size());
+      for (const auto& m : member_args) {
+        const auto pk = resolve_member(m, store);
+        if (!pk) {
+          return 2;
+        }
+        const auto b = parse_hex32(*pk);
+        if (!b) {
+          std::fprintf(stderr, "multisig set-config: bad member key\n");
+          return 2;
+        }
+        tier::crypto::Ed25519PublicKey k{};
+        std::copy(b->begin(), b->end(), k.begin());
+        new_members.push_back(k);
+      }
+      const auto payload = ms::encode_set_config_payload(
+          epoch, static_cast<std::uint16_t>(threshold), new_members);
+      const auto digest =
+          ms::set_config_digest(tier::codec::ByteSpan(payload.data(), payload.size()));
+      const auto sig = signer.signer().sign(
+          tier::codec::ByteSpan(digest.data(), digest.size()));
+      request = ms::encode_set_config_approve(
+          tier::codec::ByteSpan(payload.data(), payload.size()), midx,
+          tier::codec::ByteSpan(sig.data(), sig.size()));
+    }
+
+    const auto parsed = parse_validators(validators, "multisig");
+    if (!parsed || parsed->empty()) {
+      std::fprintf(stderr, "multisig: need at least one --validator <ip:port>\n");
+      return 2;
+    }
+    const auto& validator_list = *parsed;
+    const std::string network = current_network();
+    const auto frame = frame_shard_submit(request);
+    const std::size_t reached = submit_control(network, frame, validator_list);
+    std::printf("multisig %s: submitted as member %u to %zu validator(s)\n",
+                std::string(op).c_str(), static_cast<unsigned>(midx), reached);
+    std::printf("  (fire-and-forget: it takes effect once the shard folds "
+                ">= threshold approvals; verify with the shard/validator)\n");
+    return reached > 0 ? 0 : 2;
+  }
+
+  return usage();
+}
+
+// tierctl wallet multisig-send --coin <genesis-index> --to <64hex>
+//     --amount <n> [--fee <n>] [--out <file>] [--submit --validator <ip:port>...]
+// Builds a keyless spend of a module(MDA)-owned genesis coin and prints its
+// tx_hash so the signers can approve it (wallet multisig approve --tx <tx_hash>).
+// The spend only commits once the shard has folded >= threshold approvals; --out
+// writes the encoded transfer for a later submit, --submit pushes it now.
+int cmd_wallet_multisig_send(const std::vector<std::string_view>& args) {
+  std::uint64_t coin_index = 0;
+  bool have_coin = false;
+  std::string to_hex;
+  std::uint64_t amount = 0;
+  std::uint64_t fee = 0;
+  std::string out_file;
+  bool do_submit = false;
+  std::vector<std::string> validators;
+  const auto take = [&](std::size_t& i, std::string& dst) -> bool {
+    if (i + 1 >= args.size()) {
+      return false;
+    }
+    dst = std::string(args[++i]);
+    return true;
+  };
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    std::string v;
+    if (args[i] == "--coin") {
+      if (!take(i, v)) return usage();
+      coin_index = std::strtoull(v.c_str(), nullptr, 10);
+      have_coin = true;
+    } else if (args[i] == "--to") {
+      if (!take(i, to_hex)) return usage();
+    } else if (args[i] == "--amount") {
+      if (!take(i, v)) return usage();
+      amount = std::strtoull(v.c_str(), nullptr, 10);
+    } else if (args[i] == "--fee") {
+      if (!take(i, v)) return usage();
+      fee = std::strtoull(v.c_str(), nullptr, 10);
+    } else if (args[i] == "--out") {
+      if (!take(i, out_file)) return usage();
+    } else if (args[i] == "--submit") {
+      do_submit = true;
+    } else if (args[i] == "--validator") {
+      if (!take(i, v)) return usage();
+      validators.push_back(v);
+    } else {
+      return usage();
+    }
+  }
+  if (!have_coin || to_hex.empty() || amount == 0) {
+    std::fprintf(stderr,
+                 "multisig-send: need --coin <genesis-index>, --to <64hex> and "
+                 "--amount <n>\n");
+    return 2;
+  }
+  const auto to = parse_hex32(to_hex);
+  if (!to) {
+    std::fprintf(stderr, "multisig-send: --to must be 64 hex chars\n");
+    return 2;
+  }
+  tier::crypto::Digest256 to_id{};
+  std::copy(to->begin(), to->end(), to_id.begin());
+
+  const std::string network = current_network();
+  const auto gen = load_genesis_for(network, "multisig-send");
+  if (!gen) {
+    return 2;
+  }
+  if (coin_index >= gen->outputs.size()) {
+    std::fprintf(stderr, "multisig-send: coin index %llu out of range (%zu)\n",
+                 static_cast<unsigned long long>(coin_index),
+                 gen->outputs.size());
+    return 2;
+  }
+  const tier::codec::Output coin = gen->outputs[coin_index];
+  if (coin.owner.kind != tier::codec::kOwnerKindModule) {
+    std::fprintf(stderr,
+                 "multisig-send: coin %llu is not module-owned (kind=%u); use "
+                 "wallet pay for key-owned coins\n",
+                 static_cast<unsigned long long>(coin_index),
+                 static_cast<unsigned>(coin.owner.kind));
+    return 2;
+  }
+
+  const tier::ledger::Owner recipient{1, to_id};
+  const auto transfer = tier::ledger::build_genesis_module_spend(
+      gen->committee, static_cast<std::uint16_t>(coin_index), coin, recipient,
+      amount, fee);
+  if (!transfer) {
+    std::fprintf(stderr,
+                 "multisig-send: cannot build spend (amount+fee exceeds the "
+                 "coin, or bad owner)\n");
+    return 2;
+  }
+  const auto tx_hash = tier::ledger::transfer_hash(*transfer);
+  const std::string tx_hex = hex_of(
+      tier::crypto::ByteSpan(tx_hash.data(), tx_hash.size()));
+  std::printf("multisig-send: built spend of coin %llu\n",
+              static_cast<unsigned long long>(coin_index));
+  std::printf("  tx_hash: %s\n", tx_hex.c_str());
+  std::printf("  signers approve with: wallet multisig approve --multisig "
+              "<label> --tx %s --signer <label> --validator <ip:port>...\n",
+              tx_hex.c_str());
+
+  const auto encoded = tier::ledger::encode_transfer(*transfer);
+  if (!out_file.empty()) {
+    std::ofstream out(out_file, std::ios::binary);
+    if (!out) {
+      std::fprintf(stderr, "multisig-send: cannot write %s\n", out_file.c_str());
+      return 2;
+    }
+    out.write(reinterpret_cast<const char*>(encoded.data()),
+              static_cast<std::streamsize>(encoded.size()));
+    std::printf("  transfer written to %s (%zu bytes)\n", out_file.c_str(),
+                encoded.size());
+  }
+
+  if (!do_submit) {
+    std::printf("  (not submitted; re-run with --submit --validator ... after "
+                ">= threshold approvals are committed)\n");
+    return 0;
+  }
+  const auto parsed = parse_validators(validators, "multisig-send");
+  if (!parsed || parsed->empty()) {
+    std::fprintf(stderr, "multisig-send: --submit needs --validator <ip:port>\n");
+    return 2;
+  }
+  std::size_t n_votes = 0;
+  std::size_t n_reached = 0;
+  const auto cert = submit_and_commit(network, gen->committee, *transfer,
+                                      *parsed, n_votes, n_reached);
+  if (!cert) {
+    std::fprintf(stderr,
+                 "multisig-send: no quorum - %zu vote(s) from %zu validator(s) "
+                 "(are >= threshold approvals committed on the shard?)\n",
+                 n_votes, n_reached);
+    return 1;
+  }
+  std::printf("multisig-send: committed (%zu vote(s) from %zu validator(s))\n",
+              n_votes, n_reached);
+  return 0;
+}
+
+int cmd_wallet(const std::string& sock,
+               const std::vector<std::string_view>& args) {
+  if (args.empty()) {
+    return usage();
+  }
+  const std::string_view sub = args[0];
+  const std::vector<std::string_view> rest(args.begin() + 1, args.end());
+  if (sub == "id") {
+    return cmd_wallet_id(rest);
+  }
+  if (sub == "multisig") {
+    return cmd_wallet_multisig(sock, rest);
+  }
+  if (sub == "multisig-send") {
+    return cmd_wallet_multisig_send(rest);
+  }
+  if (sub == "balance") {
+    return cmd_wallet_balance(rest);
+  }
+  if (sub == "list") {
+    return cmd_wallet_list(rest);
+  }
+  if (sub == "pay") {
+    return cmd_wallet_pay(sock, rest);
+  }
+  if (sub == "receive") {
+    return cmd_wallet_receive(sock, rest);
+  }
+  if (sub == "resend") {
+    return cmd_wallet_resend(sock, rest);
+  }
+  return usage();
+}
+
 int usage() {
   std::fputs(
       "usage: tierctl [--sock <path>] <command>\n"
@@ -798,6 +2594,67 @@ int usage() {
       "  validator-verify <path>... check registry files (or directories of "
       "them);\n"
       "                             works offline, no tierd needed\n"
+      "  pay --key <seed> --coin <genesis-index> --to <pubkey-hex>\n"
+      "      --amount <n> [--fee <n>] --validator <ip:port> [--validator ...]\n"
+      "                             spend a genesis coin: build, gather votes, "
+      "commit\n"
+      "                             (network from TIER_NETWORK; genesis via "
+      "TIER_GENESIS)\n"
+      "  keygen <seed-out>          write a fresh 32-byte Ed25519 seed (0600) "
+      "and\n"
+      "                             print its 64-hex public key (offline)\n"
+      "  genesis show <file> [--network <name>]\n"
+      "                             parse a genesis JSON file and print its "
+      "network_id,\n"
+      "                             committee hash and coin ids (offline)\n"
+      "  wallet id new <label> --wallet <db> [--seed-out <file>]\n"
+      "                             create a keyring identity: write its seed "
+      "(0600) and\n"
+      "                             record label+pubkey+path (secret stays a "
+      "file)\n"
+      "  wallet id ls --wallet <db> list keyring identities (active marked *)\n"
+      "  wallet id rm <label> --wallet <db>     forget a keyring identity "
+      "(seed file kept)\n"
+      "  wallet id use <label> --wallet <db>    set the default signing "
+      "identity\n"
+      "  wallet multisig create --label <name> --threshold <n>\n"
+      "      --member <label|64hex> [--member ...] --wallet <db>\n"
+      "                             make a multisig instance (random salt): "
+      "prints its\n"
+      "                             MDA and a ready-to-paste genesis modules[] "
+      "entry\n"
+      "  wallet multisig ls --wallet <db>       list known multisig instances\n"
+      "  wallet multisig approve --multisig <label> --tx <64hex>\n"
+      "      (--key <seed>|--signer <label>) --wallet <db> --validator "
+      "<ip:port>...\n"
+      "                             sign and submit a spend approval into the "
+      "shard\n"
+      "  wallet multisig set-config --multisig <label> --threshold <n>\n"
+      "      --member <...> ... [--epoch <n>] (--key <seed>|--signer <label>)\n"
+      "      --wallet <db> --validator <ip:port>...\n"
+      "                             sign and submit a signer-set rotation into "
+      "the shard\n"
+      "  wallet multisig-send --coin <genesis-index> --to <64hex> --amount <n>\n"
+      "      [--fee <n>] [--out <file>] [--submit --validator <ip:port>...]\n"
+      "                             build a keyless spend of a module-owned "
+      "coin; prints\n"
+      "                             the tx_hash for signers to approve, then "
+      "--submit\n"
+      "  wallet balance --key <seed> --wallet <db>\n"
+      "                             sum spendable coins by asset\n"
+      "  wallet list --key <seed> --wallet <db>\n"
+      "                             list the wallet's coins and their status\n"
+      "  wallet pay --key <seed> --wallet <db> --from-user <user-id>\n"
+      "      --to <user-id> --amount <n> [--fee <n>] --validator <ip:port>...\n"
+      "                             spend a coin, commit it, and deliver the "
+      "parcel\n"
+      "  wallet receive --key <seed> --wallet <db> --user <user-id>\n"
+      "                             subscribe and ingest incoming payments\n"
+      "                             (network from TIER_NETWORK; genesis via "
+      "TIER_GENESIS)\n"
+      "  wallet resend --key <seed> --wallet <db>\n"
+      "                             re-deliver payment parcels still pending "
+      "(recipient was offline)\n"
       "\n"
       "The socket defaults to " "/run/tierd/tierd.sock"
       ", or $TIER_ADMIN_SOCK.\n",
@@ -848,6 +2705,25 @@ int main(int argc, char** argv) {
     }
     return cmd_validator_verify(
         std::vector<std::string_view>(positional.begin() + 1, positional.end()));
+  }
+  if (command == "pay") {
+    return cmd_pay(
+        std::vector<std::string_view>(positional.begin() + 1, positional.end()));
+  }
+  if (command == "keygen") {
+    return cmd_keygen(
+        std::vector<std::string_view>(positional.begin() + 1, positional.end()));
+  }
+  if (command == "genesis") {
+    if (positional.size() >= 2 && positional[1] == "show") {
+      return cmd_genesis_show(std::vector<std::string_view>(
+          positional.begin() + 2, positional.end()));
+    }
+    return usage();
+  }
+  if (command == "wallet") {
+    return cmd_wallet(path, std::vector<std::string_view>(
+                                positional.begin() + 1, positional.end()));
   }
   if (command == "peers") {
     return cmd_peers(path);

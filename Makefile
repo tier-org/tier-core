@@ -15,7 +15,7 @@ CI_IMAGE_22 ?= tier-ci-ubuntu22:latest
 CI_IMAGE_24 ?= tier-ci-ubuntu24:latest
 FUZZ_ARTIFACTS ?= test/ci/artifacts
 
-E2E_SCRIPTS := e2e.sh e2e-roles.sh e2e-multi.sh e2e-mesh.sh e2e-agent.sh
+E2E_SCRIPTS := e2e.sh e2e-roles.sh e2e-multi.sh e2e-mesh.sh e2e-agent.sh e2e-payments.sh
 
 .PHONY: help ci-images ci-image-22 ci-image-24 \
         run-tests run-unit run-e2e run-fuzz run-tidy report docker-ipv6 \

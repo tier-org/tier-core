@@ -1,0 +1,138 @@
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "tier/codec/committee.hpp"
+#include "tier/consensus/shard.hpp"
+#include "tier/consensus/shard_log.hpp"
+#include "tier/core/membership.hpp"  // PeerId
+#include "tier/crypto/ed25519.hpp"
+#include "tier/crypto/identity.hpp"
+#include "tier/crypto/primitives.hpp"
+#include "tier/ledger/spend.hpp"  // ModuleAuthority, Owner
+#include "tier/modules/multisig/multisig.hpp"
+
+// The node's binding between the stateful-module shard (libs/consensus) and the
+// daemon's transport (libs/net). It is transport-agnostic: all network effects
+// go through an injected send function keyed by committee-member PeerId, so the
+// service is unit-testable without libs/net (two services wired to each other's
+// send). main.cpp registers Node::on_shard_message -> handle(), drives tick()
+// each poll, and passes authority() into the payment validator's handle_vote.
+//
+// Scope (design section 13): one module instance - the foundation multisig -
+// under the genesis committee (committee 0). The multisig members/threshold (the
+// spend signers) are distinct from the committee validators (the consensus
+// orderers): both the committee and the instance (initial members, threshold,
+// salt) come from genesis. The instance's MDA is derived from the random salt
+// alone, so the signer set can be rotated (a set-config multisig transaction)
+// without moving the address or the coins it owns.
+namespace tier::node {
+
+using tier::core::PeerId;
+using tier::crypto::Digest256;
+
+// Authority over the live folded multisig state: a module coin owned by this
+// instance's MDA may be spent for a tx_hash iff the multisig state has recorded
+// it as authorized (the shard folded >= threshold approvals for it). Reads the
+// current state each call, so it tracks the shard as it advances.
+class MultisigAuthority final : public tier::ledger::ModuleAuthority {
+ public:
+  using StateFn = std::function<tier::codec::ByteSpan()>;
+  MultisigAuthority(Digest256 mda, StateFn state)
+      : mda_(mda), state_(std::move(state)) {}
+  [[nodiscard]] bool authorizes(const tier::codec::Owner& owner,
+                                const Digest256& tx_hash) const override;
+
+ private:
+  Digest256 mda_;
+  StateFn state_;
+};
+
+class ShardService {
+ public:
+  using Clock = tier::consensus::Shard::Clock;
+  // Deliver pre-framed control bytes (ControlType::shard_message ...) to a
+  // committee member by its PeerId. Best-effort: a drop is tolerated (consensus
+  // re-drives via ticks / catch-up). The node backs this with send_control.
+  using SendFn = std::function<void(const PeerId& to,
+                                    const std::vector<tier::crypto::Byte>& bytes)>;
+
+  // Build the service: the genesis committee, our identity (must be a committee
+  // member), the multisig instance's INITIAL members+threshold and its random
+  // creation salt (the MDA seed) - all three from the genesis module entry - the
+  // shard log path ("" = in-memory, tests), and the send function. Returns
+  // nullptr with *error set when we are not a committee member or the log cannot
+  // open.
+  static std::unique_ptr<ShardService> create(
+      const tier::codec::CommitteeVersion& committee,
+      const tier::crypto::NodeIdentity& identity, std::uint16_t threshold,
+      const std::vector<tier::crypto::Ed25519PublicKey>& members,
+      const Digest256& salt, const std::string& log_path, SendFn send,
+      std::string* error);
+
+  ShardService(const ShardService&) = delete;
+  ShardService& operator=(const ShardService&) = delete;
+
+  // Advance timers and periodically poll a peer for any committed tail we are
+  // missing (catch-up). Call each poll with the current time.
+  void tick(Clock::time_point now);
+
+  // Feed one received shard control message (the full ControlType::shard_message
+  // frame) from committee/client peer `from`.
+  void handle(Clock::time_point now, const PeerId& from,
+              tier::codec::ByteSpan control_bytes);
+
+  // Submit a client request (an encoded multisig approve) into the shard, as if
+  // it arrived from a client - for a local admin path.
+  void submit(Clock::time_point now, tier::codec::ByteSpan request);
+
+  [[nodiscard]] const Digest256& mda() const noexcept { return mda_; }
+  [[nodiscard]] const tier::ledger::ModuleAuthority& authority() const noexcept {
+    return *authority_;
+  }
+  [[nodiscard]] bool persist_ok() const { return shard_->persist_ok(); }
+  [[nodiscard]] std::uint64_t last_committed_seq() const {
+    return shard_->last_committed_seq();
+  }
+  bool checkpoint() { return shard_->checkpoint(); }
+
+  // Envelope kinds inside a shard_message payload (after the ControlType byte).
+  enum class Kind : std::uint8_t { kPbft = 0, kSync = 1, kSubmit = 2 };
+
+ private:
+  ShardService(const tier::codec::CommitteeVersion& committee,
+               const tier::crypto::NodeIdentity& identity,
+               std::uint16_t self_index,
+               std::vector<tier::crypto::Byte> config, Digest256 mda,
+               std::optional<tier::consensus::ShardLog> log, SendFn send);
+
+  // Wrap `payload` as a shard_message control frame with envelope `kind`.
+  [[nodiscard]] std::vector<tier::crypto::Byte> frame(
+      Kind kind, tier::codec::ByteSpan payload) const;
+  void send_framed(const PeerId& to, Kind kind, tier::codec::ByteSpan payload);
+  [[nodiscard]] std::optional<std::uint16_t> index_of(const PeerId& from) const;
+
+  tier::modules::multisig::MultisigModule module_;
+  tier::crypto::NodeIdentity identity_;  // copy: its signer must outlive shard_
+  tier::codec::CommitteeVersion committee_;
+  std::uint16_t self_index_ = 0;
+  std::vector<tier::crypto::Byte> config_;
+  Digest256 mda_{};
+  std::optional<tier::consensus::ShardLog> log_;
+  SendFn send_;
+  std::vector<PeerId> peer_of_index_;      // committee index -> PeerId
+  std::map<PeerId, std::uint16_t> index_of_peer_;
+  std::unique_ptr<tier::consensus::Shard> shard_;
+  std::unique_ptr<MultisigAuthority> authority_;
+  Clock::time_point last_sync_{};
+  std::uint16_t next_sync_peer_ = 0;
+};
+
+}  // namespace tier::node

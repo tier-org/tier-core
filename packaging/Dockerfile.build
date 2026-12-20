@@ -29,10 +29,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY . .
 
+# The build context excludes .git (see .dockerignore), so cmake cannot derive the
+# version from a Git tag here. The caller passes the version it computed on the
+# host (test/net/build.sh does this from `git describe`); an empty value makes
+# cmake fail with its usual "pass -DTIER_VERSION_OVERRIDE" hint, as before.
+ARG TIER_VERSION_OVERRIDE=
+
 RUN cmake -S . -B build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DTIER_SANITIZE=OFF \
         -DTIER_WERROR=OFF \
+        -DTIER_VERSION_OVERRIDE="$TIER_VERSION_OVERRIDE" \
         -DCMAKE_EXE_LINKER_FLAGS="-static-libgcc -static-libstdc++" \
  && cmake --build build \
  && ctest --test-dir build --output-on-failure \

@@ -18,6 +18,12 @@ enum class AppType : std::uint16_t {
   text = 0x0001,              // chat text; payload is UTF-8; wants_receipt
   delivery_receipt = 0x0002,  // system; payload is the acked msg_id; no receipt
   telemetry = 0x0003,         // tier-agent metrics; payload is an agent envelope
+  payment = 0x0004,           // a payment parcel: encode_transfer_commit bytes
+                              // (transfer + quorum certificate); wants_receipt.
+                              // The node routes it opaquely to the recipient's
+                              // subscribers like text; only the recipient's
+                              // wallet opens and verifies it. See
+                              // payments-v0-design.md section 7.
 };
 
 // Application-frame version, independent of the transport and envelope versions.

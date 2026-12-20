@@ -7,3 +7,6 @@
 [submodule "vendor/ftxui"]
 	path = vendor/ftxui
 	url = https://github.com/ArthurSonzogni/FTXUI.git
+[submodule "vendor/lmdb"]
+	path = vendor/lmdb
+	url = https://github.com/LMDB/lmdb

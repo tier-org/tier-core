@@ -300,6 +300,22 @@ Node::Node(tier::crypto::NodeIdentity identity, tier::core::RoleSet roles,
       handle_relay_data(from, payload);
       return;
     }
+    if (ctype == tier::core::ControlType::transfer_submit) {
+      handle_transfer_submit(conn, from, payload);
+      return;
+    }
+    if (ctype == tier::core::ControlType::transfer_vote) {
+      handle_transfer_vote(from, payload);
+      return;
+    }
+    if (ctype == tier::core::ControlType::transfer_commit) {
+      handle_transfer_commit(from, payload);
+      return;
+    }
+    if (ctype == tier::core::ControlType::shard_message) {
+      handle_shard_message(from, payload);
+      return;
+    }
     if (fd_.handle(std::chrono::steady_clock::now(), from, payload)) {
       return;  // consumed as a SWIM probe message
     }
@@ -1398,6 +1414,16 @@ void Node::handle_relay_data(const tier::core::PeerId& from,
     handle_sealed(frame->src_key, frame->sealed);
     return;
   }
+  // Addressed to a device that attached to us out of band (a gateway client):
+  // hand the opaque blob to the egress callback. We never open it, and this is
+  // checked before the communicator-role gate so a node can serve clients
+  // whether or not it relays for the wider mesh.
+  if (local_clients_.find(frame->dst) != local_clients_.end()) {
+    if (on_relay_for_local_client_) {
+      on_relay_for_local_client_(frame->dst, frame->src_key, frame->sealed);
+    }
+    return;
+  }
   // Otherwise forward it, but only a communicator relays, and only to a target
   // already connected here. We re-send the frame verbatim (dst and src_key are
   // unchanged); the ciphertext stays opaque to us throughout.
@@ -1410,6 +1436,49 @@ void Node::handle_relay_data(const tier::core::PeerId& from,
     return;  // target not reachable through us: drop (the send will time out)
   }
   endpoint_.send(conn->second, payload);
+}
+
+void Node::handle_transfer_submit(ConnId conn, const tier::core::PeerId& from,
+                                  std::span<const tier::crypto::Byte> payload) {
+  if (!on_transfer_submit_) {
+    return;  // not a payment-committee member
+  }
+  // The callback (apps/node) validates, locks, and produces the vote; we send
+  // its reply back on the same connection. No reply means it refused.
+  if (auto reply = on_transfer_submit_(from, payload)) {
+    endpoint_.send(conn, *reply);
+  }
+}
+
+void Node::handle_transfer_vote(const tier::core::PeerId& from,
+                                std::span<const tier::crypto::Byte> payload) {
+  if (on_transfer_vote_) {
+    on_transfer_vote_(from, payload);
+  }
+}
+
+void Node::handle_transfer_commit(const tier::core::PeerId& from,
+                                  std::span<const tier::crypto::Byte> payload) {
+  if (on_transfer_commit_) {
+    on_transfer_commit_(from, payload);
+  }
+}
+
+void Node::handle_shard_message(const tier::core::PeerId& from,
+                                std::span<const tier::crypto::Byte> payload) {
+  if (on_shard_message_) {
+    on_shard_message_(from, payload);
+  }
+}
+
+bool Node::send_control(const tier::core::PeerId& peer,
+                        std::span<const tier::crypto::Byte> bytes) {
+  const auto it = conn_by_peer_.find(peer);
+  if (it == conn_by_peer_.end()) {
+    return false;  // not connected - the caller must connect first
+  }
+  endpoint_.send(it->second, bytes);
+  return true;
 }
 
 bool Node::relay_sealed(const tier::core::PeerId& to, tier::msg::Suite suite,
@@ -1426,6 +1495,11 @@ bool Node::relay_sealed(const tier::core::PeerId& to, tier::msg::Suite suite,
   const auto frame = tier::msg::make_relay_frame(
       to, identity_.public_key(),
       tier::crypto::ByteSpan(sealed.data(), sealed.size()));
+  return send_relay_frame(to, frame);
+}
+
+bool Node::send_relay_frame(const tier::core::PeerId& to,
+                            const std::vector<tier::crypto::Byte>& frame) {
   // Hand the frame to one communicator responsible for `to` that the target can
   // also reach. The target enrolls its presence only with the responsible
   // communicators it can connect to, so a communicator reachable only over an
@@ -1478,6 +1552,44 @@ bool Node::relay_sealed(const tier::core::PeerId& to, tier::msg::Suite suite,
   endpoint_.send(conn->second,
                  std::span<const tier::crypto::Byte>(frame.data(), frame.size()));
   return true;
+}
+
+void Node::add_local_client(const tier::core::PeerId& device) {
+  local_clients_.insert(device);
+}
+
+void Node::remove_local_client(const tier::core::PeerId& device) {
+  local_clients_.erase(device);
+}
+
+bool Node::has_local_client(const tier::core::PeerId& device) const {
+  return local_clients_.find(device) != local_clients_.end();
+}
+
+void Node::on_relay_for_local_client(
+    std::function<void(const tier::core::PeerId& device,
+                       const tier::core::PeerId& src_key,
+                       std::span<const tier::crypto::Byte> sealed)>
+        cb) {
+  on_relay_for_local_client_ = std::move(cb);
+}
+
+Node::SendResult Node::forward_client_sealed(
+    const tier::core::PeerId& dst, const tier::core::PeerId& src_client,
+    std::span<const tier::crypto::Byte> sealed) {
+  // Recipient attached to this same node: loop the opaque blob straight back to
+  // the egress callback, no network hop.
+  if (local_clients_.find(dst) != local_clients_.end()) {
+    if (on_relay_for_local_client_) {
+      on_relay_for_local_client_(dst, src_client, sealed);
+    }
+    return SendResult::sent;
+  }
+  // Otherwise relay to a communicator responsible for `dst`. The client already
+  // sealed the blob; we only wrap it in a relay frame (src_key = the client's
+  // device key) and forward. We neither seal nor open anything.
+  const auto frame = tier::msg::make_relay_frame(dst, src_client, sealed);
+  return send_relay_frame(dst, frame) ? SendResult::sent : SendResult::failed;
 }
 
 void Node::handle_user_register(const tier::core::PeerId& from_device,
@@ -1892,6 +2004,34 @@ std::vector<Node::ReceivedMessage> Node::take_inbox() {
 
 void Node::on_message_received(std::function<void(const ReceivedMessage&)> cb) {
   on_message_received_ = std::move(cb);
+}
+
+void Node::on_transfer_submit(
+    std::function<std::optional<std::vector<tier::crypto::Byte>>(
+        const tier::core::PeerId&, std::span<const tier::crypto::Byte>)>
+        cb) {
+  on_transfer_submit_ = std::move(cb);
+}
+
+void Node::on_transfer_commit(
+    std::function<void(const tier::core::PeerId&,
+                       std::span<const tier::crypto::Byte>)>
+        cb) {
+  on_transfer_commit_ = std::move(cb);
+}
+
+void Node::on_transfer_vote(
+    std::function<void(const tier::core::PeerId&,
+                       std::span<const tier::crypto::Byte>)>
+        cb) {
+  on_transfer_vote_ = std::move(cb);
+}
+
+void Node::on_shard_message(
+    std::function<void(const tier::core::PeerId&,
+                       std::span<const tier::crypto::Byte>)>
+        cb) {
+  on_shard_message_ = std::move(cb);
 }
 
 std::optional<std::string> Node::select_dial_candidate(

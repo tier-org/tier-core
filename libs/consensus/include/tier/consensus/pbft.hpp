@@ -1,0 +1,214 @@
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "tier/codec/certificate.hpp"
+#include "tier/codec/committee.hpp"
+#include "tier/consensus/pbft_messages.hpp"
+#include "tier/crypto/ed25519.hpp"
+#include "tier/crypto/primitives.hpp"
+
+// Minimal PBFT shard-ordering engine (see
+// docs-internal/stateful-modules-shards-design.md section 2). One replica of a
+// small fixed committee totally-orders client requests and, per committed seq,
+// produces a quorum certificate (codec::Certificate) over the request's result
+// commitment - the shard certificate the ledger layer already knows how to
+// verify.
+//
+// Transport-agnostic, in the same mould as core::FailureDetector: the clock is
+// injected (every entry point takes `now`), outgoing messages leave through a
+// SendFn, received messages are fed back through handle(). Module execution is
+// injected through an ExecuteFn so the pure apply() stays out of the engine.
+//
+// Scope: single in-flight slot (seq advances strictly one at a time), normal
+// case (pre-prepare / prepare / commit) plus leader-failure view-change. No
+// pipelining, no watermark window - low-frequency money modules do not need it,
+// and a single slot keeps speculative execution against a stable committed
+// state trivially correct.
+namespace tier::consensus {
+
+struct PbftConfig {
+  // Base view-change timeout; it doubles with each consecutive timed-out view
+  // (exponential backoff) so it eventually outlasts asynchrony.
+  std::chrono::milliseconds view_change_timeout{2000};
+};
+
+// Executes a request against the current committed state WITHOUT mutating it,
+// returning the 32-byte commitment the shard certifies for that request (the
+// substrate uses H(state' || outputs)). nullopt means the request cannot be
+// applied to the current state; the replica then refuses to order it. Must be
+// pure and deterministic across replicas.
+using ExecuteFn = std::function<std::optional<tier::crypto::Digest256>(ByteSpan request)>;
+
+// A committed, totally-ordered decision and its shard certificate.
+struct Decision {
+  std::uint64_t seq = 0;
+  std::vector<Byte> request;
+  tier::crypto::Digest256 result_digest{};
+  tier::codec::Certificate certificate;  // >= quorum result votes over result_digest
+};
+
+class PbftReplica {
+ public:
+  using Clock = std::chrono::steady_clock;
+  // Deliver a framed PBFT message to committee member `to` (its index in the
+  // committee version's member order). Self is never sent to.
+  using SendFn = std::function<void(std::uint16_t to, const std::vector<Byte>& msg)>;
+  // Invoked exactly once per committed seq, in ascending seq order.
+  using DecideFn = std::function<void(const Decision&)>;
+
+  // `initial_committed_seq` seeds last_committed_seq() for recovery: a replica
+  // restarted from a durable log (or caught up from a peer) starts ordering at
+  // the next seq rather than re-proposing seq 1. The caller must have already
+  // folded the instance up to that seq (so ExecuteFn runs against the right
+  // committed state). 0 (the default) is a fresh replica.
+  PbftReplica(tier::codec::CommitteeVersion committee, std::uint16_t self_index,
+              const tier::crypto::Ed25519Signer& signer, PbftConfig cfg,
+              ExecuteFn execute, SendFn send, DecideFn decide,
+              std::uint64_t initial_committed_seq = 0);
+
+  // A client request enters this replica. It is queued; if this replica is the
+  // current leader and the slot is free, it is proposed immediately. Clients are
+  // expected to submit to every replica (so a post-view-change leader has it).
+  void submit(Clock::time_point now, ByteSpan request);
+
+  // Advance view-change timing. Call regularly with the current time.
+  void tick(Clock::time_point now);
+
+  // Feed one received framed PBFT message from committee member `from`. Returns
+  // true if it was a well-formed PBFT message (handled or deliberately ignored),
+  // false if it did not parse as one.
+  bool handle(Clock::time_point now, std::uint16_t from, ByteSpan msg);
+
+  // Record a commit learned out-of-band during catch-up (design section 6): the
+  // owner (Shard) has independently verified a peer's committed entry - its
+  // shard certificate and a re-fold against the local state - and applied it, so
+  // this seq is now settled without the normal rounds. Advances last_committed
+  // only when `seq == last_committed_seq() + 1` (strictly in order; any other
+  // seq is ignored), drops the request from the local queue, and resets the
+  // active slot. The caller folds the module state; this only moves ordering.
+  void note_external_commit(Clock::time_point now, std::uint64_t seq,
+                            const tier::crypto::Digest256& req_digest);
+
+  [[nodiscard]] std::uint64_t view() const noexcept { return view_; }
+  [[nodiscard]] std::uint64_t last_committed_seq() const noexcept {
+    return last_committed_;
+  }
+  [[nodiscard]] std::uint16_t leader_of(std::uint64_t view) const noexcept;
+  [[nodiscard]] bool is_leader() const noexcept {
+    return leader_of(view_) == self_index_;
+  }
+  [[nodiscard]] bool awaiting_new_view() const noexcept {
+    return awaiting_new_view_;
+  }
+
+ private:
+  enum class Phase : std::uint8_t {
+    kIdle = 0,
+    kPrePrepared = 1,
+    kPrepared = 2,
+    kCommitted = 3,
+  };
+
+  // --- helpers ---
+  [[nodiscard]] std::size_t n() const noexcept { return committee_.members.size(); }
+  [[nodiscard]] bool is_quorum_weight(std::uint64_t weight) const noexcept;
+  [[nodiscard]] bool exceeds_one_third(std::uint64_t weight) const noexcept;
+  [[nodiscard]] std::uint64_t weight_of(std::uint16_t index) const noexcept;
+  [[nodiscard]] bool valid_member(std::uint16_t index) const noexcept {
+    return index < n();
+  }
+  [[nodiscard]] std::uint64_t active_seq() const noexcept {
+    return last_committed_ + 1;
+  }
+
+  void broadcast(const std::vector<Byte>& msg);
+  void send_to(std::uint16_t to, const std::vector<Byte>& msg);
+
+  void try_propose(Clock::time_point now);
+  void accept_value(Clock::time_point now, std::vector<Byte> request,
+                    const tier::crypto::Digest256& req_digest,
+                    const tier::crypto::Digest256& result_digest);
+  void evaluate_prepares(Clock::time_point now);
+  void evaluate_commits(Clock::time_point now);
+  void do_commit(Clock::time_point now);
+  void reset_slot();
+  void drop_committed_from_queue(const tier::crypto::Digest256& req_digest);
+
+  void trigger_view_change(Clock::time_point now, std::uint64_t target);
+  void maybe_build_new_view(Clock::time_point now, std::uint64_t new_view);
+  void process_new_view(Clock::time_point now, const NewView& nv);
+  [[nodiscard]] bool verify_prepared_proof(const PreparedProof& p) const;
+  // Recompute the value a new view must carry from a set of view-changes.
+  // Returns {carried_seq, optional chosen prepared proof}.
+  struct Carry {
+    std::uint64_t carried_seq = 0;
+    std::optional<PreparedProof> chosen;
+  };
+  [[nodiscard]] Carry compute_carry(const std::vector<ViewChange>& vcs) const;
+
+  void update_timer(Clock::time_point now);
+
+  // Message handlers.
+  void on_preprepare(Clock::time_point now, const PrePrepare& m);
+  void on_prepare(Clock::time_point now, const Prepare& m);
+  void on_commit(Clock::time_point now, const Commit& m);
+  void on_view_change(Clock::time_point now, const ViewChange& m);
+  void on_new_view(Clock::time_point now, const NewView& m);
+
+  // --- identity / committee ---
+  tier::codec::CommitteeVersion committee_;
+  tier::crypto::Digest256 committee_hash_{};
+  std::uint64_t committee_number_ = 0;
+  std::uint64_t total_weight_ = 0;
+  std::uint16_t self_index_ = 0;
+  const tier::crypto::Ed25519Signer& signer_;
+  PbftConfig cfg_;
+  ExecuteFn execute_;
+  SendFn send_;
+  DecideFn decide_;
+
+  // --- protocol state ---
+  std::uint64_t view_ = 0;
+  std::uint64_t last_committed_ = 0;  // 0 = nothing committed; first seq is 1
+  bool awaiting_new_view_ = false;
+
+  // Active slot (seq == active_seq()) for the current view.
+  Phase phase_ = Phase::kIdle;
+  bool have_active_value_ = false;
+  std::vector<Byte> active_request_;
+  tier::crypto::Digest256 active_req_digest_{};
+  tier::crypto::Digest256 active_result_digest_{};
+
+  // Prepares/commits received for the active slot, keyed by (view, sender). Kept
+  // across view installs (entries for stale views are ignored when counting) and
+  // cleared on commit.
+  std::map<std::pair<std::uint64_t, std::uint16_t>, Prepare> prepares_;
+  std::map<std::pair<std::uint64_t, std::uint16_t>, Commit> commits_;
+
+  // Highest prepared value for the active slot across views (carried into a
+  // view-change). Cleared on commit.
+  std::optional<PreparedProof> prepared_proof_;
+
+  // View-change votes, keyed by new_view then sender.
+  std::map<std::uint64_t, std::map<std::uint16_t, ViewChange>> view_change_rcv_;
+  std::uint64_t last_vc_sent_view_ = 0;
+  std::uint64_t new_view_built_ = 0;  // highest view I built a NewView for (as leader)
+
+  // Pending client requests (deduped by digest), proposed in order by the leader.
+  std::deque<std::vector<Byte>> queue_;
+
+  // View-change timer.
+  bool timer_armed_ = false;
+  Clock::time_point timer_deadline_{};
+  unsigned backoff_shift_ = 0;
+};
+
+}  // namespace tier::consensus

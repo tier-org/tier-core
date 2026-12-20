@@ -15,6 +15,8 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <memory>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -27,6 +29,7 @@
 #include "tier/app/frame.hpp"
 #include "tier/app/handler.hpp"
 #include "tier/core/admin.hpp"
+#include "tier/core/genesis_path.hpp"
 #include "tier/core/membership.hpp"
 #include "tier/core/seeds.hpp"
 #include "tier/core/version.hpp"
@@ -35,6 +38,11 @@
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/crypto/primitives.hpp"
+#include "tier/ledger/genesis.hpp"
+#include "tier/ledger/genesis_json.hpp"
+#include "tier/ledger/lmdb_coin_store.hpp"
+#include "tier/ledger/payment_wire.hpp"
+#include "tier/ledger/spend.hpp"
 #include "tier/msg/registration.hpp"
 #include "tier/msg/sealed.hpp"
 #include "tier/net/admin_listener.hpp"
@@ -44,7 +52,9 @@
 #include "tier/net/subscriber_hub.hpp"
 
 #include "config.hpp"
+#include "gateway_server.hpp"
 #include "roles.hpp"
+#include "shard_service.hpp"
 #include "witness_json.hpp"
 
 namespace {
@@ -381,6 +391,26 @@ std::string resolve_users_dir() {
   return (parent / "users").string();
 }
 
+// The thin-client mailbox lives in the node's state dir, beside the node key, so
+// queued sealed messages survive a restart. The node never reads their contents.
+std::string resolve_mailbox_path() {
+  const std::filesystem::path idp(resolve_id_path());
+  const auto parent =
+      idp.has_parent_path() ? idp.parent_path() : std::filesystem::path(".");
+  return (parent / "mailbox.db").string();
+}
+
+// Where thin clients (wallet/messenger) attach. Overridable with
+// TIER_CLIENT_SOCK. Distinct from the admin socket: this one is world-
+// connectable (identity is proven cryptographically, not by file mode), so the
+// containing directory must be reachable by client users - a packaging concern.
+std::string resolve_client_socket_path() {
+  if (const char* const env = std::getenv("TIER_CLIENT_SOCK"); env != nullptr) {
+    return env;
+  }
+  return "/run/tierd/client.sock";
+}
+
 // Load every persisted user seed from `dir` and host it on the node.
 void load_users(tier::net::Node& node, const std::string& dir) {
   std::error_code ec;
@@ -483,6 +513,250 @@ int run_networks() {
       "\nPrivate networks have no baked policy (unconstrained); set "
       "TIER_VERSION_RANGE to pin one.\n",
       stdout);
+  return 0;
+}
+
+// Owned-object payment state a validator node keeps live for the duration of
+// the run: the durable coin store, committee 0 (and the set it resolves), and
+// the genesis coins. The Node vote/commit hooks capture a reference to this, so
+// it must outlive the poll loop.
+struct PaymentState {
+  std::unique_ptr<tier::ledger::LmdbCoinStore> store;
+  std::optional<tier::ledger::VectorCommitteeSet> committees;
+  std::optional<tier::ledger::VectorGenesisCoins> genesis_coins;
+  tier::codec::CommitteeVersion committee0;
+  std::vector<tier::ledger::GenesisModule> modules;  // declared instances
+  bool loaded = false;   // committee0/store/committees/genesis_coins are set
+  bool voting = false;   // this node is a committee-0 member and may vote
+};
+
+// Read and parse this network's genesis file (committee 0 + coins). Returns
+// nullopt and sets *rc: 0 for an intentional skip (no genesis for this network -
+// the node still runs), 2 for a fatal misconfiguration (unreadable/undecodable
+// file). On success *rc is 0.
+std::optional<tier::ledger::GenesisFile> load_network_genesis(
+    const std::string& network, const char* layer, int& rc) {
+  rc = 0;
+  const auto genesis_path = tier::core::genesis_path_for(network);
+  if (!genesis_path) {
+    std::printf("%s: no genesis for network %s - layer off (set TIER_GENESIS "
+                "for a private/test network)\n",
+                layer, network.c_str());
+    return std::nullopt;
+  }
+  std::string raw;
+  {
+    std::ifstream in(*genesis_path, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "%s: cannot open genesis file %s\n", layer,
+                   genesis_path->c_str());
+      rc = 2;
+      return std::nullopt;
+    }
+    raw.assign(std::istreambuf_iterator<char>(in),
+               std::istreambuf_iterator<char>());
+  }
+  std::string gen_error;
+  auto gen = tier::ledger::load_genesis_json(raw, network, &gen_error);
+  if (!gen) {
+    std::fprintf(stderr, "%s: bad genesis file %s: %s\n", layer,
+                 genesis_path->c_str(), gen_error.c_str());
+    rc = 2;
+    return std::nullopt;
+  }
+  return gen;
+}
+
+// Load the payment layer (if [payments] is set and the validator role is held):
+// open the store, resolve committee 0 and the genesis coins into `state`, and
+// determine whether this node may vote. Does NOT register the node hooks - that
+// is register_payment_hooks, called after the shard (if any) is built so its
+// authority can be injected. Returns 0 on success or intentional skip, nonzero
+// on a fatal misconfiguration.
+int load_payments(const tier::node::Config& config,
+                  const tier::core::RoleSet& roles, const std::string& network,
+                  const tier::crypto::NodeIdentity& identity,
+                  PaymentState& state) {
+  if (!config.payments) {
+    return 0;
+  }
+  if (!tier::core::has_role(roles, tier::core::Role::validator)) {
+    std::printf(
+        "payments: [payments] section ignored - the validator role is not "
+        "held\n");
+    return 0;
+  }
+  int rc = 0;
+  auto gen = load_network_genesis(network, "payments", rc);
+  if (!gen) {
+    return rc;  // 0 = no genesis (skip), 2 = fatal
+  }
+  state.committee0 = gen->committee;
+  try {
+    state.store = tier::ledger::LmdbCoinStore::open(config.payments->store);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "payments: cannot open coin store %s (%s)\n",
+                 config.payments->store.c_str(), e.what());
+    return 2;
+  }
+  {
+    std::vector<tier::codec::CommitteeVersion> versions;
+    versions.push_back(state.committee0);
+    state.committees.emplace(std::move(versions));
+  }
+  state.genesis_coins.emplace(gen->outputs);
+  state.modules = gen->modules;
+  state.loaded = true;
+
+  const auto& our_key = identity.public_key();
+  for (const auto& m : state.committee0.members) {
+    if (m.node_key == our_key) {
+      state.voting = true;
+      break;
+    }
+  }
+  if (!state.voting) {
+    std::printf(
+        "payments: node key not in committee 0 - store open, not voting\n");
+  }
+  return 0;
+}
+
+// Register the validator vote/commit hooks (only when this node votes). The
+// vote path accepts MDA-owned (module) coin spends on the strength of
+// `module_authority` (the shard's live committed state); null = no module coin
+// can be spent, the fast path is unchanged.
+void register_payment_hooks(const tier::node::Config& config,
+                            tier::net::Node& node,
+                            const tier::crypto::NodeIdentity& identity,
+                            PaymentState& state,
+                            const tier::ledger::ModuleAuthority* module_authority) {
+  if (!config.payments || !state.voting) {
+    return;  // voting implies payments loaded; the guard also satisfies the optional check
+  }
+  const tier::crypto::Digest256 network_id = state.committee0.network_id;
+  node.on_transfer_submit(
+      [&state, &identity, network_id, module_authority](
+          const tier::core::PeerId& /*from*/,
+          std::span<const tier::crypto::Byte> payload)
+          -> std::optional<std::vector<tier::crypto::Byte>> {
+        const auto transfer = tier::ledger::decode_transfer_submit(payload);
+        if (!transfer) {
+          return std::nullopt;
+        }
+        const tier::ledger::VoteOutcome outcome = tier::ledger::handle_vote(
+            *transfer, *state.store, *state.committees, *state.genesis_coins,
+            /*fee_asset_id=*/0, network_id, identity.signer(), state.committee0,
+            module_authority);
+        if (!outcome.vote) {
+          return std::nullopt;
+        }
+        return tier::ledger::encode_transfer_vote(*outcome.vote);
+      });
+  node.on_transfer_commit(
+      [&state](const tier::core::PeerId& /*from*/,
+               std::span<const tier::crypto::Byte> payload) {
+        const auto msg = tier::ledger::decode_transfer_commit(payload);
+        if (!msg) {
+          return;
+        }
+        (void)tier::ledger::handle_commit(msg->transfer, msg->cert, *state.store,
+                                          *state.committees);
+      });
+  std::printf(
+      "payments: validator active (store=%s, committee 0 members=%zu%s)\n",
+      config.payments->store.c_str(), state.committee0.members.size(),
+      module_authority != nullptr ? ", module authority wired" : "");
+}
+
+// The stateful-module shard a validator keeps live: the foundation multisig
+// instance under committee 0. The Node shard hook and the poll loop drive it, so
+// it must outlive the loop.
+struct ShardState {
+  std::unique_ptr<tier::node::ShardService> service;
+};
+
+// Build the shard (if [shard] is set, the validator role is held, and this node
+// is a committee-0 member) and register the shard message hook. Requires the
+// payment layer to have loaded committee 0 (the shard runs under it). Returns 0
+// on success or intentional skip, nonzero on a fatal misconfiguration.
+int wire_shard(const tier::node::Config& config,
+               const tier::core::RoleSet& roles,
+               const tier::crypto::NodeIdentity& identity,
+               tier::net::Node& node, const PaymentState& payments,
+               ShardState& shard) {
+  if (!config.shard) {
+    return 0;
+  }
+  if (!tier::core::has_role(roles, tier::core::Role::validator)) {
+    std::printf(
+        "shard: [shard] section ignored - the validator role is not held\n");
+    return 0;
+  }
+  if (!payments.loaded) {
+    std::fprintf(stderr,
+                 "shard: [shard] requires [payments] with a genesis for this "
+                 "network (committee 0)\n");
+    return 2;
+  }
+  if (!payments.voting) {
+    std::printf("shard: node key not in committee 0 - shard not started\n");
+    return 0;
+  }
+  // The instance comes from the genesis "modules" list, not from config: pick
+  // the (single) multisig instance. Its initial members, threshold and salt are
+  // genesis content, identical on every node, so no two validators can diverge.
+  const tier::ledger::GenesisModule* instance = nullptr;
+  for (const auto& m : payments.modules) {
+    if (m.type == tier::modules::multisig::kType) {
+      if (instance != nullptr) {
+        std::fprintf(stderr,
+                     "shard: genesis declares more than one multisig module\n");
+        return 2;
+      }
+      instance = &m;
+    }
+  }
+  if (instance == nullptr) {
+    std::fprintf(stderr,
+                 "shard: [shard] is set but genesis declares no multisig "
+                 "module to run\n");
+    return 2;
+  }
+
+  auto send = [&node](const tier::core::PeerId& to,
+                      const std::vector<tier::crypto::Byte>& bytes) {
+    (void)node.send_control(
+        to, std::span<const tier::crypto::Byte>(bytes.data(), bytes.size()));
+  };
+  std::string err;
+  shard.service = tier::node::ShardService::create(
+      payments.committee0, identity, instance->threshold, instance->members,
+      instance->salt, config.shard->log, std::move(send), &err);
+  if (!shard.service) {
+    std::fprintf(stderr, "shard: %s\n", err.c_str());
+    return 2;
+  }
+  // The address the node derived must equal the one genesis committed the coin
+  // to; if they differ the instance is misconfigured and the coin is unspendable.
+  if (shard.service->mda() != instance->mda) {
+    std::fprintf(stderr,
+                 "shard: derived MDA does not match the genesis module - "
+                 "refusing to run on an unspendable instance\n");
+    return 2;
+  }
+  node.on_shard_message(
+      [&shard](const tier::core::PeerId& from,
+               std::span<const tier::crypto::Byte> payload) {
+        shard.service->handle(std::chrono::steady_clock::now(), from,
+                              tier::codec::ByteSpan(payload.data(), payload.size()));
+      });
+  print_hex("shard: foundation MDA: ",
+            std::span<const tier::crypto::Byte>(shard.service->mda().data(),
+                                                shard.service->mda().size()));
+  std::printf("shard: active (log=%s, members=%zu, threshold=%u)\n",
+              config.shard->log.c_str(), instance->members.size(),
+              static_cast<unsigned>(instance->threshold));
   return 0;
 }
 
@@ -666,6 +940,7 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   dispatcher.register_handler(tier::app::make_text_handler());
   dispatcher.register_handler(tier::app::make_receipt_handler());
   dispatcher.register_handler(tier::app::make_telemetry_handler());
+  dispatcher.register_handler(tier::app::make_payment_handler());
   DaemonAppContext app_ctx(node, hub);
   // A user message is not buffered on the node; it arrives here and is enqueued
   // for the dispatcher, which delivers it to the recipient user's subscribers or
@@ -705,6 +980,26 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
                 join_addresses(peer.addresses).c_str());
     std::fflush(stdout);
   });
+
+  // Owned-object payment layer: if configured, load committee 0 + genesis coins
+  // for this network and open the coin store. The stateful-module shard (the
+  // foundation multisig) is built next so its authority can be injected into the
+  // payment vote path; the hooks are registered last. All three states must
+  // outlive the poll loop below (the hooks and tick capture them). See
+  // load_payments / wire_shard / register_payment_hooks and the design docs.
+  PaymentState payments;
+  if (const int rc = load_payments(*config, roles, network, identity, payments);
+      rc != 0) {
+    return rc;
+  }
+  ShardState shard;
+  if (const int rc = wire_shard(*config, roles, identity, node, payments, shard);
+      rc != 0) {
+    return rc;
+  }
+  register_payment_hooks(
+      *config, node, identity, payments,
+      shard.service ? &shard.service->authority() : nullptr);
 
   print_hex("node id:  ", node.peer_id());
   std::printf("listening on [::]:%u\n", static_cast<unsigned>(node.local_port()));
@@ -983,20 +1278,103 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
     return true;
   };
 
+  // Thin-client gateway: wallet/messenger clients attach here, prove key
+  // possession, then exchange sealed messages (the node routes them by recipient
+  // pubkey to the attached session or the mailbox, never decrypting) and submit
+  // signed transactions. Optional: if the socket or mailbox cannot be set up the
+  // node runs without it. Submit/register proxying into the network is not wired
+  // yet (injected callbacks left empty); sealed routing and the mailbox are live.
+  std::optional<tier::node::GatewayServer> gateway;
+  const std::string client_sock = resolve_client_socket_path();
+  const std::string mailbox_path = resolve_mailbox_path();
+  // A client authenticates with its raw identity pubkey; the network routes by
+  // its device id = sha256(pubkey). sha256 is one-way, so keep the reverse map
+  // for the egress callback (which only learns the device id).
+  auto routing_id = [](const tier::gateway::Pubkey& p) {
+    const auto d =
+        tier::crypto::sha256(tier::crypto::ByteSpan(p.data(), p.size()));
+    tier::core::PeerId id{};
+    std::copy(d.begin(), d.end(), id.begin());
+    return id;
+  };
+  auto client_routing =
+      std::make_shared<std::map<tier::core::PeerId, tier::gateway::Pubkey>>();
+  // Register: mark the client reachable through this node. Publishing its signed
+  // enrollment + enc keys into the directory so off-node senders can discover it
+  // is the remaining networking step (see thin-client notes).
+  tier::node::GatewayServer::RegisterFn on_register =
+      [&node, client_routing, routing_id](
+          const tier::gateway::Pubkey& pk, std::span<const std::uint8_t>) {
+        const auto d = routing_id(pk);
+        (*client_routing)[d] = pk;
+        node.add_local_client(d);
+      };
+  // Forward a sender's opaque sealed blob to an off-node recipient. The client
+  // sealed it; we only relay. sender is the raw pubkey (relay-frame src hint).
+  tier::node::GatewayServer::ForwardFn forward =
+      [&node, routing_id](const tier::gateway::Pubkey& recipient,
+                          const tier::gateway::Pubkey& sender,
+                          std::span<const std::uint8_t> sealed) {
+        return node.forward_client_sealed(routing_id(recipient), sender,
+                                          sealed) ==
+               tier::net::Node::SendResult::sent;
+      };
+  try {
+    gateway.emplace(client_sock, mailbox_path, tier::node::GatewayServer::SubmitFn{},
+                    std::move(on_register), std::move(forward));
+    // Egress: a sealed blob relayed in for one of our clients -> hand it to the
+    // gateway (queue + deliver if attached). The node never opened it.
+    node.on_relay_for_local_client(
+        [&gateway, client_routing](const tier::core::PeerId& device,
+                                   const tier::core::PeerId& /*src_key*/,
+                                   std::span<const std::uint8_t> sealed) {
+          if (!gateway) {
+            return;
+          }
+          const auto it = client_routing->find(device);
+          if (it != client_routing->end()) {
+            gateway->accept_incoming(it->second, sealed);
+          }
+        });
+    std::printf("client gateway: %s (mailbox %s)\n", client_sock.c_str(),
+                mailbox_path.c_str());
+  } catch (const std::exception& e) {
+    std::printf("client gateway disabled (%s)\n", e.what());
+  }
+  std::fflush(stdout);
+
   // Plain pointers for the optional listeners, resolved once: the loop below
   // is long enough that clang-tidy's optional-access analysis cannot follow an
   // `if (opt) opt->...` check through it.
   tier::net::AdminListener* const admin_listener = admin ? &*admin : nullptr;
+  tier::node::GatewayServer* const gateway_server = gateway ? &*gateway : nullptr;
   tier::net::HttpListener* const status_listener =
       witness_http ? &*witness_http : nullptr;
+  tier::node::ShardService* const shard_service = shard.service.get();
   auto last_status = std::chrono::steady_clock::now();
   for (;;) {
     node.poll(200);
     // Route any user messages that arrived during the poll to their handlers
     // (delivering to live subscribers, emitting receipts). Sequential for now.
     dispatcher.drain(app_ctx);
+    // Drive the shard engine (view-change timing + periodic catch-up). If a
+    // durable append ever failed, the committed state is no longer known to be
+    // persisted: stop rather than keep ordering money we could not recover.
+    if (shard_service != nullptr) {
+      shard_service->tick(std::chrono::steady_clock::now());
+      if (!shard_service->persist_ok()) {
+        std::fprintf(stderr,
+                     "shard: durable log write failed - stopping to avoid an "
+                     "unrecoverable committed state\n");
+        (void)shard_service->checkpoint();
+        return 3;
+      }
+    }
     if (admin_listener != nullptr) {
       admin_listener->serve(admin_handler, subscribe_hook);
+    }
+    if (gateway_server != nullptr) {
+      gateway_server->poll();
     }
     if (status_listener != nullptr) {
       status_listener->serve(witness_handler);

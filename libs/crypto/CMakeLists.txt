@@ -8,6 +8,7 @@ add_library(tier_crypto STATIC
   src/hash.cpp
   src/kdf.cpp
   src/aead.cpp
+  src/random.cpp
   src/kx.cpp
   src/kem.cpp)
 add_library(tier::crypto ALIAS tier_crypto)

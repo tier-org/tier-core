@@ -1,0 +1,61 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+struct sqlite3;
+
+namespace tier::node {
+
+inline constexpr std::size_t kMailIdLen = 16;
+using MailId = std::array<std::uint8_t, kMailIdLen>;
+
+// One queued sealed message awaiting delivery to a thin client.
+struct MailItem {
+  MailId id{};
+  std::vector<std::uint8_t> sealed;  // the E2E-sealed body, opaque to the node
+  std::int64_t ts = 0;               // enqueue time (unix seconds)
+};
+
+// Persistent per-recipient mailbox (SQLite): when a thin client (wallet or
+// messenger identity) is offline, sealed messages addressed to its public key
+// queue here and survive a tierd restart. The node never reads the sealed
+// bodies - they are end-to-end encrypted for the recipient; the mailbox only
+// stores and orders them. Move-only RAII, mirrors tier::cli::WalletStore.
+class MailboxStore {
+ public:
+  [[nodiscard]] static std::optional<MailboxStore> open(const std::string& path);
+
+  MailboxStore(const MailboxStore&) = delete;
+  MailboxStore& operator=(const MailboxStore&) = delete;
+  MailboxStore(MailboxStore&& o) noexcept;
+  MailboxStore& operator=(MailboxStore&& o) noexcept;
+  ~MailboxStore();
+
+  // Queue `sealed` for `recipient` (a 32-byte pubkey). Generates and returns a
+  // fresh random message id.
+  [[nodiscard]] MailId enqueue(std::span<const std::uint8_t> recipient,
+                               std::span<const std::uint8_t> sealed);
+
+  // Pending messages for `recipient` in FIFO (enqueue) order, up to `limit`.
+  [[nodiscard]] std::vector<MailItem> pending(
+      std::span<const std::uint8_t> recipient, int limit = 64) const;
+
+  // Remove one delivered message. Returns true if a row was removed.
+  [[nodiscard]] bool ack(std::span<const std::uint8_t> recipient,
+                         const MailId& id);
+
+  // How many messages are queued for `recipient`.
+  [[nodiscard]] std::size_t count(std::span<const std::uint8_t> recipient) const;
+
+ private:
+  explicit MailboxStore(sqlite3* db) : db_(db) {}
+  sqlite3* db_ = nullptr;
+};
+
+}  // namespace tier::node

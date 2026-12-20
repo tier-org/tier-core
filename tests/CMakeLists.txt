@@ -10,6 +10,121 @@ add_executable(test_crypto_primitives test_crypto_primitives.cpp)
 target_link_libraries(test_crypto_primitives PRIVATE tier::crypto tier::options)
 add_test(NAME crypto_primitives COMMAND test_crypto_primitives)
 
+add_executable(test_keystore test_keystore.cpp)
+target_link_libraries(test_keystore PRIVATE tier::keystore tier::crypto tier::options)
+add_test(NAME keystore COMMAND test_keystore)
+
+add_executable(test_gateway_protocol test_gateway_protocol.cpp)
+target_link_libraries(test_gateway_protocol PRIVATE tier::gateway tier::options)
+add_test(NAME gateway_protocol COMMAND test_gateway_protocol)
+
+add_executable(test_mailbox test_mailbox.cpp "${CMAKE_SOURCE_DIR}/apps/node/src/mailbox.cpp")
+target_include_directories(test_mailbox PRIVATE "${CMAKE_SOURCE_DIR}/apps/node/src")
+target_link_libraries(test_mailbox PRIVATE tier::crypto tier::sqlite tier::options)
+add_test(NAME mailbox COMMAND test_mailbox)
+
+add_executable(test_gateway_listener test_gateway_listener.cpp)
+target_link_libraries(test_gateway_listener PRIVATE tier::net tier::options)
+add_test(NAME gateway_listener COMMAND test_gateway_listener)
+
+add_executable(test_thin_relay test_thin_relay.cpp)
+target_link_libraries(test_thin_relay PRIVATE tier::net tier::crypto tier::options)
+add_test(NAME thin_relay COMMAND test_thin_relay)
+
+add_executable(test_gateway_server test_gateway_server.cpp
+  "${CMAKE_SOURCE_DIR}/apps/node/src/gateway_server.cpp"
+  "${CMAKE_SOURCE_DIR}/apps/node/src/mailbox.cpp")
+target_include_directories(test_gateway_server PRIVATE "${CMAKE_SOURCE_DIR}/apps/node/src")
+target_link_libraries(test_gateway_server PRIVATE tier::net tier::gateway tier::crypto tier::sqlite tier::options)
+add_test(NAME gateway_server COMMAND test_gateway_server)
+
+add_executable(test_ed25519_strict test_ed25519_strict.cpp)
+target_link_libraries(test_ed25519_strict PRIVATE tier::crypto tier::options)
+add_test(NAME ed25519_strict COMMAND test_ed25519_strict)
+
+add_executable(test_codec test_codec.cpp)
+target_link_libraries(test_codec PRIVATE tier::codec tier::crypto tier::options)
+add_test(NAME codec COMMAND test_codec)
+
+add_executable(test_ledger_quorum test_ledger_quorum.cpp)
+target_link_libraries(test_ledger_quorum PRIVATE tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME ledger_quorum COMMAND test_ledger_quorum)
+
+add_executable(test_ledger_store test_ledger_store.cpp)
+target_link_libraries(test_ledger_store PRIVATE tier::ledger tier::crypto tier::options)
+add_test(NAME ledger_store COMMAND test_ledger_store)
+
+add_executable(test_ledger_spend test_ledger_spend.cpp)
+target_link_libraries(test_ledger_spend PRIVATE tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME ledger_spend COMMAND test_ledger_spend)
+
+add_executable(test_ledger_lmdb test_ledger_lmdb.cpp)
+target_link_libraries(test_ledger_lmdb PRIVATE tier::ledger tier::crypto tier::options)
+add_test(NAME ledger_lmdb COMMAND test_ledger_lmdb)
+
+add_executable(test_ledger_integration test_ledger_integration.cpp)
+target_link_libraries(test_ledger_integration PRIVATE tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME ledger_integration COMMAND test_ledger_integration)
+
+add_executable(test_ledger_payment_wire test_ledger_payment_wire.cpp)
+target_link_libraries(test_ledger_payment_wire PRIVATE tier::ledger tier::codec tier::crypto tier::core tier::options)
+add_test(NAME ledger_payment_wire COMMAND test_ledger_payment_wire)
+
+add_executable(test_ledger_genesis test_ledger_genesis.cpp)
+target_link_libraries(test_ledger_genesis PRIVATE tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME ledger_genesis COMMAND test_ledger_genesis)
+
+add_executable(test_ledger_payment_client test_ledger_payment_client.cpp)
+target_link_libraries(test_ledger_payment_client PRIVATE tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME ledger_payment_client COMMAND test_ledger_payment_client)
+
+# Stateful module substrate (libs/state) M0: Module contract, registry, fold.
+add_executable(test_state_substrate test_state_substrate.cpp)
+target_link_libraries(test_state_substrate PRIVATE tier::state tier::codec tier::crypto tier::options)
+add_test(NAME state_substrate COMMAND test_state_substrate)
+
+# Foundation multisig module (libs/modules/multisig) M1.
+add_executable(test_multisig_module test_multisig_module.cpp)
+target_link_libraries(test_multisig_module PRIVATE tier::module_multisig tier::state tier::codec tier::crypto tier::options)
+add_test(NAME multisig_module COMMAND test_multisig_module)
+
+# Shard consensus (libs/consensus) M2: minimal PBFT over an in-memory network.
+add_executable(test_pbft test_pbft.cpp)
+target_link_libraries(test_pbft PRIVATE tier::consensus tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME pbft COMMAND test_pbft)
+
+# M3/M4 end to end: multisig module under a PBFT shard authorizing an MDA-coin
+# spend, accepted by the ledger's validate_transfer.
+add_executable(test_shard_multisig_e2e test_shard_multisig_e2e.cpp)
+target_link_libraries(test_shard_multisig_e2e PRIVATE tier::consensus tier::module_multisig tier::state tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME shard_multisig_e2e COMMAND test_shard_multisig_e2e)
+
+# Shard persistence/recovery (design section 4): durable committed log on
+# SQLite, snapshot + tail replay, identity binding, tamper detection. Links
+# sqlite directly to corrupt a row for the tamper case.
+add_executable(test_shard_persist test_shard_persist.cpp)
+target_link_libraries(test_shard_persist PRIVATE tier::consensus tier::state tier::ledger tier::codec tier::crypto tier::sqlite tier::options)
+add_test(NAME shard_persist COMMAND test_shard_persist)
+
+# Catch-up of a lagging replica (design section 6): fetch the committed tail from
+# a peer and re-verify every entry before folding it.
+add_executable(test_shard_catchup test_shard_catchup.cpp)
+target_link_libraries(test_shard_catchup PRIVATE tier::consensus tier::state tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME shard_catchup COMMAND test_shard_catchup)
+
+# The node's shard wiring (apps/node shard_service), compiled straight from the
+# node source and driven over an in-memory bus (no libs/net).
+add_executable(test_shard_service test_shard_service.cpp ${CMAKE_SOURCE_DIR}/apps/node/src/shard_service.cpp)
+target_link_libraries(test_shard_service PRIVATE tier::consensus tier::module_multisig tier::state tier::ledger tier::core tier::codec tier::crypto tier::options)
+add_test(NAME shard_service COMMAND test_shard_service)
+
+# tierctl wallet store (SQLite), compiled straight from the CLI source.
+add_executable(test_cli_wallet test_cli_wallet.cpp
+  "${CMAKE_SOURCE_DIR}/apps/cli/src/wallet_store.cpp")
+target_include_directories(test_cli_wallet PRIVATE "${CMAKE_SOURCE_DIR}/apps/cli/src")
+target_link_libraries(test_cli_wallet PRIVATE tier::sqlite tier::options)
+add_test(NAME cli_wallet COMMAND test_cli_wallet)
+
 add_executable(test_sealed test_sealed.cpp)
 target_link_libraries(test_sealed PRIVATE tier::msg tier::crypto tier::core tier::options)
 add_test(NAME sealed COMMAND test_sealed)

@@ -38,8 +38,6 @@ int main() {
         "two addresses per seed node");
   check(contains(seeds, "[2a0b:8c40:1::143]:7777"), "tier-01 IPv6 bracketed");
   check(contains(seeds, "66.220.12.143:7777"), "tier-01 IPv4 with port");
-  check(contains(seeds, "66.165.245.6:7777"), "tier-04 IPv4 with port");
-  check(contains(seeds, "[2604:4500:9:7::2]:7777"), "tier-04 IPv6 bracketed");
 
   // Bootstrap joins the network: B dials A purely from a seed address, with no
   // prior knowledge of A, and the two exchange membership.

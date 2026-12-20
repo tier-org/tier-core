@@ -15,6 +15,13 @@ target_include_directories(fuzz_frame PRIVATE
 target_compile_options(fuzz_frame PRIVATE -fsanitize=fuzzer)
 target_link_options(fuzz_frame PRIVATE -fsanitize=fuzzer)
 
+# Decoder of the canonical object codec (untrusted signed-object bytes). Asserts
+# the one-encoding invariant encode(decode(x)) == x on every accepted input.
+add_executable(fuzz_codec fuzz_codec.cpp)
+target_link_libraries(fuzz_codec PRIVATE tier::codec tier::crypto tier::options)
+target_compile_options(fuzz_codec PRIVATE -fsanitize=fuzzer)
+target_link_options(fuzz_codec PRIVATE -fsanitize=fuzzer)
+
 # Decoder of the membership control message (untrusted peer input).
 add_executable(fuzz_membership fuzz_membership.cpp)
 target_link_libraries(fuzz_membership PRIVATE tier::core tier::options)
@@ -68,3 +75,23 @@ add_executable(fuzz_app fuzz_app.cpp)
 target_link_libraries(fuzz_app PRIVATE tier::app tier::core tier::options)
 target_compile_options(fuzz_app PRIVATE -fsanitize=fuzzer)
 target_link_options(fuzz_app PRIVATE -fsanitize=fuzzer)
+
+# Decoders of the PBFT shard-ordering messages (untrusted committee-member input);
+# asserts the canonical round-trip on every accepted message.
+add_executable(fuzz_pbft fuzz_pbft.cpp)
+target_link_libraries(fuzz_pbft PRIVATE tier::consensus tier::codec tier::crypto tier::options)
+target_compile_options(fuzz_pbft PRIVATE -fsanitize=fuzzer)
+target_link_options(fuzz_pbft PRIVATE -fsanitize=fuzzer)
+
+# The shard catch-up sync decoders (a peer's request/response during recovery).
+add_executable(fuzz_shard_sync fuzz_shard_sync.cpp)
+target_link_libraries(fuzz_shard_sync PRIVATE tier::consensus tier::codec tier::crypto tier::options)
+target_compile_options(fuzz_shard_sync PRIVATE -fsanitize=fuzzer)
+target_link_options(fuzz_shard_sync PRIVATE -fsanitize=fuzzer)
+
+# The multisig module's request/state decoders (client- and consensus-supplied
+# bytes folded by apply()), plus its output-payload and state helpers.
+add_executable(fuzz_multisig fuzz_multisig.cpp)
+target_link_libraries(fuzz_multisig PRIVATE tier::module_multisig tier::state tier::codec tier::crypto tier::options)
+target_compile_options(fuzz_multisig PRIVATE -fsanitize=fuzzer)
+target_link_options(fuzz_multisig PRIVATE -fsanitize=fuzzer)

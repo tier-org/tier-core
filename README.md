@@ -20,7 +20,8 @@ are available.
 ## Get started
 
 For supported Ubuntu packages and update instructions, see
-[Install](docs/install.md). For configuring or understanding a node, start with
+[Install](docs/install.md). To build from source, see
+[Building and testing](docs/build.md). For configuring or understanding a node, start with
 [The Tier network](docs/network.md). To run a validator for the network, follow
 [Running an early validator](docs/validator.md).
 
@@ -45,6 +46,10 @@ ctest --test-dir build --output-on-failure
 
 The default build enables AddressSanitizer and UndefinedBehaviorSanitizer.
 Release package instructions and node configuration are in the linked guides.
+
+[Building and testing](docs/build.md) covers build options, release builds,
+running the CI gates and end-to-end tests in Docker, and building on machines
+with limited memory.
 
 ## License
 
