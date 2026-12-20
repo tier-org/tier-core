@@ -13,5 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && pip3 install --no-cache-dir "cmake>=3.25"
 
+# Toolchain only: `make run-*` mounts the source at /src and a persistent
+# build directory at /build, so rebuilding this image is rarely needed and
+# builds stay incremental across runs.
 WORKDIR /src
-COPY . .

@@ -4,11 +4,14 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-build=/tmp/tier-ci-unit
+build=${BUILD_DIR:-/tmp/tier-ci-unit}
+# Version 0.0.0 unless TIER_VERSION_OVERRIDE is set.
+version_arg=()
+[ -z "${TIER_VERSION_OVERRIDE:-}" ] || version_arg=(-DTIER_VERSION_OVERRIDE="$TIER_VERSION_OVERRIDE")
 artifacts=${ARTIFACTS:-/artifacts}
 
-configure() { cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug; }
-build_all() { cmake --build "$build" -j; }
+configure() { cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug "${version_arg[@]}"; }
+build_all() { cmake --build "$build" -j${JOBS:-}; }
 test_all() { ctest --test-dir "$build" --output-on-failure --output-junit "$artifacts/unit.xml"; }
 
 mkdir -p "$artifacts/logs"

@@ -5,7 +5,10 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-build=/tmp/tier-ci-fuzz
+build=${BUILD_DIR:-/tmp/tier-ci-fuzz}
+# Version 0.0.0 unless TIER_VERSION_OVERRIDE is set.
+version_arg=()
+[ -z "${TIER_VERSION_OVERRIDE:-}" ] || version_arg=(-DTIER_VERSION_OVERRIDE="$TIER_VERSION_OVERRIDE")
 artifacts=${ARTIFACTS:-/artifacts}
 targets="fuzz_frame fuzz_membership fuzz_control fuzz_semver fuzz_sealed fuzz_presence fuzz_user fuzz_holepunch fuzz_app"
 
@@ -22,9 +25,10 @@ configure() {
     -DTIER_WERROR=OFF \
     -DCMAKE_EXE_LINKER_FLAGS=-no-pie \
     -DCMAKE_C_COMPILER=clang \
-    -DCMAKE_CXX_COMPILER=clang++
+    -DCMAKE_CXX_COMPILER=clang++ \
+    "${version_arg[@]}"
 }
-build_all() { cmake --build "$build" -j --target $targets; }
+build_all() { cmake --build "$build" -j${JOBS:-} --target $targets; }
 
 mkdir -p "$artifacts/logs"
 if [ "${QUIET:-0}" = 1 ]; then
