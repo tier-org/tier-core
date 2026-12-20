@@ -1,38 +1,13 @@
 cmake_minimum_required(VERSION 3.25)
 
 # A release build gets its version from the release tag via
-# TIER_VERSION_OVERRIDE. Local builds derive a development version from the
-# nearest Git tag.
+# TIER_VERSION_OVERRIDE (.github/workflows/release.yml). Every other build -
+# local, dev, the CI gates - is 0.0.0: no dependence on Git tags or metadata.
 set(TIER_VERSION_OVERRIDE "" CACHE STRING "Explicit version to embed in Tier binaries")
 if(TIER_VERSION_OVERRIDE)
   set(_tier_version "${TIER_VERSION_OVERRIDE}")
-elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
-  execute_process(
-    COMMAND git describe --tags --match "v[0-9]*" --long --dirty
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    RESULT_VARIABLE _git_describe_result
-    OUTPUT_VARIABLE _git_describe
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET)
-  if(NOT _git_describe_result EQUAL 0)
-    message(FATAL_ERROR
-      "Cannot determine version: no reachable vX.Y.Z tag. "
-      "Pass -DTIER_VERSION_OVERRIDE=X.Y.Z")
-  endif()
-  if(_git_describe MATCHES "^v([0-9]+\\.[0-9]+\\.[0-9]+)-0-g[0-9a-f]+$")
-    set(_tier_version "${CMAKE_MATCH_1}")
-  elseif(_git_describe MATCHES "^v([0-9]+\\.[0-9]+\\.[0-9]+)-([0-9]+)-g([0-9a-f]+)(-dirty)?$")
-    set(_tier_version "${CMAKE_MATCH_1}-dev.${CMAKE_MATCH_2}+g${CMAKE_MATCH_3}")
-    if(CMAKE_MATCH_4)
-      string(APPEND _tier_version ".dirty")
-    endif()
-  else()
-    message(FATAL_ERROR "Cannot parse Git version description: '${_git_describe}'")
-  endif()
 else()
-  message(FATAL_ERROR
-    "Cannot determine version without Git metadata. "
-    "Pass -DTIER_VERSION_OVERRIDE=X.Y.Z")
+  set(_tier_version "0.0.0")
 endif()
 
 if(NOT _tier_version MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$")

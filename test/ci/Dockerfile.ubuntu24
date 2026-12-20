@@ -14,5 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+# Toolchain only: `make run-*` mounts the source at /src and a persistent
+# build directory at /build, so rebuilding this image is rarely needed and
+# builds stay incremental across runs.
 WORKDIR /src
-COPY . .

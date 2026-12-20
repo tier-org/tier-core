@@ -5,7 +5,10 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-build=/tmp/tier-ci-tidy
+build=${BUILD_DIR:-/tmp/tier-ci-tidy}
+# Version 0.0.0 unless TIER_VERSION_OVERRIDE is set.
+version_arg=()
+[ -z "${TIER_VERSION_OVERRIDE:-}" ] || version_arg=(-DTIER_VERSION_OVERRIDE="$TIER_VERSION_OVERRIDE")
 artifacts=${ARTIFACTS:-/artifacts}
 
 configure() {
@@ -14,7 +17,8 @@ configure() {
     -DTIER_SANITIZE=OFF \
     -DTIER_WERROR=OFF \
     -DCMAKE_C_COMPILER=clang \
-    -DCMAKE_CXX_COMPILER=clang++
+    -DCMAKE_CXX_COMPILER=clang++ \
+    "${version_arg[@]}"
 }
 build_all() { cmake --build "$build" -j${JOBS:-}; }
 check() {

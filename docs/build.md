@@ -61,9 +61,9 @@ In an existing clone, or after a pull that adds or moves a submodule:
 git submodule update --init --recursive
 ```
 
-The build version is derived from the nearest `vX.Y.Z` Git tag, so the clone
-needs its tags. A shallow clone or a source tree without `.git` fails at
-configure time; see [Troubleshooting](#troubleshooting).
+Builds report version `0.0.0`; only release builds carry a real version,
+passed as `TIER_VERSION_OVERRIDE` by the release workflow. Tags, `.git` and the
+clone depth do not matter for building.
 
 ## Building on the host
 
@@ -111,6 +111,18 @@ Each binary prints its embedded version with `--version`.
 
 ## Unit tests
 
+The everyday loop on the host: an incremental build under a memory cap, then
+the tests.
+
+```sh
+make build                     # scripts/dev_rebuild.sh: Debug + sanitizers in build/
+make unit                      # build, then ctest
+make unit ARGS='-R gateway'    # extra arguments go to ctest
+JOBS=2 MEM_MAX=3G make unit    # parallelism and memory cap (defaults 4 and 4G)
+```
+
+Or call ctest on an existing build directly:
+
 ```sh
 ctest --test-dir build --output-on-failure
 ```
@@ -150,40 +162,48 @@ unit tests and creates the `.deb`:
 
 ```sh
 docker build -f packaging/Dockerfile.build -t tier-build \
-  --build-arg TIER_VERSION_OVERRIDE="$(git describe --tags --abbrev=0 | sed 's/^v//')" .
+  --build-arg TIER_VERSION_OVERRIDE=X.Y.Z .
 mkdir -p out
 docker run --rm -v "$PWD/out:/out" tier-build sh -c 'cp /src/build/*.deb /out/'
 ```
 
-The Docker build context excludes `.git`, so the version has to be passed in
-as `TIER_VERSION_OVERRIDE`. `test/net/build.sh` shows how to derive the full
-development version (`X.Y.Z-dev.N+gHASH`) on the host.
+Builds report version `0.0.0` unless `TIER_VERSION_OVERRIDE` is given. The
+release workflow passes the version from the release tag; pass it yourself only
+when you build a package meant to carry a version.
 
 ## Running the CI gates in Docker
 
 The root `Makefile` reproduces the CI jobs in `.github/workflows/ci.yml` inside
-the same Ubuntu images the runners use. Nothing is built on the host, and the
-results do not depend on the host compiler.
+the same Ubuntu images the runners use, so the results do not depend on the
+host compiler.
 
 | Target            | CI job | What it does |
 |-------------------|--------|--------------|
 | `make run-unit`   | `test` | Ubuntu 22.04, Debug with sanitizers and `-Werror`, full `ctest` |
-| `make run-e2e`    | `e2e`  | Clean-room binaries, then the Docker mesh gates listed below |
+| `make run-e2e`    | `e2e`  | e2e binaries built in Ubuntu 22.04, then the Docker mesh gates listed below |
 | `make run-fuzz`   | `fuzz` | Clang with sanitizers, each libFuzzer target for 30 seconds |
 | `make run-tidy`   | `tidy` | Ubuntu 24.04, clang-tidy 18, every finding is an error |
 | `make run-tests`  | all    | All four gates in sequence, with a summary table at the end |
 | `make report`     | -      | Print the last `run-tests` summary again |
 | `make ci-images`  | -      | Rebuild the two runner images |
 
-The images are defined in `test/ci/Dockerfile.ubuntu22` and
-`test/ci/Dockerfile.ubuntu24`. They copy the source tree in at image build
-time, so every run starts from a clean checkout of your working tree (minus
-anything in `.dockerignore`). Logs, the JUnit report, the fuzz corpus and any
-crash artifacts go to `test/ci/artifacts/`.
+The images (`test/ci/Dockerfile.ubuntu22`, `test/ci/Dockerfile.ubuntu24`) hold
+only the toolchain. Each run mounts your working tree read-only at `/src` and a
+build directory `build-ci/<gate>/` from the host, so a second run rebuilds only
+what changed, exactly like a host build. `CLEAN=1` wipes the gate's build
+directory first, for a from-scratch run like CI's.
 
-These targets build with as many parallel jobs as the machine has cores and
-set no memory limit. On machines with little RAM, see
-[Low Memory Build](#low-memory-build).
+Output streams to the terminal and is also kept in `test/ci/artifacts/logs/`,
+next to the JUnit report, the fuzz corpus and any crash artifacts. Ctrl+C stops
+the current gate and the rest of `run-tests`.
+
+Without limits these targets build with as many parallel jobs as the machine
+has cores. On a small host set `JOBS` and `MEM_MAX`, see
+[Low Memory Build](#low-memory-build):
+
+```sh
+JOBS=2 MEM_MAX=4G make run-tests
+```
 
 ## End-to-end tests
 
@@ -203,8 +223,16 @@ Docker bridge with no route to the internet, uses a private network name
 | `e2e-payments.sh` | yes   | Spending genesis coins and rejecting double spends |
 | `e2e-wallet.sh`   | no    | `tierctl wallet`: delivery, multi-hop spend, offline recipient and resend |
 
-`make run-e2e` runs every script marked "In CI". Run any script directly to run
-it on its own:
+`make run-e2e` runs every script marked "In CI" with binaries from
+`build-ci/e2e/`. To run other scripts with those binaries, list them:
+
+```sh
+make run-e2e E2E_SCRIPTS=e2e-wallet.sh
+make run-e2e E2E_SCRIPTS="e2e-payments.sh e2e-wallet.sh"
+```
+
+Run any script directly to run it on its own (it then does its own clean-room
+build, see below):
 
 ```sh
 ./test/net/e2e.sh
@@ -216,9 +244,12 @@ the header comment of each script.
 
 ### Where the binaries come from
 
-The containers run Ubuntu 22.04. By default `test/net/build.sh` builds `tierd`
-and `tierctl` in the clean-room image (`packaging/Dockerfile.build`), so the
-binaries match that glibc.
+The containers run Ubuntu 22.04, so the binaries must be built against its
+glibc. `make run-e2e` builds them incrementally in the Ubuntu 22.04 CI image
+(`test/ci/build-e2e.sh`, flags as in CI) and passes them to every script. A
+script run on its own, without binaries passed in, makes `test/net/build.sh`
+build `tierd` and `tierctl` from scratch in the clean-room image
+(`packaging/Dockerfile.build`).
 
 To save the rebuild, pass binaries you have already built:
 
@@ -338,6 +369,29 @@ starting point. A build killed by the limit shows up as
 Building with `-DTIER_SANITIZE=OFF` lowers memory use further, at the cost of
 not catching memory errors in tests.
 
+### Limit the make run-* gates
+
+The CI gates build with as many jobs as the machine has cores, which is what
+the CI runners want but can exhaust memory on a small host. Two variables cap
+them; unset, the gates behave as in CI:
+
+- `JOBS` - build (and clang-tidy) parallelism, passed into every gate
+  container, the e2e binary build and the clean-room build.
+- `MEM_MAX` - hard memory cap (`docker run --memory`, swap disabled) for the
+  unit, fuzz and tidy containers and the e2e binary build. The same variable
+  caps the host build of `make build` / `make unit` (default 4G there).
+
+```sh
+JOBS=2 MEM_MAX=4G make run-tests
+JOBS=1 MEM_MAX=3G make run-unit
+```
+
+If a container hits `MEM_MAX`, the compiler is killed and the gate fails;
+lower `JOBS` first. The clean-room build of a
+directly run e2e script is a `docker build`, which `MEM_MAX` cannot cap; use
+`make run-e2e` instead. `DOCKER_RUN_FLAGS` passes any other flags to the gate
+containers.
+
 ### Hard memory cap in Docker
 
 Docker applies the same kind of limit per container with `-m` and
@@ -351,11 +405,9 @@ docker build -f test/ci/Dockerfile.ubuntu22 -t tier-ci-ubuntu22:latest .
 ```
 
 Then build with the source mounted read-only and the build directory on disk.
-Running as your own user keeps the output files owned by you. The container
-has no `.git`, so pass the version explicitly:
+Running as your own user keeps the output files owned by you:
 
 ```sh
-version="$(git describe --tags --abbrev=0 | sed 's/^v//')"
 mkdir -p build-docker
 
 docker run --rm -m 1g --memory-swap 1g \
@@ -364,7 +416,6 @@ docker run --rm -m 1g --memory-swap 1g \
   tier-ci-ubuntu22:latest sh -c "
     cmake -S /src -B /build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release -DTIER_SANITIZE=OFF -DTIER_WERROR=OFF \
-      -DTIER_VERSION_OVERRIDE=$version \
       -DCMAKE_EXE_LINKER_FLAGS='-static-libgcc -static-libstdc++' &&
     cmake --build /build -j1 --target tierd tierctl tier-agent"
 ```
@@ -390,51 +441,15 @@ docker run --rm -m 1g --memory-swap 1g \
   --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$PWD:/src:ro" -v "$PWD/build-docker-debug:/build" \
   tier-ci-ubuntu22:latest sh -c "
-    cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Debug \
-      -DTIER_VERSION_OVERRIDE=$version &&
+    cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Debug &&
     cmake --build /build -j1 &&
     ctest --test-dir /build -j1 --output-on-failure"
 ```
-
-## Developer scripts
-
-Wrappers in `scripts/` for day-to-day work. They cap memory and build
-parallelism, keep going past a failed suite or gate, and end with a summary
-table. Logs go to `test/ci/artifacts/logs/`.
-
-| Script | What it runs |
-|---|---|
-| `scripts/dev_rebuild.sh` | host build (Debug, sanitizers) under a memory cap |
-| `scripts/dev_test_unit.sh [ctest args]` | rebuild, then ctest on the host |
-| `scripts/dev_test_e2e.sh [gates]` | Docker e2e gates: `ci` (default), `all`, or names |
-| `scripts/dev_test_fuzz.sh` | the fuzz gate (`make run-fuzz`) with a container memory cap |
-| `scripts/dev_test_tidy.sh` | the clang-tidy gate (`make run-tidy`) with a container memory cap |
-| `scripts/dev_test.sh [suites]` | `unit e2e fuzz tidy` in sequence, one summary |
-
-e2e gate names: `mesh roles multi allroles agent payments` (the CI set) and
-`wallet` (not in CI). Examples:
-
-```sh
-scripts/dev_test_unit.sh -R 'gateway|tier'
-scripts/dev_test_e2e.sh payments wallet
-scripts/dev_test.sh unit tidy
-JOBS=2 MEM_MAX=3G scripts/dev_test.sh
-```
-
-All of them read `JOBS` (build parallelism, default 4) and `MEM_MAX` (memory
-cap, default 4G; `0` disables it). For the e2e gates the cap is `JOBS` only:
-`docker build` cannot be memory-limited under BuildKit. `dev_test_unit.sh` uses
-the host compiler; for the exact CI unit job (Ubuntu 22.04, GCC 11) run
-`make run-unit`.
 
 ## Troubleshooting
 
 **`vendor/<name> is empty; run git submodule update --init ...`**
 A submodule is not checked out. Run `git submodule update --init --recursive`.
-
-**`Cannot determine version: no reachable vX.Y.Z tag`**
-The clone has no tags (shallow clone, or tags not fetched). Run
-`git fetch --tags`, or configure with `-DTIER_VERSION_OVERRIDE=X.Y.Z`.
 
 **Build fails with a `-Werror=...` warning**
 The default build treats warnings as errors, and CI builds with the GCC from

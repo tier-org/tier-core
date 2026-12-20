@@ -29,10 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY . .
 
-# The build context excludes .git (see .dockerignore), so cmake cannot derive the
-# version from a Git tag here. The caller passes the version it computed on the
-# host (test/net/build.sh does this from `git describe`); an empty value makes
-# cmake fail with its usual "pass -DTIER_VERSION_OVERRIDE" hint, as before.
+# The release version (the release workflow passes it); empty builds 0.0.0.
 ARG TIER_VERSION_OVERRIDE=
 # Build parallelism. Empty (the default, as in CI) lets Ninja pick; set it on a
 # host with little RAM (scripts/dev_test_e2e.sh passes JOBS).
