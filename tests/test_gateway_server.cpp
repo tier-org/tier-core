@@ -122,15 +122,7 @@ bool handshake(tier::node::GatewayServer& gw, int fd,
   return res && std::holds_alternative<AuthOk>(*res);
 }
 
-void run() {
-  const auto dir = std::filesystem::temp_directory_path();
-  const std::string sock = (dir / "tier_gws_test.sock").string();
-  const std::string mbox = (dir / "tier_gws_test_mb.db").string();
-  std::filesystem::remove(sock);
-  std::filesystem::remove(mbox);
-  std::filesystem::remove(mbox + "-wal");
-  std::filesystem::remove(mbox + "-shm");
-
+void run(const std::string& sock, const std::string& mbox) {
   tier::node::GatewayServer gw(sock, mbox);
 
   const auto alice = tier::crypto::NodeIdentity::generate();
@@ -211,6 +203,43 @@ void run() {
     ::close(c);
   }
 
+  // Lookup: Alice publishes a record; Bob finds it, an unknown key is not found,
+  // and an unauthenticated connection is refused.
+  {
+    Register r;
+    r.record = {0x10, 0x20, 0x30};
+    send_msg(a, r);
+    for (int i = 0; i < 5; ++i) gw.poll();
+
+    send_msg(b, Lookup{alice_pk});
+    const auto got = recv_msg(gw, b);
+    check(got && std::holds_alternative<LookupResult>(*got),
+          "lookup answered with a result");
+    if (got && std::holds_alternative<LookupResult>(*got)) {
+      const auto& lr = std::get<LookupResult>(*got);
+      check(lr.found && lr.pubkey == alice_pk && lr.record == r.record,
+            "published record found verbatim");
+    }
+
+    Pubkey nobody{};
+    nobody.fill(0x5A);
+    send_msg(b, Lookup{nobody});
+    const auto miss = recv_msg(gw, b);
+    check(miss && std::holds_alternative<LookupResult>(*miss) &&
+              !std::get<LookupResult>(*miss).found,
+          "unknown pubkey not found");
+
+    const int anon = dial(sock);
+    check(anon >= 0, "anonymous client connected");
+    send_msg(anon, Lookup{alice_pk});
+    const auto refused = recv_msg(gw, anon);
+    check(refused && std::holds_alternative<Error>(*refused),
+          "lookup before auth refused");
+    ::close(anon);
+    check(gw.local_clients().size() == 1 && gw.local_clients()[0] == alice_pk,
+          "alice is a local client after Register");
+  }
+
   // Submit with no injected proxy -> an error result, not a crash.
   {
     SubmitTransfer st;
@@ -227,7 +256,47 @@ void run() {
   ::close(a);
   ::close(b);
   for (int i = 0; i < 5; ++i) gw.poll();
+}
 
+// A restarted server still knows clients that registered before the restart,
+// and still answers Lookup for them (records live in the mailbox).
+void run_restart(const std::string& sock, const std::string& mbox) {
+  const auto alice = tier::crypto::NodeIdentity::generate();
+  const auto bob = tier::crypto::NodeIdentity::generate();
+  Pubkey alice_pk{};
+  std::copy(alice.public_key().begin(), alice.public_key().end(),
+            alice_pk.begin());
+  const std::vector<Byte> record = {0x42, 0x43};
+  {
+    tier::node::GatewayServer gw(sock, mbox);
+    const int a = dial(sock);
+    check(handshake(gw, a, alice, false), "alice authenticated (pre-restart)");
+    Register r;
+    r.record = record;
+    send_msg(a, r);
+    for (int i = 0; i < 5; ++i) gw.poll();
+    ::close(a);
+    for (int i = 0; i < 5; ++i) gw.poll();
+  }
+  std::filesystem::remove(sock);
+  {
+    tier::node::GatewayServer gw(sock, mbox);
+    check(gw.local_clients().size() == 1 && gw.local_clients()[0] == alice_pk,
+          "registered client restored after restart");
+    const int b = dial(sock);
+    check(handshake(gw, b, bob, false), "bob authenticated (post-restart)");
+    send_msg(b, Lookup{alice_pk});
+    const auto got = recv_msg(gw, b);
+    check(got && std::holds_alternative<LookupResult>(*got) &&
+              std::get<LookupResult>(*got).found &&
+              std::get<LookupResult>(*got).record == record,
+          "record of an offline client found after restart");
+    ::close(b);
+    for (int i = 0; i < 5; ++i) gw.poll();
+  }
+}
+
+void cleanup(const std::string& sock, const std::string& mbox) {
   std::filesystem::remove(sock);
   std::filesystem::remove(mbox);
   std::filesystem::remove(mbox + "-wal");
@@ -237,7 +306,14 @@ void run() {
 }  // namespace
 
 int main() {
-  run();
+  const auto dir = std::filesystem::temp_directory_path();
+  const std::string sock = (dir / "tier_gws_test.sock").string();
+  const std::string mbox = (dir / "tier_gws_test_mb.db").string();
+  cleanup(sock, mbox);
+  run(sock, mbox);
+  cleanup(sock, mbox);
+  run_restart(sock, mbox);
+  cleanup(sock, mbox);
   if (g_failures == 0) {
     std::puts("gateway_server: all checks passed");
   }

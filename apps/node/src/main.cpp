@@ -1322,6 +1322,13 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   try {
     gateway.emplace(client_sock, mailbox_path, tier::node::GatewayServer::SubmitFn{},
                     std::move(on_register), std::move(forward));
+    // Clients that registered before a restart (their records survive in the
+    // mailbox) are still relayed for here: restore the routing for each.
+    for (const auto& pk : gateway->local_clients()) {
+      const auto d = routing_id(pk);
+      (*client_routing)[d] = pk;
+      node.add_local_client(d);
+    }
     // Egress: a sealed blob relayed in for one of our clients -> hand it to the
     // gateway (queue + deliver if attached). The node never opened it.
     node.on_relay_for_local_client(

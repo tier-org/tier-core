@@ -63,6 +63,14 @@ std::vector<Byte> encode(const Message& m) {
           e.u16(msg.code);
           e.bytes_u16(ByteSpan(reinterpret_cast<const Byte*>(msg.message.data()),
                                msg.message.size()));
+        } else if constexpr (std::is_same_v<T, Lookup>) {
+          put_type(e, MsgType::kLookup);
+          e.fixed(msg.pubkey);
+        } else if constexpr (std::is_same_v<T, LookupResult>) {
+          put_type(e, MsgType::kLookupResult);
+          e.fixed(msg.pubkey);
+          e.boolean(msg.found);
+          e.bytes_u32(msg.record);
         }
       },
       m);
@@ -150,6 +158,20 @@ std::optional<Message> decode(ByteSpan input) {
         const auto msg = d.bytes_u16(kMaxBlob);
         e.message.assign(msg.begin(), msg.end());
         out = e;
+        break;
+      }
+      case MsgType::kLookup: {
+        Lookup l;
+        l.pubkey = d.fixed<32>();
+        out = l;
+        break;
+      }
+      case MsgType::kLookupResult: {
+        LookupResult r;
+        r.pubkey = d.fixed<32>();
+        r.found = d.boolean();
+        r.record = d.bytes_u32(kMaxBlob);
+        out = r;
         break;
       }
       default:

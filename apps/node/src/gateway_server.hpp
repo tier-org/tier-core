@@ -56,11 +56,17 @@ class GatewayServer {
                                        const gateway::Pubkey& sender,
                                        std::span<const Byte>)>;
 
+  // Resolve a client that never registered on THIS node (its record lives in
+  // the network directory). nullopt when unknown. Empty while directory publish
+  // is not wired; then Lookup answers only for clients registered here.
+  using LookupFn = std::function<std::optional<std::vector<Byte>>(
+      const gateway::Pubkey&)>;
+
   // Binds the client socket and opens the mailbox. Throws std::runtime_error if
   // either fails, so the daemon can decide to run without the gateway.
   GatewayServer(const std::string& socket_path, const std::string& mailbox_path,
                 SubmitFn submit = {}, RegisterFn on_register = {},
-                ForwardFn forward = {});
+                ForwardFn forward = {}, LookupFn lookup = {});
 
   // Egress entry: a sealed blob arrived from the network for a client of this
   // node. Queue it and deliver now if that client is attached and subscribed.
@@ -78,6 +84,13 @@ class GatewayServer {
 
   [[nodiscard]] std::size_t session_count() const { return sessions_.size(); }
 
+  // Clients that registered on this node, including those restored from the
+  // mailbox at startup, so the daemon can re-announce them to the network
+  // (add_local_client) after a restart.
+  [[nodiscard]] std::vector<gateway::Pubkey> local_clients() const {
+    return {local_registered_.begin(), local_registered_.end()};
+  }
+
  private:
   struct Session {
     gateway::Pubkey pubkey{};
@@ -89,7 +102,8 @@ class GatewayServer {
   // Delegated-to by the public constructor: opens the mailbox (throwing on
   // failure) before binding anything, so mailbox_ is a value, never empty.
   GatewayServer(const std::string& socket_path, MailboxStore&& mailbox,
-                SubmitFn submit, RegisterFn on_register, ForwardFn forward);
+                SubmitFn submit, RegisterFn on_register, ForwardFn forward,
+                LookupFn lookup);
   [[nodiscard]] static MailboxStore open_mailbox_or_throw(
       const std::string& mailbox_path);
 
@@ -107,6 +121,7 @@ class GatewayServer {
   SubmitFn submit_;
   RegisterFn on_register_;
   ForwardFn forward_;
+  LookupFn lookup_;
   std::map<ConnId, Session> sessions_;
   std::map<gateway::Pubkey, ConnId> online_;  // authed pubkey -> its connection
   std::set<gateway::Pubkey> local_registered_;  // clients that registered here

@@ -74,6 +74,14 @@ void run() {
     // ack with a wrong recipient does not remove B's message via A.
     check(!mb->ack(a, mb->pending(b)[0].id), "cross-recipient ack is false");
     check(mb->count(b) == 1, "B still has its message");
+
+    // Published client records: absent until put, replaced on a second put.
+    check(!mb->get_record(a).has_value(), "no record before put");
+    check(mb->put_record(a, blob({7, 7})), "put record A");
+    check(mb->put_record(a, blob({8, 8, 8})), "replace record A");
+    const auto rec = mb->get_record(a);
+    check(rec.has_value() && *rec == blob({8, 8, 8}), "record A replaced");
+    check(!mb->get_record(b).has_value(), "B has no record");
   }
 
   // Reopen: the remaining messages persisted.
@@ -83,6 +91,11 @@ void run() {
     if (mb) {
       check(mb->count(a) == 1, "A persisted across reopen");
       check(mb->count(b) == 1, "B persisted across reopen");
+      const auto rec = mb->get_record(a);
+      check(rec.has_value() && *rec == blob({8, 8, 8}),
+            "record A persisted across reopen");
+      const auto keys = mb->record_pubkeys();
+      check(keys.size() == 1 && keys[0] == a, "record_pubkeys lists A only");
     }
   }
 

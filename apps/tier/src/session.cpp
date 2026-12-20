@@ -1,0 +1,286 @@
+#include "session.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <stdexcept>
+#include <utility>
+#include <variant>
+
+#include "tier/crypto/hash.hpp"
+#include "tier/crypto/primitives.hpp"
+#include "tier/crypto/random.hpp"
+
+namespace tier::client {
+namespace {
+
+tier::core::PeerId id_of(const Ed25519PublicKey& pub) {
+  const auto d = tier::crypto::sha256(tier::crypto::ByteSpan(pub.data(), pub.size()));
+  tier::core::PeerId id{};
+  std::copy(d.begin(), d.end(), id.begin());
+  return id;
+}
+
+gateway::Pubkey as_gateway_key(const Ed25519PublicKey& pub) {
+  gateway::Pubkey k{};
+  std::copy(pub.begin(), pub.end(), k.begin());
+  return k;
+}
+
+int remaining_ms(std::chrono::steady_clock::time_point deadline) {
+  const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now())
+                        .count();
+  return left > 0 ? static_cast<int>(left) : 0;
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> wrap_envelope(const Ed25519PublicKey& sender,
+                                        tier::crypto::ByteSpan sealed) {
+  std::vector<std::uint8_t> out;
+  out.reserve(1 + sender.size() + sealed.size());
+  out.push_back(kEnvelopeVersion);
+  out.insert(out.end(), sender.begin(), sender.end());
+  out.insert(out.end(), sealed.begin(), sealed.end());
+  return out;
+}
+
+std::optional<Envelope> unwrap_envelope(tier::crypto::ByteSpan blob) {
+  Envelope e;
+  if (blob.size() <= 1 + e.sender.size() || blob[0] != kEnvelopeVersion) {
+    return std::nullopt;
+  }
+  std::copy(blob.begin() + 1, blob.begin() + 1 + static_cast<long>(e.sender.size()),
+            e.sender.begin());
+  e.sealed.assign(blob.begin() + 1 + static_cast<long>(e.sender.size()),
+                  blob.end());
+  return e;
+}
+
+Session::Session(const std::string& socket_path,
+                 const tier::crypto::NodeIdentity& self, std::string network,
+                 int timeout_ms)
+    : self_(self), network_(std::move(network)), timeout_ms_(timeout_ms) {
+  std::string err;
+  if (!client_.connect(socket_path, err) ||
+      !client_.authenticate(self_, timeout_ms_, err)) {
+    throw std::runtime_error(err);
+  }
+  gateway::Register reg;
+  reg.record = tier::msg::make_enc_keys_announce(self_, network_);
+  if (!client_.send(reg) || !sync()) {
+    throw std::runtime_error("tierd did not accept our registration");
+  }
+}
+
+template <class T>
+std::optional<T> Session::await(int timeout_ms) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  for (;;) {
+    auto m = client_.recv(remaining_ms(deadline));
+    if (!m) {
+      if (client_.closed() || remaining_ms(deadline) == 0) {
+        return std::nullopt;
+      }
+      continue;  // a frame that did not decode; keep waiting
+    }
+    if (auto* t = std::get_if<T>(&*m)) {
+      return std::move(*t);
+    }
+    if (auto* d = std::get_if<gateway::Deliver>(&*m)) {
+      backlog_.push_back(std::move(*d));
+    } else if (auto* e = std::get_if<gateway::Error>(&*m)) {
+      last_error_ = std::move(*e);
+    }
+  }
+}
+
+bool Session::sync() {
+  // Lookup of our own key: tierd handles a connection's frames in order, so
+  // its answer means everything sent before it was processed (and any Error it
+  // produced has arrived first).
+  const auto me = as_gateway_key(self_.public_key());
+  if (!client_.send(gateway::Lookup{me})) {
+    return false;
+  }
+  while (auto r = await<gateway::LookupResult>(timeout_ms_)) {
+    if (r->pubkey == me) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<tier::msg::PeerEncKeys> Session::lookup(
+    const Ed25519PublicKey& peer) {
+  const auto want = as_gateway_key(peer);
+  if (!client_.send(gateway::Lookup{want})) {
+    return std::nullopt;
+  }
+  while (auto r = await<gateway::LookupResult>(timeout_ms_)) {
+    if (r->pubkey != want) {
+      continue;  // a late answer to an earlier lookup
+    }
+    if (!r->found) {
+      return std::nullopt;
+    }
+    return tier::msg::open_enc_keys_announce(
+        network_, peer,
+        tier::crypto::ByteSpan(r->record.data(), r->record.size()));
+  }
+  return std::nullopt;
+}
+
+Session::SendStatus Session::send(const Ed25519PublicKey& peer,
+                                  tier::msg::Suite suite,
+                                  const tier::app::AppFrame& frame) {
+  const auto keys = lookup(peer);
+  if (!keys) {
+    return client_.closed() ? SendStatus::failed
+                            : SendStatus::unknown_recipient;
+  }
+  const auto plaintext = tier::app::encode_app_frame(frame);
+  if (plaintext.size() > tier::msg::kMaxSealedPlaintext) {
+    return SendStatus::failed;
+  }
+  std::vector<std::uint8_t> sealed;
+  try {
+    sealed = tier::msg::seal(
+        self_, network_, suite, tier::msg::Recipient{id_of(peer), *keys},
+        tier::crypto::ByteSpan(plaintext.data(), plaintext.size()));
+  } catch (const std::exception&) {
+    return SendStatus::failed;
+  }
+  gateway::SendSealed ss;
+  ss.recipient = as_gateway_key(peer);
+  ss.sealed = wrap_envelope(self_.public_key(),
+                            tier::crypto::ByteSpan(sealed.data(), sealed.size()));
+  last_error_.reset();
+  if (!client_.send(ss) || !sync()) {
+    return SendStatus::failed;
+  }
+  return last_error_ ? SendStatus::no_route : SendStatus::sent;
+}
+
+bool Session::subscribe() { return client_.send(gateway::Subscribe{}); }
+
+bool Session::ack(const gateway::MsgId& mail_id) {
+  return client_.send(gateway::Ack{mail_id});
+}
+
+std::optional<Session::Incoming> Session::next(int timeout_ms) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  for (;;) {
+    gateway::Deliver d;
+    if (!backlog_.empty()) {
+      d = std::move(backlog_.front());
+      backlog_.pop_front();
+    } else {
+      auto m = client_.recv(remaining_ms(deadline));
+      if (!m) {
+        if (client_.closed() || remaining_ms(deadline) == 0) {
+          return std::nullopt;
+        }
+        continue;
+      }
+      if (auto* e = std::get_if<gateway::Error>(&*m)) {
+        last_error_ = std::move(*e);
+        continue;
+      }
+      auto* dp = std::get_if<gateway::Deliver>(&*m);
+      if (dp == nullptr) {
+        continue;
+      }
+      d = std::move(*dp);
+    }
+
+    if (auto in = open_delivery(d)) {
+      return in;
+    }
+    // Nobody can ever read it: drop it from the queue instead of having it
+    // redelivered forever.
+    (void)ack(d.id);
+    ++dropped_;
+  }
+}
+
+std::optional<Session::Incoming> Session::open_delivery(
+    const gateway::Deliver& d) const {
+  const auto env =
+      unwrap_envelope(tier::crypto::ByteSpan(d.sealed.data(), d.sealed.size()));
+  if (!env) {
+    return std::nullopt;
+  }
+  auto opened = tier::msg::open(
+      self_, network_, env->sender,
+      tier::crypto::ByteSpan(env->sealed.data(), env->sealed.size()));
+  if (!opened) {
+    return std::nullopt;
+  }
+  auto frame = tier::app::decode_app_frame(opened->plaintext);
+  if (!frame) {
+    return std::nullopt;
+  }
+  Incoming in;
+  in.mail_id = d.id;
+  in.sender = env->sender;
+  in.suite = opened->suite;
+  in.frame = std::move(*frame);
+  return in;
+}
+
+bool Session::send_receipt(const Incoming& in) {
+  if (!in.frame.wants_receipt()) {
+    return true;
+  }
+  tier::app::AppFrame r;
+  r.type = tier::app::AppType::delivery_receipt;
+  r.flags = 0;
+  r.msg_id = new_msg_id();
+  r.payload.assign(in.frame.msg_id.begin(), in.frame.msg_id.end());
+  return send(in.sender, in.suite, r) == SendStatus::sent;
+}
+
+std::string to_hex(tier::crypto::ByteSpan bytes) {
+  static constexpr char kDigits[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes.size() * 2);
+  for (const auto b : bytes) {
+    out.push_back(kDigits[(b >> 4) & 0x0F]);
+    out.push_back(kDigits[b & 0x0F]);
+  }
+  return out;
+}
+
+std::optional<Ed25519PublicKey> parse_pubkey_hex(const std::string& hex) {
+  Ed25519PublicKey out{};
+  if (hex.size() != out.size() * 2) {
+    return std::nullopt;
+  }
+  const auto nib = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    const int hi = nib(hex[2 * i]);
+    const int lo = nib(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0) {
+      return std::nullopt;
+    }
+    out[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+  }
+  return out;
+}
+
+std::array<std::uint8_t, tier::app::kMsgIdLen> new_msg_id() {
+  std::array<std::uint8_t, tier::app::kMsgIdLen> id{};
+  tier::crypto::random_bytes(id);
+  return id;
+}
+
+}  // namespace tier::client

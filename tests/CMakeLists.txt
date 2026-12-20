@@ -38,6 +38,17 @@ target_include_directories(test_gateway_server PRIVATE "${CMAKE_SOURCE_DIR}/apps
 target_link_libraries(test_gateway_server PRIVATE tier::net tier::gateway tier::crypto tier::sqlite tier::options)
 add_test(NAME gateway_server COMMAND test_gateway_server)
 
+# apps/tier client core against an in-process gateway: keyring encrypt/unlock,
+# envelope wrap/unwrap, and two clients exchanging a sealed message and its
+# receipt through tierd's gateway without the node ever opening it.
+add_executable(test_tier_client test_tier_client.cpp
+  "${CMAKE_SOURCE_DIR}/apps/node/src/gateway_server.cpp"
+  "${CMAKE_SOURCE_DIR}/apps/node/src/mailbox.cpp")
+target_include_directories(test_tier_client PRIVATE "${CMAKE_SOURCE_DIR}/apps/node/src")
+target_link_libraries(test_tier_client PRIVATE tier::client_core tier::net
+  tier::gateway tier::crypto tier::sqlite tier::options Threads::Threads)
+add_test(NAME tier_client COMMAND test_tier_client)
+
 add_executable(test_ed25519_strict test_ed25519_strict.cpp)
 target_link_libraries(test_ed25519_strict PRIVATE tier::crypto tier::options)
 add_test(NAME ed25519_strict COMMAND test_ed25519_strict)
@@ -334,7 +345,7 @@ endif()
 
 # Every Tier application binary reports the version baked at configure time.
 foreach(_version_target IN ITEMS
-    tierd tierctl tier-agent tier-messenger tier-vanity)
+    tierd tierctl tier-agent tier-messenger tier-vanity tier)
   if(TARGET ${_version_target})
     add_test(NAME "${_version_target}_version"
       COMMAND "${CMAKE_COMMAND}"
