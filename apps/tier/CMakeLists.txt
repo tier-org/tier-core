@@ -12,7 +12,8 @@ add_library(tier::client_core ALIAS tier_client_core)
 target_include_directories(tier_client_core PUBLIC src)
 target_link_libraries(tier_client_core
   PUBLIC tier::gateway tier::keystore tier::msg tier::app tier::ledger
-         tier::codec tier::wallet_store tier::crypto tier::core tier::options)
+         tier::codec tier::wallet_store tier::module_multisig tier::crypto
+         tier::core tier::options)
 
 add_executable(tier src/main.cpp)
 target_link_libraries(tier PRIVATE tier::client_core tier::options)

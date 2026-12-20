@@ -12,6 +12,7 @@
 #include <cstring>
 #include <ctime>
 #include <map>
+#include <set>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -25,7 +26,10 @@
 #include "session.hpp"
 #include "tier/app/registry.hpp"
 #include "tier/core/version.hpp"
+#include "tier/crypto/random.hpp"
+#include "tier/codec/coin.hpp"
 #include "tier/ledger/payment_wire.hpp"
+#include "tier/modules/multisig/multisig.hpp"
 #include "wallet.hpp"
 
 namespace {
@@ -51,6 +55,10 @@ int usage() {
       "  wallet receive <label> [--follow] [--wait <seconds>]\n"
       "                             take in payments addressed to this identity\n"
       "  wallet resend <label>      re-deliver parcels that did not reach tierd\n"
+      "  wallet multisig create <label> --threshold <n> --member <id|pubkey>...\n"
+      "                             define a multisig (offline; no genesis needed)\n"
+      "                             and print its genesis modules[] entry\n"
+      "  wallet multisig ls         list known multisig instances\n"
       "\n"
       "State lives in $TIER_HOME (default ~/.tier). tierd is reached at\n"
       "$TIER_CLIENT_SOCK (default /run/tierd/client.sock); the network name\n"
@@ -676,6 +684,136 @@ int cmd_wallet_resend(const Keyring& ring, const std::vector<std::string>& args)
   return failed == 0 ? 0 : 1;
 }
 
+// The wallet DB for this network, opened WITHOUT the genesis binding: defining
+// a multisig happens before the genesis that declares it exists. The binding
+// is recorded later, the first time a command opens the wallet with genesis.
+std::optional<tier::cli::WalletStore> unbound_wallet_store() {
+  const std::string home = tier::client::tier_home();
+  if (!tier::client::ensure_private_dir(home + "/wallet")) {
+    std::fprintf(stderr, "tier: cannot create %s/wallet\n", home.c_str());
+    return std::nullopt;
+  }
+  const std::string path =
+      tier::client::wallet_db_path(home, tier::client::network_name());
+  auto store = tier::cli::WalletStore::open(path);
+  if (!store) {
+    std::fprintf(stderr, "tier: cannot open wallet %s\n", path.c_str());
+  }
+  return store;
+}
+
+int cmd_wallet_multisig(const Keyring& ring, const std::vector<std::string>& args) {
+  namespace ms = tier::modules::multisig;
+  // wallet multisig ls
+  if (args.size() == 3 && args[2] == "ls") {
+    auto store = unbound_wallet_store();
+    if (!store) {
+      return 1;
+    }
+    const auto all = store->multisigs();
+    std::printf("%zu multisig(s)\n", all.size());
+    for (const auto& m : all) {
+      std::printf("  %s  mda=%s  %u-of-%zu\n", m.label.c_str(), m.mda.c_str(),
+                  static_cast<unsigned>(m.threshold), m.members.size());
+    }
+    return 0;
+  }
+  // wallet multisig create <label> --threshold <n> --member <x> [--member <y>...]
+  if (args.size() < 7 || args[2] != "create") {
+    return usage();
+  }
+  const std::string& label = args[3];
+  if (!Keyring::valid_label(label)) {
+    std::fputs("tier: multisig label must be 1-32 chars of a-z, 0-9, '_' or '-'\n",
+               stderr);
+    return 2;
+  }
+  std::uint64_t threshold = 0;
+  std::vector<std::string> members;
+  std::set<std::string> seen;
+  for (std::size_t i = 4; i < args.size(); i += 2) {
+    if (i + 1 >= args.size()) {
+      return usage();
+    }
+    const std::string& v = args[i + 1];
+    if (args[i] == "--threshold") {
+      const auto t = parse_u64(v);
+      if (!t) {
+        return usage();
+      }
+      threshold = *t;
+    } else if (args[i] == "--member") {
+      std::optional<tier::crypto::Ed25519PublicKey> pk =
+          tier::client::parse_pubkey_hex(v);
+      if (!pk) {
+        if (const auto e = ring.find(v)) {
+          pk = e->pubkey;
+        }
+      }
+      if (!pk) {
+        std::fprintf(stderr,
+                     "tier: member '%s' is neither a 64-hex public key nor a "
+                     "wallet identity\n",
+                     v.c_str());
+        return 2;
+      }
+      const std::string h = hex(*pk);
+      if (!seen.insert(h).second) {
+        std::fprintf(stderr, "tier: member %s listed twice\n", h.c_str());
+        return 2;
+      }
+      members.push_back(h);
+    } else {
+      return usage();
+    }
+  }
+  if (members.empty() || members.size() > ms::kMaxMembers || threshold == 0 ||
+      threshold > members.size()) {
+    std::fputs("tier: need 1..64 --member and --threshold in 1..members\n",
+               stderr);
+    return 2;
+  }
+  auto store = unbound_wallet_store();
+  if (!store) {
+    return 1;
+  }
+  if (store->multisig(label)) {
+    std::fprintf(stderr, "tier: multisig '%s' already exists\n", label.c_str());
+    return 2;
+  }
+  std::array<std::uint8_t, 32> salt{};
+  tier::crypto::random_bytes(salt);
+  const auto mda = tier::codec::compute_module_address(
+      ms::kType, tier::crypto::ByteSpan(salt.data(), salt.size()));
+
+  tier::cli::WalletMultisig inst;
+  inst.label = label;
+  inst.salt = tier::client::to_hex(salt);
+  inst.threshold = static_cast<std::uint16_t>(threshold);
+  inst.members = members;
+  inst.mda = tier::client::to_hex(mda);
+  if (!store->add_multisig(inst)) {
+    std::fputs("tier: could not record the multisig\n", stderr);
+    return 1;
+  }
+  std::printf("multisig '%s' created\n", label.c_str());
+  std::printf("  MDA (owner id): %s\n", inst.mda.c_str());
+  std::printf("  threshold: %u of %zu\n", static_cast<unsigned>(threshold),
+              members.size());
+  std::printf("\n  genesis modules[] entry:\n");
+  std::printf("    { \"type\": %u, \"salt\": \"%s\", \"threshold\": %u,\n",
+              static_cast<unsigned>(ms::kType), inst.salt.c_str(),
+              static_cast<unsigned>(threshold));
+  std::printf("      \"members\": [");
+  for (std::size_t i = 0; i < members.size(); ++i) {
+    std::printf("%s\"%s\"", i == 0 ? "" : ", ", members[i].c_str());
+  }
+  std::printf("] }\n");
+  std::printf("  a coin owned by it: { \"module\": <index>, \"asset\": 0, "
+              "\"amount\": <n> }\n");
+  return 0;
+}
+
 int cmd_wallet(const std::vector<std::string>& args) {
   const Keyring wring(
       tier::client::wallet_keystore_dir(tier::client::tier_home()));
@@ -693,6 +831,9 @@ int cmd_wallet(const std::vector<std::string>& args) {
   }
   if (args[1] == "resend") {
     return cmd_wallet_resend(wring, args);
+  }
+  if (args[1] == "multisig") {
+    return cmd_wallet_multisig(wring, args);
   }
   return usage();
 }
