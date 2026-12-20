@@ -14,6 +14,10 @@
 CI_IMAGE_22 ?= tier-ci-ubuntu22:latest
 CI_IMAGE_24 ?= tier-ci-ubuntu24:latest
 FUZZ_ARTIFACTS ?= test/ci/artifacts
+# Extra `docker run` flags for the gate containers, e.g. a memory cap
+# (scripts/dev_test_*.sh set --memory). JOBS, if set in the environment, is
+# passed in and caps build parallelism; unset (CI) means unbounded as before.
+DOCKER_RUN_FLAGS ?=
 
 E2E_SCRIPTS := e2e.sh e2e-roles.sh e2e-multi.sh e2e-mesh.sh e2e-agent.sh e2e-payments.sh
 
@@ -50,7 +54,7 @@ run-tests:
 # CI job "test": Debug with the project defaults (sanitizers on, Werror on).
 run-unit: ci-image-22
 	mkdir -p $(FUZZ_ARTIFACTS)
-	docker run --rm -e QUIET -v "$(abspath $(FUZZ_ARTIFACTS)):/artifacts" \
+	docker run --rm -e QUIET -e JOBS $(DOCKER_RUN_FLAGS) -v "$(abspath $(FUZZ_ARTIFACTS)):/artifacts" \
 		$(CI_IMAGE_22) bash test/ci/run-unit.sh
 
 # CI job "e2e": every mesh gate. Do NOT pass host-built binaries here: CI builds
@@ -65,13 +69,13 @@ run-e2e:
 # timeout/crash artifacts land in $(FUZZ_ARTIFACTS) for post-mortem analysis.
 run-fuzz: ci-image-22
 	mkdir -p $(FUZZ_ARTIFACTS)
-	docker run --rm -e QUIET -v "$(abspath $(FUZZ_ARTIFACTS)):/artifacts" \
+	docker run --rm -e QUIET -e JOBS $(DOCKER_RUN_FLAGS) -v "$(abspath $(FUZZ_ARTIFACTS)):/artifacts" \
 		$(CI_IMAGE_22) bash test/ci/run-fuzz.sh
 
 # CI job "tidy": Clang build for a complete compile database, then clang-tidy 18.
 run-tidy: ci-image-24
 	mkdir -p $(FUZZ_ARTIFACTS)
-	docker run --rm -e QUIET -v "$(abspath $(FUZZ_ARTIFACTS)):/artifacts" \
+	docker run --rm -e QUIET -e JOBS $(DOCKER_RUN_FLAGS) -v "$(abspath $(FUZZ_ARTIFACTS)):/artifacts" \
 		$(CI_IMAGE_24) bash test/ci/run-tidy.sh
 
 # Reprint the last report without rerunning anything.

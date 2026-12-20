@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include "admin_transport.hpp"
 #include "node_client.hpp"
 #include "store.hpp"
 #include "tier/core/version.hpp"
@@ -149,5 +150,6 @@ int main(int argc, char** argv) {
     account = users[static_cast<std::size_t>(choice)];
   }
 
-  return tier::messenger::run_ui(client, store, account);
+  tier::messenger::AdminTransport transport(client);
+  return tier::messenger::run_ui(transport, store, account);
 }

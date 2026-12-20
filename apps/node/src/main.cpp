@@ -685,6 +685,14 @@ void register_payment_hooks(const tier::node::Config& config,
       module_authority != nullptr ? ", module authority wired" : "");
 }
 
+// The address of an optional's value, or nullptr. A function of its own so the
+// check and the access sit together where clang-tidy's optional-access
+// analysis can see them (inline in run_node it loses track).
+template <typename T>
+T* ptr_or_null(std::optional<T>& o) {
+  return o.has_value() ? &*o : nullptr;
+}
+
 // The stateful-module shard a validator keeps live: the foundation multisig
 // instance under committee 0. The Node shard hook and the poll loop drive it, so
 // it must outlive the loop.
@@ -1423,12 +1431,11 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   // Plain pointers for the optional listeners, resolved once: the loop below
   // is long enough that clang-tidy's optional-access analysis cannot follow an
   // `if (opt) opt->...` check through it.
-  tier::net::AdminListener* const admin_listener = admin ? &*admin : nullptr;
-  tier::node::GatewayServer* const gateway_server = gateway ? &*gateway : nullptr;
+  tier::net::AdminListener* const admin_listener = ptr_or_null(admin);
+  tier::node::GatewayServer* const gateway_server = ptr_or_null(gateway);
   tier::node::TransferProxy* const transfer_proxy_ptr =
-      transfer_proxy ? &*transfer_proxy : nullptr;
-  tier::net::HttpListener* const status_listener =
-      witness_http ? &*witness_http : nullptr;
+      ptr_or_null(transfer_proxy);
+  tier::net::HttpListener* const status_listener = ptr_or_null(witness_http);
   tier::node::ShardService* const shard_service = shard.service.get();
   auto last_status = std::chrono::steady_clock::now();
   for (;;) {

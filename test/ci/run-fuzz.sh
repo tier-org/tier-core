@@ -24,7 +24,7 @@ configure() {
     -DCMAKE_C_COMPILER=clang \
     -DCMAKE_CXX_COMPILER=clang++
 }
-build_all() { cmake --build "$build" -j --target $targets; }
+build_all() { cmake --build "$build" -j${JOBS:-} --target $targets; }
 
 mkdir -p "$artifacts/logs"
 if [ "${QUIET:-0}" = 1 ]; then

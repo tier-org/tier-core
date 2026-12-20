@@ -57,6 +57,7 @@ else
   fi
   echo "   version: $version"
   docker build --build-arg "TIER_VERSION_OVERRIDE=$version" \
+    --build-arg "JOBS=${JOBS:-}" \
     -f "$root/packaging/Dockerfile.build" -t tier-localnet-build "$root"
   cid="$(docker create tier-localnet-build)"
   trap 'docker rm "$cid" >/dev/null 2>&1 || true' EXIT

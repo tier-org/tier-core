@@ -8,7 +8,7 @@ build=/tmp/tier-ci-unit
 artifacts=${ARTIFACTS:-/artifacts}
 
 configure() { cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug; }
-build_all() { cmake --build "$build" -j; }
+build_all() { cmake --build "$build" -j${JOBS:-}; }
 test_all() { ctest --test-dir "$build" --output-on-failure --output-junit "$artifacts/unit.xml"; }
 
 mkdir -p "$artifacts/logs"

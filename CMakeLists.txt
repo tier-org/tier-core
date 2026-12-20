@@ -98,9 +98,6 @@ add_subdirectory(apps/node)
 add_subdirectory(apps/cli)
 add_subdirectory(apps/vanity)
 add_subdirectory(apps/agent)
-# tier: the user-side client (messenger/wallet) over the tierd gateway socket.
-add_subdirectory(apps/tier)
-
 # tier-messenger: an interactive TUI client (FTXUI) with a local SQLite store.
 # Built and packaged by default, like tierd and tierctl; it needs the vendored
 # FTXUI (a submodule) and SQLite. CI and the release both check out submodules
@@ -121,6 +118,12 @@ if(TIER_MESSENGER)
   add_subdirectory(vendor/ftxui)
   add_subdirectory(apps/messenger)
 endif()
+
+# tier: the user-side client (messenger/wallet) over the tierd gateway socket.
+# After the messenger block: with TIER_MESSENGER=ON it embeds the TUI
+# (`tier messenger`) from tier::messenger_ui; without it, the CLI is built
+# without that subcommand.
+add_subdirectory(apps/tier)
 
 add_subdirectory(tests)
 

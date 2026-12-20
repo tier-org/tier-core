@@ -49,6 +49,21 @@ target_link_libraries(test_tier_client PRIVATE tier::client_core tier::net
   tier::gateway tier::crypto tier::sqlite tier::options Threads::Threads)
 add_test(NAME tier_client COMMAND test_tier_client)
 
+# `tier messenger` network path (SessionTransport) against an in-process
+# gateway; only when the messenger UI library is built.
+if(TARGET tier::messenger_core)
+  add_executable(test_tier_messenger_transport test_tier_messenger_transport.cpp
+    "${CMAKE_SOURCE_DIR}/apps/tier/src/messenger_transport.cpp"
+    "${CMAKE_SOURCE_DIR}/apps/node/src/gateway_server.cpp"
+    "${CMAKE_SOURCE_DIR}/apps/node/src/mailbox.cpp")
+  target_include_directories(test_tier_messenger_transport
+    PRIVATE "${CMAKE_SOURCE_DIR}/apps/node/src")
+  target_link_libraries(test_tier_messenger_transport PRIVATE tier::client_core
+    tier::messenger_core tier::net tier::gateway tier::crypto tier::sqlite
+    tier::options Threads::Threads)
+  add_test(NAME tier_messenger_transport COMMAND test_tier_messenger_transport)
+endif()
+
 # apps/tier wallet logic without a network: genesis ingest, payment planning,
 # parcel verification, change, receipt of coins and spending them again.
 add_executable(test_tier_wallet test_tier_wallet.cpp)

@@ -1,6 +1,5 @@
 #include "ui.hpp"
 
-#include <sys/socket.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -13,7 +12,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
-#include <deque>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -26,10 +24,10 @@
 #include "ftxui/component/event.hpp"
 #include "ftxui/component/screen_interactive.hpp"
 #include "ftxui/dom/elements.hpp"
-#include "node_client.hpp"
 #include "store.hpp"
 #include "tier/app/registry.hpp"
 #include "tier/core/address.hpp"
+#include "transport.hpp"
 #include "util.hpp"
 
 namespace tier::messenger {
@@ -115,158 +113,14 @@ std::vector<std::string> grouped_id_lines(const std::string& hex) {
   return rows;
 }
 
-// Background reader of one account's event stream. It decodes events off the
-// socket and hands them to the UI thread through a locked queue, waking the
-// screen after each. All store access stays on the UI thread.
-//
-// The stream is self-healing: tierd can restart (or the socket blip) and the
-// reader re-subscribes on a backoff until it reconnects, so the account's
-// presence enrollment is re-established rather than left stuck offline. The
-// `connected()` flag tracks the live state for the UI indicator.
-class StreamReader {
- public:
-  StreamReader(NodeClient& client, ScreenInteractive& screen)
-      : client_(client), screen_(screen) {}
-  ~StreamReader() { stop(); }
-
-  StreamReader(const StreamReader&) = delete;
-  StreamReader& operator=(const StreamReader&) = delete;
-  StreamReader(StreamReader&&) = delete;
-  StreamReader& operator=(StreamReader&&) = delete;
-
-  void start(const tier::core::PeerId& account) {
-    stop();
-    account_ = account;
-    stop_ = false;
-    thread_ = std::thread([this] { run(); });
-  }
-
-  void stop() {
-    stop_ = true;
-    {
-      std::lock_guard<std::mutex> lk(fd_mu_);
-      if (fd_ >= 0) {
-        ::shutdown(fd_, SHUT_RDWR);  // unblock a pending recv
-      }
-    }
-    cv_.notify_all();  // unblock a pending backoff wait
-    if (thread_.joinable()) {
-      thread_.join();
-    }
-    std::lock_guard<std::mutex> lk(fd_mu_);
-    if (fd_ >= 0) {
-      ::close(fd_);
-      fd_ = -1;
-    }
-  }
-
-  [[nodiscard]] bool connected() const noexcept { return connected_; }
-
-  std::vector<tier::core::AdminStreamEvent> drain() {
-    std::lock_guard<std::mutex> lock(mu_);
-    std::vector<tier::core::AdminStreamEvent> out(events_.begin(), events_.end());
-    events_.clear();
-    return out;
-  }
-
- private:
-  // Sleep for `d`, returning early (false) if stop() was called meanwhile.
-  bool wait_backoff(std::chrono::milliseconds d) {
-    std::unique_lock<std::mutex> lk(cv_mu_);
-    cv_.wait_for(lk, d, [this] { return stop_.load(); });
-    return !stop_;
-  }
-
-  void run() {
-    using namespace std::chrono_literals;
-    constexpr auto kMinBackoff = 250ms;
-    constexpr auto kMaxBackoff = 2000ms;
-    auto backoff = kMinBackoff;
-    std::array<std::uint8_t, 4096> buf{};
-    while (!stop_) {
-      // (Re)subscribe. A failure here means tierd is unreachable (down or
-      // restarting): announce the drop and retry on the backoff.
-      const int fd = client_.open_stream(account_);
-      if (fd < 0) {
-        connected_ = false;
-        screen_.PostEvent(Event::Custom);
-        if (!wait_backoff(backoff)) break;
-        backoff = std::min(backoff * 2, kMaxBackoff);
-        continue;
-      }
-      {
-        std::lock_guard<std::mutex> lk(fd_mu_);
-        if (stop_) {
-          ::close(fd);
-          break;
-        }
-        fd_ = fd;
-      }
-      connected_ = true;
-      screen_.PostEvent(Event::Custom);
-      backoff = kMinBackoff;  // reset after a good connection
-
-      StreamParser parser;
-      while (!stop_) {
-        const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
-        if (n <= 0) {
-          break;  // closed or error -> reconnect
-        }
-        parser.feed(buf.data(), static_cast<std::size_t>(n));
-        bool any = false;
-        for (;;) {
-          auto ev = parser.next();
-          if (!ev.has_value()) {
-            break;
-          }
-          std::lock_guard<std::mutex> lock(mu_);
-          events_.push_back(*ev);
-          any = true;
-        }
-        if (any) {
-          screen_.PostEvent(Event::Custom);
-        }
-      }
-
-      // Stream dropped: close it, flag disconnected, and loop to re-subscribe.
-      {
-        std::lock_guard<std::mutex> lk(fd_mu_);
-        if (fd_ >= 0) {
-          ::close(fd_);
-          fd_ = -1;
-        }
-      }
-      connected_ = false;
-      screen_.PostEvent(Event::Custom);
-      if (stop_ || !wait_backoff(backoff)) break;
-      backoff = std::min(backoff * 2, kMaxBackoff);
-    }
-    connected_ = false;
-    screen_.PostEvent(Event::Custom);
-  }
-
-  NodeClient& client_;
-  ScreenInteractive& screen_;
-  std::thread thread_;
-  std::atomic<bool> stop_{true};
-  std::atomic<bool> connected_{false};
-  tier::core::PeerId account_{};
-  std::mutex fd_mu_;  // guards fd_ against a concurrent stop()
-  int fd_ = -1;
-  std::condition_variable cv_;  // interrupts a backoff wait on stop()
-  std::mutex cv_mu_;
-  std::mutex mu_;
-  std::deque<tier::core::AdminStreamEvent> events_;
-};
-
-// Background poller of one contact's online status. user_status is a blocking
-// admin round-trip, so it never runs on the UI thread; the result is read
+// Background poller of one contact's online status. presence() is a blocking
+// round-trip, so it never runs on the UI thread; the result is read
 // atomically by the renderer. The target follows the selected chat; switching
 // target resets to unknown and polls promptly.
 class PresencePoller {
  public:
-  PresencePoller(NodeClient& client, ScreenInteractive& screen)
-      : client_(client), screen_(screen) {}
+  PresencePoller(Transport& transport, ScreenInteractive& screen)
+      : transport_(transport), screen_(screen) {}
   ~PresencePoller() { stop(); }
   PresencePoller(const PresencePoller&) = delete;
   PresencePoller& operator=(const PresencePoller&) = delete;
@@ -311,7 +165,7 @@ class PresencePoller {
       if (has_target_) {
         const tier::core::PeerId target = target_;
         lk.unlock();
-        const auto s = client_.user_status(target);
+        const auto s = transport_.presence(target);
         lk.lock();
         if (has_target_ && target_ == target) {
           state_.store(s);
@@ -322,7 +176,7 @@ class PresencePoller {
     }
   }
 
-  NodeClient& client_;
+  Transport& transport_;
   ScreenInteractive& screen_;
   std::thread thread_;
   bool stop_ = true;
@@ -342,7 +196,7 @@ enum class Pane : std::uint8_t { Chats, Messages };
 
 }  // namespace
 
-int run_ui(NodeClient& client, Store& store, const tier::core::PeerId& account) {
+int run_ui(Transport& transport, Store& store, const tier::core::PeerId& account) {
   auto screen = ScreenInteractive::Fullscreen();
 
   // --- model ------------------------------------------------------------
@@ -453,44 +307,47 @@ int run_ui(NodeClient& client, Store& store, const tier::core::PeerId& account) 
     return store.default_suite();
   };
 
-  // Stream reader for the active account.
-  StreamReader reader(client, screen);
-  reader.start(account);
+  // Receive for the active account; the transport wakes the screen.
+  transport.start(account, [&screen] { screen.PostEvent(Event::Custom); });
+  const bool has_presence = transport.has_presence();
 
   // Background online/offline poller for the selected contact (updated as the
-  // selection changes; see the draw loop).
-  PresencePoller poller(client, screen);
-  poller.start();
+  // selection changes; see the draw loop). Only where the transport has
+  // presence: with a mailbox the recipient need not be online.
+  PresencePoller poller(transport, screen);
+  if (has_presence) {
+    poller.start();
+  }
 
   // Pull queued stream events: store incoming messages (auto-filing the sender
   // as a contact so they can be named) and mark receipts delivered. UI thread.
   auto apply_events = [&] {
     bool changed = false;
-    for (const auto& ev : reader.drain()) {
-      if (ev.kind == tier::core::AdminStreamKind::message) {
-        const std::string peer = to_hex(ev.message.sender_user);
+    for (const auto& ev : transport.drain()) {
+      if (ev.kind == InboundEvent::Kind::message) {
+        const std::string peer = to_hex(ev.sender);
         store.ensure_contact(peer);
         ChatMessage m;
         m.account = account_hex;
         m.peer = peer;
         m.direction = Direction::incoming;
-        m.msg_id = ev.message.msg_id;
-        m.suite = ev.message.suite;
-        m.body.assign(ev.message.payload.begin(), ev.message.payload.end());
+        m.msg_id = ev.msg_id;
+        m.suite = ev.suite;
+        m.body.assign(ev.payload.begin(), ev.payload.end());
         m.ts = static_cast<std::int64_t>(std::time(nullptr));
         store.add_message(m);
+        // Stored: the transport may drop it from the node's queue now.
+        transport.ack(ev);
         // End-to-end acknowledgment: now that we actually hold the message, send
         // a delivery receipt back to its sender so their checkmark reflects a
         // real client receipt (the node does not ack on anyone's behalf). Only
         // chat text is acked; receipts are never themselves acked (no loop).
-        if (ev.message.type ==
-            static_cast<std::uint16_t>(tier::app::AppType::text)) {
-          client.send_receipt(account, ev.message.sender_user, ev.message.suite,
-                              ev.message.msg_id);
+        if (ev.type == static_cast<std::uint16_t>(tier::app::AppType::text)) {
+          transport.send_receipt(ev.sender, ev.suite, ev.msg_id);
         }
         changed = true;
       } else {
-        store.mark_delivered(account_hex, ev.receipt.msg_id);
+        store.mark_delivered(account_hex, ev.msg_id);
         changed = true;
       }
     }
@@ -582,15 +439,16 @@ int run_ui(NodeClient& client, Store& store, const tier::core::PeerId& account) 
       return;
     }
     const std::uint8_t suite = send_suite_for(peer);
-    const auto res = client.send_text(account, *to, suite, draft);
-    if (res.outcome == NodeClient::SendOutcome::offline) {
+    const auto res = transport.send_text(*to, suite, draft);
+    if (res.outcome == Transport::SendOutcome::offline) {
       // The node refused because the recipient has no online device. Keep the
       // draft so nothing is lost.
       status = "not sent: recipient is offline";
       return;
     }
-    if (res.outcome != NodeClient::SendOutcome::accepted) {
-      status = "send rejected (is the node reachable?)";
+    if (res.outcome != Transport::SendOutcome::accepted) {
+      status = "send rejected" +
+               (res.detail.empty() ? std::string() : " (" + res.detail + ")");
       return;
     }
     ChatMessage m;
@@ -619,7 +477,7 @@ int run_ui(NodeClient& client, Store& store, const tier::core::PeerId& account) 
         sp == std::string::npos ? std::string() : trim(line.substr(sp + 1));
 
     if (verb == "q" || verb == "quit") {
-      reader.stop();
+      transport.stop();
       screen.Exit();
       return;
     }
@@ -813,7 +671,7 @@ int run_ui(NodeClient& client, Store& store, const tier::core::PeerId& account) 
     const std::string acct = (acct_alias.has_value() && !acct_alias->empty())
                                  ? *acct_alias
                                  : "(unnamed)";
-    const bool conn = reader.connected();
+    const bool conn = transport.connected();
     auto header = hbox({
         text(" tier-messenger ") | bold | inverted,
         text("  as: " + acct + " " + account_hex.substr(0, 8)) |
@@ -965,14 +823,14 @@ int run_ui(NodeClient& client, Store& store, const tier::core::PeerId& account) 
 
     // Drive the online/offline poller for the open chat and render a badge.
     tier::core::UserPresence presence = tier::core::UserPresence::unknown;
-    if (peer.empty()) {
+    if (peer.empty() || !has_presence) {
       poller.clear_target();
     } else if (const auto pid = from_hex(peer)) {
       poller.set_target(*pid);
       presence = poller.state();
     }
     Element presence_badge = text("");
-    if (!peer.empty()) {
+    if (!peer.empty() && has_presence) {
       switch (presence) {
         case tier::core::UserPresence::online:
           presence_badge = text(" Online ") | color(Color::Green);
@@ -1382,7 +1240,7 @@ int run_ui(NodeClient& client, Store& store, const tier::core::PeerId& account) 
   if (have_termios) {
     tcsetattr(STDIN_FILENO, TCSANOW, &saved_termios);
   }
-  reader.stop();
+  transport.stop();
   poller.stop();
   return 0;
 }

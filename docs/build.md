@@ -396,6 +396,37 @@ docker run --rm -m 1g --memory-swap 1g \
     ctest --test-dir /build -j1 --output-on-failure"
 ```
 
+## Developer scripts
+
+Wrappers in `scripts/` for day-to-day work. They cap memory and build
+parallelism, keep going past a failed suite or gate, and end with a summary
+table. Logs go to `test/ci/artifacts/logs/`.
+
+| Script | What it runs |
+|---|---|
+| `scripts/dev_rebuild.sh` | host build (Debug, sanitizers) under a memory cap |
+| `scripts/dev_test_unit.sh [ctest args]` | rebuild, then ctest on the host |
+| `scripts/dev_test_e2e.sh [gates]` | Docker e2e gates: `ci` (default), `all`, or names |
+| `scripts/dev_test_fuzz.sh` | the fuzz gate (`make run-fuzz`) with a container memory cap |
+| `scripts/dev_test_tidy.sh` | the clang-tidy gate (`make run-tidy`) with a container memory cap |
+| `scripts/dev_test.sh [suites]` | `unit e2e fuzz tidy` in sequence, one summary |
+
+e2e gate names: `mesh roles multi allroles agent payments` (the CI set) and
+`wallet` (not in CI). Examples:
+
+```sh
+scripts/dev_test_unit.sh -R 'gateway|tier'
+scripts/dev_test_e2e.sh payments wallet
+scripts/dev_test.sh unit tidy
+JOBS=2 MEM_MAX=3G scripts/dev_test.sh
+```
+
+All of them read `JOBS` (build parallelism, default 4) and `MEM_MAX` (memory
+cap, default 4G; `0` disables it). For the e2e gates the cap is `JOBS` only:
+`docker build` cannot be memory-limited under BuildKit. `dev_test_unit.sh` uses
+the host compiler; for the exact CI unit job (Ubuntu 22.04, GCC 11) run
+`make run-unit`.
+
 ## Troubleshooting
 
 **`vendor/<name> is empty; run git submodule update --init ...`**

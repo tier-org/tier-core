@@ -50,7 +50,8 @@ else
   echo "== staging binaries from clean-room build image ($build_image) =="
   if ! docker image inspect "$build_image" >/dev/null 2>&1; then
     echo "   building $build_image (one-time clean-room compile) ..."
-    docker build -f "$root/packaging/Dockerfile.build" -t "$build_image" "$root"
+    docker build --build-arg "JOBS=${JOBS:-}" \
+      -f "$root/packaging/Dockerfile.build" -t "$build_image" "$root"
   fi
   cid="$(docker create "$build_image")"
   docker cp "$cid:/src/build/apps/node/tierd" bin/tierd

@@ -16,7 +16,7 @@ configure() {
     -DCMAKE_C_COMPILER=clang \
     -DCMAKE_CXX_COMPILER=clang++
 }
-build_all() { cmake --build "$build" -j; }
+build_all() { cmake --build "$build" -j${JOBS:-}; }
 check() {
   # A stale database silently skips files and makes run-clang-tidy's exit code
   # meaningless, so fail loudly if a known project source is missing.
@@ -24,7 +24,7 @@ check() {
     echo "stale compile database in $build" >&2
     return 1
   }
-  run-clang-tidy -p "$build" -quiet -warnings-as-errors='*' '(libs|apps)/.*\.cpp'
+  run-clang-tidy ${JOBS:+-j "$JOBS"} -p "$build" -quiet -warnings-as-errors='*' '(libs|apps)/.*\.cpp'
 }
 
 mkdir -p "$artifacts/logs"

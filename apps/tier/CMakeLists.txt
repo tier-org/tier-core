@@ -1,4 +1,4 @@
-# `tier`: the user-side client (messenger now, wallet next). It keeps the user's
+# `tier`: the user-side client (messenger and wallet). It keeps the user's
 # identity encrypted in ~/.tier, signs and seals everything itself, and talks to
 # the network only through the local tierd gateway socket. The core is a library
 # so tests can drive it against an in-process gateway.
@@ -17,6 +17,13 @@ target_link_libraries(tier_client_core
 
 add_executable(tier src/main.cpp)
 target_link_libraries(tier PRIVATE tier::client_core tier::options)
+# `tier messenger`: the TUI (FTXUI) over the gateway session, present when the
+# messenger UI library is built (TIER_MESSENGER=ON, the default).
+if(TARGET tier::messenger_ui)
+  target_sources(tier PRIVATE src/messenger_transport.cpp)
+  target_link_libraries(tier PRIVATE tier::messenger_ui tier::messenger_core)
+  target_compile_definitions(tier PRIVATE TIER_WITH_TUI=1)
+endif()
 
 include(GNUInstallDirs)
 install(TARGETS tier RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
