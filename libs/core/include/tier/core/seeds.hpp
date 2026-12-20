@@ -44,7 +44,6 @@ inline constexpr SeedNode kMainnetSeeds[] = {
     {"66.220.12.143", "2a0b:8c40:1::143"},  // tier-01
     {"66.220.20.177", "2a0b:8c40:2::177"},  // tier-02
     {"5.255.64.147", "2a0b:8c40:3::147"},   // tier-03
-    {"66.165.245.6", "2604:4500:9:7::2"},   // tier-04
 };
 // testnet has no baked seeds yet; a testnet node joins via TIER_SEEDS until
 // they are added here. Private networks never have baked seeds.
