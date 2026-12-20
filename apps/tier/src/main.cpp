@@ -6,9 +6,14 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <map>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -20,6 +25,8 @@
 #include "session.hpp"
 #include "tier/app/registry.hpp"
 #include "tier/core/version.hpp"
+#include "tier/ledger/payment_wire.hpp"
+#include "wallet.hpp"
 
 namespace {
 
@@ -36,10 +43,19 @@ int usage() {
       "                             send an end-to-end encrypted text message\n"
       "  msg recv <label> [--follow] [--wait <seconds>]\n"
       "                             print received messages (and queued ones)\n"
+      "  wallet id new|ls|show ...  wallet identities (a separate keystore)\n"
+      "  wallet balance <label>     spendable coins by asset\n"
+      "  wallet list <label>        every coin the wallet knows, with status\n"
+      "  wallet pay <label> <pubkey> <amount> [--fee <n>]\n"
+      "                             spend a coin through tierd, deliver the parcel\n"
+      "  wallet receive <label> [--follow] [--wait <seconds>]\n"
+      "                             take in payments addressed to this identity\n"
+      "  wallet resend <label>      re-deliver parcels that did not reach tierd\n"
       "\n"
       "State lives in $TIER_HOME (default ~/.tier). tierd is reached at\n"
       "$TIER_CLIENT_SOCK (default /run/tierd/client.sock); the network name\n"
-      "comes from $TIER_NETWORK and must match tierd's. $TIER_PASSPHRASE, if\n"
+      "comes from $TIER_NETWORK and must match tierd's; the wallet reads the\n"
+      "network genesis from $TIER_GENESIS or the packaged file. $TIER_PASSPHRASE, if\n"
       "set, is used instead of prompting (for scripts and tests).\n",
       stderr);
   return 2;
@@ -110,8 +126,8 @@ void wipe(std::string& s) {
 std::optional<tier::crypto::NodeIdentity> unlock(const Keyring& ring,
                                                  const std::string& label) {
   if (!ring.find(label)) {
-    std::fprintf(stderr, "tier: no identity '%s' (see `tier id ls`)\n",
-                 label.c_str());
+    std::fprintf(stderr, "tier: no identity '%s' in %s\n",
+                 label.c_str(), ring.dir().c_str());
     return std::nullopt;
   }
   auto pass = passphrase(/*confirm=*/false);
@@ -341,6 +357,346 @@ int cmd_msg_recv(const Keyring& ring, const std::vector<std::string>& args) {
   return 0;
 }
 
+std::optional<std::uint64_t> parse_u64(const std::string& s) {
+  if (s.empty() || s.size() > 20) {
+    return std::nullopt;
+  }
+  std::uint64_t v = 0;
+  for (const char c : s) {
+    if (c < '0' || c > '9') {
+      return std::nullopt;
+    }
+    const auto d = static_cast<std::uint64_t>(c - '0');
+    if (v > (std::numeric_limits<std::uint64_t>::max() - d) / 10) {
+      return std::nullopt;
+    }
+    v = v * 10 + d;
+  }
+  return v;
+}
+
+std::optional<std::array<std::uint8_t, tier::app::kMsgIdLen>> parse_msg_id(
+    const std::string& hex) {
+  std::array<std::uint8_t, tier::app::kMsgIdLen> out{};
+  if (hex.size() != out.size() * 2) {
+    return std::nullopt;
+  }
+  const auto nib = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    const int hi = nib(hex[2 * i]);
+    const int lo = nib(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0) {
+      return std::nullopt;
+    }
+    out[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+  }
+  return out;
+}
+
+// Genesis + wallet DB for the identity `label` (no passphrase needed: the
+// owner id comes from the public key in the keystore header).
+std::optional<tier::client::Wallet> wallet_for(const Keyring& ring,
+                                               const std::string& label) {
+  const auto entry = ring.find(label);
+  if (!entry) {
+    std::fprintf(stderr, "tier: no wallet identity '%s' (see `tier wallet id ls`)\n",
+                 label.c_str());
+    return std::nullopt;
+  }
+  const std::string network = tier::client::network_name();
+  std::string err;
+  auto genesis = tier::client::load_genesis(network, err);
+  if (!genesis) {
+    std::fprintf(stderr, "tier: %s\n", err.c_str());
+    return std::nullopt;
+  }
+  const std::string home = tier::client::tier_home();
+  if (!tier::client::ensure_private_dir(home + "/wallet")) {
+    std::fprintf(stderr, "tier: cannot create %s/wallet\n", home.c_str());
+    return std::nullopt;
+  }
+  auto w = tier::client::open_wallet(tier::client::wallet_db_path(home, network),
+                                     network, std::move(*genesis), entry->pubkey,
+                                     err);
+  if (!w) {
+    std::fprintf(stderr, "tier: %s\n", err.c_str());
+  }
+  return w;
+}
+
+// Hand a payment parcel to `to` as a sealed payment frame. true if tierd took
+// it (queued in the recipient's mailbox or forwarded).
+bool deliver_parcel(Session& session, const tier::crypto::Ed25519PublicKey& to,
+                    const std::array<std::uint8_t, tier::app::kMsgIdLen>& msg_id,
+                    const std::vector<std::uint8_t>& parcel) {
+  tier::app::AppFrame frame;
+  frame.type = tier::app::AppType::payment;
+  frame.flags = tier::app::kFlagWantsReceipt;
+  frame.msg_id = msg_id;
+  frame.payload = parcel;
+  return session.send(to, tier::msg::Suite::hybrid, frame) ==
+         Session::SendStatus::sent;
+}
+
+int cmd_wallet_view(const Keyring& ring, const std::vector<std::string>& args) {
+  // wallet balance|list <label>
+  if (args.size() != 3) {
+    return usage();
+  }
+  auto w = wallet_for(ring, args[2]);
+  if (!w) {
+    return 1;
+  }
+  if (args[1] == "balance") {
+    std::map<std::uint32_t, std::uint64_t> by_asset;
+    for (const auto& c : w->store.spendable(w->owner_hex)) {
+      by_asset[c.asset_id] += c.amount;
+    }
+    if (by_asset.empty()) {
+      std::printf("no spendable coins\n");
+    }
+    for (const auto& [asset, total] : by_asset) {
+      std::printf("asset %u: %llu\n", asset,
+                  static_cast<unsigned long long>(total));
+    }
+    return 0;
+  }
+  for (const auto& c : w->store.coins()) {
+    if (c.owner_id != w->owner_hex) {
+      continue;
+    }
+    std::printf("%s  asset=%u amount=%llu %s %s\n", c.coin_id.c_str(),
+                c.asset_id, static_cast<unsigned long long>(c.amount),
+                c.source == 0 ? "genesis" : "tx",
+                c.status == 0 ? "spendable" : (c.status == 2 ? "spent" : "?"));
+  }
+  return 0;
+}
+
+int cmd_wallet_pay(const Keyring& ring, const std::vector<std::string>& args) {
+  // wallet pay <label> <pubkey> <amount> [--fee <n>]
+  if (args.size() != 5 && args.size() != 7) {
+    return usage();
+  }
+  const auto to = tier::client::parse_pubkey_hex(args[3]);
+  const auto amount = parse_u64(args[4]);
+  std::uint64_t fee = 0;
+  if (args.size() == 7) {
+    const auto f = args[5] == "--fee" ? parse_u64(args[6]) : std::nullopt;
+    if (!f) {
+      return usage();
+    }
+    fee = *f;
+  }
+  if (!to || !amount) {
+    std::fputs("tier: <pubkey> must be 64 hex characters and <amount> a "
+               "whole number\n",
+               stderr);
+    return 2;
+  }
+  auto w = wallet_for(ring, args[2]);
+  if (!w) {
+    return 1;
+  }
+  const auto id = unlock(ring, args[2]);
+  if (!id) {
+    return 1;
+  }
+  std::string err;
+  const auto spend = tier::client::plan_payment(
+      *w, *id, tier::client::owner_id_of(*to), *amount, fee, err);
+  if (!spend) {
+    std::fprintf(stderr, "tier: %s\n", err.c_str());
+    return 1;
+  }
+  auto session = open_session(*id);
+  if (!session) {
+    return 1;
+  }
+  const auto outcome = session->submit_transfer(
+      tier::ledger::encode_transfer_submit(spend->transfer));
+  if (!outcome) {
+    std::fputs("tier: tierd did not answer the submit\n", stderr);
+    return 1;
+  }
+  if (!outcome->ok) {
+    const std::string why(outcome->detail.begin(), outcome->detail.end());
+    std::fprintf(stderr, "tier: not committed: %s\n", why.c_str());
+    return 1;
+  }
+  const auto commit = tier::client::verify_parcel(
+      w->genesis,
+      tier::crypto::ByteSpan(outcome->detail.data(), outcome->detail.size()));
+  const auto tx_hash = tier::ledger::transfer_hash(spend->transfer);
+  if (!commit || tier::ledger::transfer_hash(commit->transfer) != tx_hash) {
+    std::fputs("tier: tierd returned a commit that does not verify for this "
+               "transfer; the coin is left unspent locally\n",
+               stderr);
+    return 1;
+  }
+  tier::client::apply_own_spend(*w, *spend, outcome->detail);
+
+  tier::cli::OutgoingParcel op;
+  const auto msg_id = tier::client::new_msg_id();
+  op.msg_id = tier::client::to_hex(msg_id);
+  op.to_user = args[3];
+  op.parcel = outcome->detail;
+  op.ts = static_cast<std::int64_t>(std::time(nullptr));
+  w->store.add_outgoing(op);
+  const bool delivered = deliver_parcel(*session, *to, msg_id, outcome->detail);
+  if (delivered) {
+    w->store.mark_delivered(op.msg_id);
+  }
+  std::printf("committed tx %s\n  parcel %s\n",
+              tier::client::to_hex(tx_hash).c_str(),
+              delivered ? "handed to tierd for the recipient"
+                        : "pending (recipient unknown to tierd; run "
+                          "`tier wallet resend` later)");
+  return 0;
+}
+
+int cmd_wallet_receive(const Keyring& ring,
+                       const std::vector<std::string>& args) {
+  // wallet receive <label> [--follow] [--wait <seconds>]
+  if (args.size() < 3) {
+    return usage();
+  }
+  bool follow = false;
+  int wait_ms = 2000;
+  for (std::size_t i = 3; i < args.size(); ++i) {
+    if (args[i] == "--follow") {
+      follow = true;
+    } else if (args[i] == "--wait" && i + 1 < args.size()) {
+      const int s = std::atoi(args[++i].c_str());
+      if (s <= 0) {
+        return usage();
+      }
+      wait_ms = s * 1000;
+    } else {
+      return usage();
+    }
+  }
+  auto w = wallet_for(ring, args[2]);
+  if (!w) {
+    return 1;
+  }
+  const auto id = unlock(ring, args[2]);
+  if (!id) {
+    return 1;
+  }
+  auto session = open_session(*id);
+  if (!session || !session->subscribe()) {
+    return 1;
+  }
+  for (;;) {
+    auto in = session->next(follow ? 1000 : wait_ms);
+    if (!in) {
+      if (!session->connected()) {
+        std::fputs("tier: lost connection to tierd\n", stderr);
+        return 1;
+      }
+      if (follow) {
+        continue;
+      }
+      break;
+    }
+    if (in->frame.type == tier::app::AppType::payment) {
+      const auto coins = tier::client::ingest_parcel(*w, in->frame.payload);
+      for (const auto& c : coins) {
+        std::printf("received coin %s amount=%llu from %s\n", c.coin_id.c_str(),
+                    static_cast<unsigned long long>(c.amount),
+                    hex(in->sender).c_str());
+      }
+      if (coins.empty()) {
+        std::printf("ignored a payment parcel from %s (invalid or not for us)\n",
+                    hex(in->sender).c_str());
+      } else {
+        (void)session->send_receipt(*in);
+      }
+    } else if (in->frame.type == tier::app::AppType::delivery_receipt) {
+      const std::string acked = tier::client::to_hex(in->frame.payload);
+      w->store.mark_delivered(acked);
+      std::printf("receipt from %s for %s\n", hex(in->sender).c_str(),
+                  acked.c_str());
+    } else {
+      std::printf("ignored frame type %u from %s\n",
+                  static_cast<unsigned>(in->frame.type), hex(in->sender).c_str());
+    }
+    std::fflush(stdout);
+    (void)session->ack(in->mail_id);
+  }
+  return 0;
+}
+
+int cmd_wallet_resend(const Keyring& ring, const std::vector<std::string>& args) {
+  // wallet resend <label>
+  if (args.size() != 3) {
+    return usage();
+  }
+  auto w = wallet_for(ring, args[2]);
+  if (!w) {
+    return 1;
+  }
+  const auto pending = w->store.pending_outgoing();
+  if (pending.empty()) {
+    std::printf("nothing to resend\n");
+    return 0;
+  }
+  const auto id = unlock(ring, args[2]);
+  if (!id) {
+    return 1;
+  }
+  auto session = open_session(*id);
+  if (!session) {
+    return 1;
+  }
+  int failed = 0;
+  for (const auto& p : pending) {
+    const auto to = tier::client::parse_pubkey_hex(p.to_user);
+    const auto msg_id = parse_msg_id(p.msg_id);
+    if (!to || !msg_id) {
+      std::fprintf(stderr, "tier: skipping malformed parcel %s\n", p.msg_id.c_str());
+      ++failed;
+      continue;
+    }
+    if (deliver_parcel(*session, *to, *msg_id, p.parcel)) {
+      w->store.mark_delivered(p.msg_id);
+      std::printf("resent %s to %s\n", p.msg_id.c_str(), p.to_user.c_str());
+    } else {
+      std::printf("still pending %s (recipient unknown to tierd)\n",
+                  p.msg_id.c_str());
+      ++failed;
+    }
+  }
+  return failed == 0 ? 0 : 1;
+}
+
+int cmd_wallet(const std::vector<std::string>& args) {
+  const Keyring wring(
+      tier::client::wallet_keystore_dir(tier::client::tier_home()));
+  if (args[1] == "id") {
+    return cmd_id(wring, std::vector<std::string>(args.begin() + 1, args.end()));
+  }
+  if (args[1] == "balance" || args[1] == "list") {
+    return cmd_wallet_view(wring, args);
+  }
+  if (args[1] == "pay") {
+    return cmd_wallet_pay(wring, args);
+  }
+  if (args[1] == "receive") {
+    return cmd_wallet_receive(wring, args);
+  }
+  if (args[1] == "resend") {
+    return cmd_wallet_resend(wring, args);
+  }
+  return usage();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -357,6 +713,9 @@ int main(int argc, char** argv) {
       tier::client::messenger_keystore_dir(tier::client::tier_home()));
   if (args[0] == "id" && args.size() >= 2) {
     return cmd_id(ring, args);
+  }
+  if (args[0] == "wallet" && args.size() >= 2) {
+    return cmd_wallet(args);
   }
   if (args[0] == "msg" && args.size() >= 2) {
     if (args[1] == "send") {

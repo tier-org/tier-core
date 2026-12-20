@@ -105,6 +105,7 @@ The release build turns sanitizers and `-Werror` off.
 | `tier-messenger` | `apps/messenger/tier-messenger` |
 | `tier-agent`     | `apps/agent/tier-agent`      |
 | `tier-vanity`    | `apps/vanity/tier-vanity`    |
+| `tier`           | `apps/tier/tier`             |
 
 Each binary prints its embedded version with `--version`.
 

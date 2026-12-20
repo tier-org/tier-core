@@ -49,6 +49,12 @@ target_link_libraries(test_tier_client PRIVATE tier::client_core tier::net
   tier::gateway tier::crypto tier::sqlite tier::options Threads::Threads)
 add_test(NAME tier_client COMMAND test_tier_client)
 
+# apps/tier wallet logic without a network: genesis ingest, payment planning,
+# parcel verification, change, receipt of coins and spending them again.
+add_executable(test_tier_wallet test_tier_wallet.cpp)
+target_link_libraries(test_tier_wallet PRIVATE tier::client_core tier::options)
+add_test(NAME tier_wallet COMMAND test_tier_wallet)
+
 # apps/node TransferProxy against an in-process committee on loopback: quorum
 # commit, no-quorum timeout, and the local vote of a member proxy node.
 add_executable(test_transfer_proxy test_transfer_proxy.cpp
