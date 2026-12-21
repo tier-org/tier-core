@@ -150,6 +150,38 @@ that the server has no NAT in front of it.
 
 ## Step 6. Back up the node key
 
+**The short way (tierd 0.8.4 and later):** one encrypted archive with the node
+key, hosted user keys, agent keys, configs (`/etc/tier`) and every system
+user's `tier` wallet and messenger keys and wallet database:
+
+```bash
+sudo tierctl backup                 # asks for a passphrase, writes ./tier-backup-<host>-<time>.tbk
+sudo tierctl backup --full          # also the node state: mailbox, coin store, shard log, messenger history
+sudo tierctl backup --include=node,config     # only some categories (or --exclude=...)
+```
+
+Categories: `node`, `agent`, `config`, `wallet`, `messenger` (the default set),
+plus `state` and `history` (added by `--full`). Databases are copied safely
+while tierd runs. Copy the archive off the server and keep the passphrase
+separately.
+
+Restore puts back what is missing and never overwrites without being asked:
+
+```bash
+sudo tierctl restore tier-backup-....tbk --dry-run    # show the plan only
+sudo systemctl stop tierd                             # node keys and state are restored with tierd stopped
+sudo tierctl restore tier-backup-....tbk              # create missing files, keep existing ones
+sudo tierctl restore tier-backup-....tbk --override   # also replace differing files (old ones kept as .bak-<time>)
+sudo tierctl restore tier-backup-....tbk --full       # include state and history
+sudo systemctl start tierd
+```
+
+Files of users that do not exist on the target machine are skipped. On a fresh
+server, start and stop tierd once before restoring so systemd creates its state
+directory.
+
+The manual procedure below does the same for the node key alone.
+
 The node key is a 32-byte file created on first start. It is the node's
 identity: the node id is derived from it, the node signs with it, and future
 payouts to the node will be tied to it. If you lose it, the node cannot be

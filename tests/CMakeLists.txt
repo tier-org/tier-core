@@ -111,6 +111,10 @@ add_executable(test_ledger_payment_wire test_ledger_payment_wire.cpp)
 target_link_libraries(test_ledger_payment_wire PRIVATE tier::ledger tier::codec tier::crypto tier::core tier::options)
 add_test(NAME ledger_payment_wire COMMAND test_ledger_payment_wire)
 
+add_executable(test_backup test_backup.cpp)
+target_link_libraries(test_backup PRIVATE tier::backup tier::sqlite tier::lmdb tier::options)
+add_test(NAME backup COMMAND test_backup)
+
 add_executable(test_ledger_genesis test_ledger_genesis.cpp)
 target_link_libraries(test_ledger_genesis PRIVATE tier::ledger tier::codec tier::crypto tier::options)
 target_compile_definitions(test_ledger_genesis PRIVATE TIER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

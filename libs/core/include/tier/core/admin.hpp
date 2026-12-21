@@ -176,9 +176,12 @@ std::optional<std::vector<PeerId>> decode_admin_user_list(
 // The node's own device id.
 struct AdminId {
   PeerId device_id{};
+  // The node's Ed25519 public key (device_id = sha256 of it): what a genesis
+  // committee lists. Absent in replies from tierd before 0.8.4.
+  std::optional<PeerId> public_key;
 };
 
-// id response: [version:1][op:4][device_id:32]
+// id response: [version:1][op:4][device_id:32][public_key:32, optional]
 std::vector<std::uint8_t> encode_admin_id_reply(const AdminId& id);
 std::optional<AdminId> decode_admin_id_reply(std::span<const std::uint8_t> in);
 

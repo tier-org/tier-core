@@ -15,6 +15,9 @@
 #   5. bob pays carol from the coin he received (MULTI-HOP); carol ingests it,
 #      bob keeps the change.
 #
+# Every identity is shown and addressed by its tier address (bech32m of the
+# pubkey); `msg send`, `wallet pay` and the "from" lines all use it.
+#
 # Topology (docker-compose.clients.yml): four validators that are also the
 # communicators (directory holders); client nodes alice/bob/carol each seed a
 # different validator. alice's wallet identity is the committed payer fixture
@@ -183,7 +186,7 @@ bob_wpk="$(t bob wallet id new bob | tail -n1)"
 carol_wpk="$(t carol wallet id new carol | tail -n1)"
 for v in alice_pk bob_pk carol_pk alice_wpk bob_wpk carol_wpk; do
   echo "$v=${!v}"
-  if ! [[ "${!v}" =~ ^[0-9a-f]{64}$ ]]; then
+  if ! [[ "${!v}" =~ ^[02-9ac-hj-np-z]{58}$ ]]; then  # tier address (bech32m)
     echo "FAIL: could not create identity $v"; exit 1
   fi
 done
