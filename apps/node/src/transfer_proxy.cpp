@@ -1,9 +1,12 @@
 #include "transfer_proxy.hpp"
 
 #include <algorithm>
+#include <array>
+#include <iterator>
 #include <string>
 
 #include "tier/core/control.hpp"
+#include "tier/crypto/random.hpp"
 #include "tier/ledger/payment_wire.hpp"
 #include "tier/ledger/quorum.hpp"
 
@@ -17,6 +20,9 @@ constexpr auto kShardWindow = std::chrono::seconds(3);
 // shard_message control frame: [ControlType::shard_message][kind][request];
 // kind 2 is a client submit (ShardService::Kind::kSubmit).
 constexpr std::uint8_t kShardKindSubmit = 2;
+constexpr std::uint8_t kShardKindQuery = 3;  // ShardService::Kind::kQuery
+// How long a module state query waits for enough matching answers.
+constexpr auto kQueryWindow = std::chrono::seconds(6);
 
 std::vector<std::uint8_t> reason(const std::string& s) {
   return {s.begin(), s.end()};
@@ -62,6 +68,8 @@ TransferProxy::TransferProxy(net::Node& node, codec::CommitteeVersion committee,
     core::PeerId id{};
     std::copy(d.begin(), d.end(), id.begin());
     members_.push_back(id);
+    weight_of_[id] = m.weight;
+    total_weight_ += m.weight;
   }
 }
 
@@ -183,8 +191,113 @@ void TransferProxy::tick_shard(Clock::time_point now,
   }
 }
 
+void TransferProxy::query_module(const crypto::Digest256& mda, StateDone done) {
+  QueryJob job;
+  crypto::random_bytes(std::span<Byte>(reinterpret_cast<Byte*>(&job.nonce),
+                                       sizeof job.nonce));
+  job.mda = mda;
+  job.deadline = Clock::now() + kQueryWindow;
+  job.done = std::move(done);
+  query_jobs_.push_back(std::move(job));
+  auto it = std::prev(query_jobs_.end());
+  if (local_state_) {
+    std::array<Byte, 8> nonce{};
+    for (std::size_t i = 0; i < nonce.size(); ++i) {
+      nonce[i] = static_cast<Byte>(it->nonce >> (56 - 8 * i));
+    }
+    const auto own = local_state_(nonce);
+    add_answer(it, node_.peer_id(), own);
+    // add_answer may have finished (and erased) the job.
+  }
+  tick();
+}
+
+void TransferProxy::on_shard_state(const core::PeerId& from,
+                                   std::span<const Byte> payload) {
+  if (payload.size() < 8 + 32 + 8 || weight_of_.count(from) == 0) {
+    return;  // malformed, or not from a committee member
+  }
+  std::uint64_t nonce = 0;
+  for (std::size_t i = 0; i < 8; ++i) {
+    nonce = (nonce << 8) | payload[i];
+  }
+  for (auto it = query_jobs_.begin(); it != query_jobs_.end(); ++it) {
+    if (it->nonce == nonce) {
+      add_answer(it, from, payload);
+      return;
+    }
+  }
+}
+
+void TransferProxy::add_answer(std::list<QueryJob>::iterator job,
+                               const core::PeerId& from,
+                               std::span<const Byte> payload) {
+  if (payload.size() < 8 + 32 + 8) {
+    return;
+  }
+  const auto mda = payload.subspan(8, 32);
+  if (!std::equal(mda.begin(), mda.end(), job->mda.begin())) {
+    return;  // that replica runs another instance
+  }
+  std::uint64_t seq = 0;
+  for (std::size_t i = 0; i < 8; ++i) {
+    seq = (seq << 8) | payload[40 + i];
+  }
+  const auto state = payload.subspan(48);
+  job->answers[from] = {seq, std::vector<Byte>(state.begin(), state.end())};
+
+  // More than a third of the weight on one identical answer: at least one
+  // honest replica stands behind it.
+  const std::uint64_t needed = total_weight_ / 3 + 1;
+  std::uint64_t agree = 0;
+  const auto& mine = job->answers[from];
+  for (const auto& [member, ans] : job->answers) {
+    if (ans == mine) {
+      const auto w = weight_of_.find(member);
+      agree += w != weight_of_.end() ? w->second : 0;
+    }
+  }
+  if (agree >= needed) {
+    StateDone done = std::move(job->done);
+    const auto result = mine;
+    query_jobs_.erase(job);
+    done(true, result.first, result.second);
+  }
+}
+
+void TransferProxy::tick_queries(Clock::time_point now,
+                                 const std::vector<core::PeerId>& reachable) {
+  for (auto it = query_jobs_.begin(); it != query_jobs_.end();) {
+    QueryJob& job = *it;
+    std::vector<Byte> frame;
+    frame.push_back(static_cast<Byte>(core::ControlType::shard_message));
+    frame.push_back(kShardKindQuery);
+    for (int s = 56; s >= 0; s -= 8) {
+      frame.push_back(static_cast<Byte>(job.nonce >> s));
+    }
+    for (const auto& id : reachable) {
+      if (id != node_.peer_id() && job.sent.insert(id).second) {
+        (void)node_.send_control(id, frame);
+      }
+    }
+    if (now < job.deadline) {
+      ++it;
+      continue;
+    }
+    const std::string why =
+        job.answers.empty()
+            ? "no committee replica answered for this address (not a module "
+              "of this network, or no replica reachable)"
+            : "committee members gave different states (" +
+                  std::to_string(job.answers.size()) + " answer(s)); retry";
+    StateDone done = std::move(job.done);
+    it = query_jobs_.erase(it);
+    done(false, 0, std::vector<Byte>(why.begin(), why.end()));
+  }
+}
+
 void TransferProxy::tick() {
-  if (jobs_.empty() && shard_jobs_.empty()) {
+  if (jobs_.empty() && shard_jobs_.empty() && query_jobs_.empty()) {
     return;
   }
   const auto now = Clock::now();
@@ -197,6 +310,7 @@ void TransferProxy::tick() {
   }
   dial_missing(now, connected);
   tick_shard(now, reachable);
+  tick_queries(now, reachable);
 
   for (auto it = jobs_.begin(); it != jobs_.end();) {
     Job& job = *it;

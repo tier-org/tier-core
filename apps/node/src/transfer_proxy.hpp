@@ -52,6 +52,12 @@ class TransferProxy {
   // When this node runs the multisig shard itself it hands a client's shard
   // request to its own ShardService (a frame cannot be sent to oneself).
   using LocalShard = std::function<void(std::span<const Byte> frame)>;
+  // Module state queries: done(ok, seq, state-or-error-text).
+  using StateDone =
+      std::function<void(bool ok, std::uint64_t seq, std::vector<Byte> data)>;
+  // A replica on this node answers a query locally: given the nonce, the kState
+  // payload ([nonce][mda][seq][state]) ShardService::state_reply_payload makes.
+  using LocalState = std::function<std::vector<Byte>(std::span<const Byte> nonce)>;
 
   TransferProxy(net::Node& node, codec::CommitteeVersion committee,
                 LocalVote local_vote = {}, LocalCommit local_commit = {},
@@ -72,6 +78,17 @@ class TransferProxy {
 
   // Run shard requests locally too (this node is a shard replica).
   void set_local_shard(LocalShard local) { local_shard_ = std::move(local); }
+  void set_local_state(LocalState local) { local_state_ = std::move(local); }
+
+  // Read a module instance's live state: ask every reachable committee member
+  // (shard replica), and answer once replicas holding more than a third of the
+  // committee weight returned the same (seq, state) for `mda` - at least one of
+  // them is honest. Fails after the timeout or if the replicas disagree.
+  void query_module(const crypto::Digest256& mda, StateDone done);
+
+  // A kState answer arrived: `payload` is the shard_message frame after its two
+  // header bytes ([nonce:8][mda:32][seq:8][state]).
+  void on_shard_state(const core::PeerId& from, std::span<const Byte> payload);
 
   // A transfer_vote arrived (wire Node::on_transfer_vote to this).
   void on_vote(std::span<const Byte> payload);
@@ -80,7 +97,7 @@ class TransferProxy {
   void tick();
 
   [[nodiscard]] std::size_t pending() const noexcept {
-    return jobs_.size() + shard_jobs_.size();
+    return jobs_.size() + shard_jobs_.size() + query_jobs_.size();
   }
 
  private:
@@ -102,8 +119,23 @@ class TransferProxy {
     Done done;
   };
 
+  struct QueryJob {
+    std::uint64_t nonce = 0;
+    crypto::Digest256 mda{};
+    std::set<core::PeerId> sent;
+    // member -> (seq, state) it answered
+    std::map<core::PeerId, std::pair<std::uint64_t, std::vector<Byte>>> answers;
+    Clock::time_point deadline;
+    StateDone done;
+  };
+
   void tick_shard(Clock::time_point now,
                   const std::vector<core::PeerId>& reachable);
+  void tick_queries(Clock::time_point now,
+                    const std::vector<core::PeerId>& reachable);
+  // Record one answer and finish the job if enough of them agree.
+  void add_answer(std::list<QueryJob>::iterator job, const core::PeerId& from,
+                  std::span<const Byte> payload);
 
   // Dial committee members that gossip an address but are not connected,
   // at most once per redial interval each.
@@ -115,12 +147,16 @@ class TransferProxy {
   LocalVote local_vote_;
   LocalCommit local_commit_;
   LocalShard local_shard_;
+  LocalState local_state_;
   crypto::Digest256 committee_hash_{};
   std::chrono::milliseconds timeout_;
   std::vector<core::PeerId> members_;  // sha256(node_key) per member
   std::map<core::PeerId, Clock::time_point> last_dial_;
   std::list<Job> jobs_;
   std::list<ShardJob> shard_jobs_;
+  std::list<QueryJob> query_jobs_;
+  std::map<core::PeerId, std::uint32_t> weight_of_;  // committee member weights
+  std::uint64_t total_weight_ = 0;
 };
 
 // Split "ip:port" / "[v6]:port" into host and port. nullopt if malformed.

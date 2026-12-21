@@ -17,6 +17,7 @@
 #include "tier/ledger/payment_wire.hpp"
 #include "tier/ledger/quorum.hpp"
 #include "tier/modules/multisig/multisig.hpp"
+#include "session.hpp"  // to_hex
 #include "wallet.hpp"
 
 namespace {
@@ -276,6 +277,104 @@ void run_multisig() {
         "outsider cannot approve a set-config");
 }
 
+// Multisig coins in the wallet: the genesis instance is tracked on open, its
+// genesis coin recorded under the MDA; a spend is planned from a free coin,
+// the commit marks the input spent and records the change for every member,
+// the change (a transaction coin) can be spent again with its proof, and a
+// payment into the multisig is recorded too.
+void run_multisig_coins(const fs::path& dir) {
+  namespace ms = tier::modules::multisig;
+  const auto c = make_committee(0x51);
+  const auto m1 = NodeIdentity::generate();
+  const auto m2 = NodeIdentity::generate();
+  const auto bob = NodeIdentity::generate();
+
+  tier::ledger::GenesisFile gen;
+  gen.committee = c.version;
+  tier::ledger::GenesisModule mod;
+  mod.type = ms::kType;
+  mod.salt.fill(0x06);
+  mod.threshold = 2;
+  mod.members = {m1.public_key(), m2.public_key()};
+  mod.mda = tier::codec::compute_module_address(
+      ms::kType, tier::crypto::ByteSpan(mod.salt.data(), mod.salt.size()));
+  gen.modules.push_back(mod);
+  gen.outputs.push_back(tier::codec::Output{
+      tier::ledger::Owner{tier::codec::kOwnerKindModule, mod.mda}, 0, 5000});
+  gen.outputs.push_back(tier::codec::Output{
+      tier::ledger::Owner{1, tier::client::owner_id_of(bob.public_key())}, 0, 70});
+
+  std::string err;
+  auto w1 = tier::client::open_wallet((dir / "m1.db").string(), kNetwork, gen,
+                                      m1.public_key(), err);
+  auto w2 = tier::client::open_wallet((dir / "m2.db").string(), kNetwork, gen,
+                                      m2.public_key(), err);
+  auto bw = tier::client::open_wallet((dir / "mbob.db").string(), kNetwork, gen,
+                                      bob.public_key(), err);
+  check(w1 && w2 && bw, "member wallets open");
+  if (!w1 || !w2 || !bw) {
+    return;
+  }
+  const std::string mda_hex = tier::client::to_hex(mod.mda);
+  auto ms_balance = [&](const tier::client::Wallet& w) {
+    std::uint64_t t = 0;
+    for (const auto& coin : w.store.spendable(mda_hex)) {
+      t += coin.amount;
+    }
+    return t;
+  };
+  const auto tracked = w1->store.multisig("foundation");
+  check(tracked && tracked->mda == mda_hex, "genesis multisig tracked as foundation");
+  check(ms_balance(*w1) == 5000, "multisig genesis coin recorded");
+
+  const tier::ledger::Owner to_bob{1, tier::client::owner_id_of(bob.public_key())};
+  const auto planned =
+      tier::client::plan_multisig_spend(*w1, mod.mda, to_bob, 1200, 0, {}, err);
+  check(planned.has_value(), "multisig spend planned from the genesis coin");
+  if (!planned) {
+    return;
+  }
+  const auto same = tier::client::plan_module_spend(gen, 0, to_bob.id, 1200, 0, err);
+  check(same && tier::ledger::transfer_hash(*same) ==
+                    tier::ledger::transfer_hash(planned->transfer),
+        "same tx as the genesis-index builder");
+  check(!tier::client::plan_multisig_spend(*w1, mod.mda, to_bob, 1200, 0,
+                                           {planned->coin.coin_id}, err)
+             .has_value(),
+        "a coin of an open proposal is skipped");
+
+  const auto parcel = certify(c, planned->transfer);
+  (void)tier::client::ingest_parcel(*w1, parcel);
+  check(ms_balance(*w1) == 3800, "proposer: input spent, change recorded");
+  const auto got2 = tier::client::ingest_parcel(*w2, parcel);
+  check(got2.size() == 1 && ms_balance(*w2) == 3800,
+        "other member: input spent, change recorded");
+
+  // Spend the change (a transaction-kind module coin).
+  const auto planned2 =
+      tier::client::plan_multisig_spend(*w2, mod.mda, to_bob, 800, 0, {}, err);
+  check(planned2.has_value() && planned2->transfer.input_proofs.size() == 1,
+        "change coin spend carries its input proof");
+  if (planned2) {
+    const auto rebuilt =
+        tier::client::module_transfer_from_body(*w1, planned2->transfer.body, err);
+    check(rebuilt && tier::ledger::encode_transfer_submit(*rebuilt) ==
+                         tier::ledger::encode_transfer_submit(planned2->transfer),
+          "any member rebuilds the submit-ready transfer from the body");
+  }
+
+  // Bob pays into the multisig.
+  const tier::ledger::Owner to_ms{tier::codec::kOwnerKindModule, mod.mda};
+  const auto pay = tier::client::plan_payment_to(*bw, bob, to_ms, 50, 0, err);
+  check(pay.has_value(), "bob plans a payment into the multisig");
+  if (pay) {
+    const auto pparcel = certify(c, pay->transfer);
+    const auto in = tier::client::ingest_parcel(*w1, pparcel);
+    check(in.size() == 1 && in[0].owner_id == mda_hex && ms_balance(*w1) == 3850,
+          "payment into the multisig recorded by a member");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -284,6 +383,7 @@ int main() {
   fs::create_directories(dir);
   run(dir);
   run_multisig();
+  run_multisig_coins(dir);
   fs::remove_all(dir);
   if (g_failures == 0) {
     std::puts("tier_wallet: all checks passed");

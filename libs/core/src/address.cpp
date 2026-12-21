@@ -17,6 +17,9 @@ namespace {
 constexpr char kCharset[] = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 constexpr std::uint32_t kBech32mConst = 0x2bc830a3U;
 constexpr char kHrp[] = "tier";
+// State-module addresses (a multisig MDA): a different prefix in the checksum,
+// so a module address never verifies as a key address or the other way round.
+constexpr char kModuleHrp[] = "tierm";
 constexpr std::size_t kDataSymbols = 52;    // ceil(32 bytes * 8 / 5)
 constexpr std::size_t kChecksumSymbols = 6;
 constexpr std::size_t kBodyLen = kDataSymbols + kChecksumSymbols;  // 58
@@ -37,9 +40,8 @@ std::uint32_t polymod(const std::vector<std::uint8_t>& values) {
 }
 
 // hrp_expand("tier"): high bits, a 0 separator, then low bits.
-std::vector<std::uint8_t> hrp_expand() {
+std::vector<std::uint8_t> hrp_expand(std::string_view hrp) {
   std::vector<std::uint8_t> out;
-  const std::string_view hrp(kHrp);
   out.reserve(hrp.size() * 2 + 1);
   for (const char c : hrp) out.push_back(static_cast<std::uint8_t>(c) >> 5);
   out.push_back(0);
@@ -81,11 +83,11 @@ bool convertbits(const std::vector<std::uint8_t>& in, int from_bits, int to_bits
   return true;
 }
 
-std::string encode_body(const PeerId& id) {
+std::string encode_body(const PeerId& id, std::string_view hrp) {
   std::vector<std::uint8_t> data5;
   convertbits(std::vector<std::uint8_t>(id.begin(), id.end()), 8, 5, true, data5);
 
-  std::vector<std::uint8_t> values = hrp_expand();
+  std::vector<std::uint8_t> values = hrp_expand(hrp);
   values.insert(values.end(), data5.begin(), data5.end());
   for (std::size_t i = 0; i < kChecksumSymbols; ++i) values.push_back(0);
   const std::uint32_t pm = polymod(values) ^ kBech32mConst;
@@ -99,15 +101,8 @@ std::string encode_body(const PeerId& id) {
   return out;
 }
 
-}  // namespace
-
-std::string address_from_id(const PeerId& id) { return encode_body(id); }
-
-std::string address_from_id_prefixed(const PeerId& id) {
-  return std::string(kHrp) + "1" + encode_body(id);
-}
-
-std::optional<PeerId> id_from_address(std::string_view address) {
+std::optional<PeerId> decode_address(std::string_view address,
+                                    std::string_view hrp) {
   // Reject mixed case (BIP173), then normalize to lower.
   bool has_lower = false;
   bool has_upper = false;
@@ -125,7 +120,7 @@ std::optional<PeerId> id_from_address(std::string_view address) {
   // Strip an optional visible "tier1" prefix. A prefix-less body is pure
   // charset, which excludes 'i' and '1', so it can never begin with "tier1" -
   // the detection is unambiguous.
-  const std::string prefix = std::string(kHrp) + "1";
+  const std::string prefix = std::string(hrp) + "1";
   if (s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0) {
     s.erase(0, prefix.size());
   }
@@ -139,7 +134,7 @@ std::optional<PeerId> id_from_address(std::string_view address) {
     values.push_back(static_cast<std::uint8_t>(idx));
   }
 
-  std::vector<std::uint8_t> checked = hrp_expand();
+  std::vector<std::uint8_t> checked = hrp_expand(hrp);
   checked.insert(checked.end(), values.begin(), values.end());
   if (polymod(checked) != kBech32mConst) return std::nullopt;
 
@@ -151,6 +146,26 @@ std::optional<PeerId> id_from_address(std::string_view address) {
   PeerId id{};
   for (std::size_t i = 0; i < id.size(); ++i) id[i] = bytes[i];
   return id;
+}
+
+}  // namespace
+
+std::string address_from_id(const PeerId& id) { return encode_body(id, kHrp); }
+
+std::string address_from_id_prefixed(const PeerId& id) {
+  return std::string(kHrp) + "1" + encode_body(id, kHrp);
+}
+
+std::optional<PeerId> id_from_address(std::string_view address) {
+  return decode_address(address, kHrp);
+}
+
+std::string module_address_from_id(const PeerId& id) {
+  return encode_body(id, kModuleHrp);
+}
+
+std::optional<PeerId> module_id_from_address(std::string_view address) {
+  return decode_address(address, kModuleHrp);
 }
 
 }  // namespace tier::core

@@ -43,6 +43,27 @@ const char* const kForeign =
 int main() {
   const PeerId vec = id_from_hex(kVecHex);
 
+  // --- module (multisig) addresses: same length, never a key address ---
+  {
+    const std::string m = tier::core::module_address_from_id(vec);
+    check(m.size() == 58, "module address has the key address length");
+    check(m.substr(0, 52) == std::string(kVecElided).substr(0, 52) &&
+              m != kVecElided,
+          "same data symbols, different checksum");
+    const auto back = tier::core::module_id_from_address(m);
+    check(back && *back == vec, "module address decodes to the id");
+    const auto pre = tier::core::module_id_from_address("tierm1" + m);
+    check(pre && *pre == vec, "tierm1-prefixed form decodes too");
+    check(!tier::core::id_from_address(m), "module address is not a key address");
+    check(!tier::core::id_from_address("tierm1" + m),
+          "prefixed module address is not a key address");
+    check(!tier::core::module_id_from_address(kVecElided),
+          "key address is not a module address");
+    check(!tier::core::module_id_from_address(
+              tier::core::address_from_id_prefixed(vec)),
+          "prefixed key address is not a module address");
+  }
+
   // --- known vector, both forms ---
   check(tier::core::address_from_id(vec) == kVecElided,
         "elided encoding matches vector");

@@ -49,6 +49,8 @@ enum class MsgType : std::uint8_t {
   kLookupResult = 15,        // node -> client: the record, if the node knows it
   kNodeInfo = 16,            // node -> client: this node's device id (after AuthOk)
   kDelegate = 17,            // client -> node: authorize the node to enroll us
+  kModuleQuery = 18,         // client -> node: current state of a module (MDA)
+  kModuleState = 19,         // node -> client: that state, agreed by > f members
 };
 
 inline constexpr std::size_t kMsgIdLen = 16;
@@ -129,10 +131,27 @@ struct Delegate {
   std::vector<Byte> credential;
 };
 
+// Ask for the live state of a state-module instance by its address (MDA): the
+// node queries the committee's shard replicas and answers once more than a
+// third of the committee weight returned the same state at the same sequence
+// (so at least one honest replica vouches for it).
+struct ModuleQuery {
+  Pubkey mda{};
+};
+// ok: `state` is the module's encoded state (multisig::decode_state) as of
+// committed sequence `seq`. !ok: `state` holds a short error text.
+struct ModuleState {
+  Pubkey mda{};
+  bool ok = false;
+  std::uint64_t seq = 0;
+  std::vector<Byte> state;
+};
+
 using Message =
     std::variant<Hello, Challenge, Auth, AuthOk, Register, SendSealed, Subscribe,
                  Deliver, Ack, SubmitTransfer, SubmitShardEnvelope, SubmitResult,
-                 Error, Lookup, LookupResult, NodeInfo, Delegate>;
+                 Error, Lookup, LookupResult, NodeInfo, Delegate, ModuleQuery,
+                 ModuleState>;
 
 // Encode exactly one message to its canonical bytes ([type:u8][body]).
 [[nodiscard]] std::vector<Byte> encode(const Message& m);

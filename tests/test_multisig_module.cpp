@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "tier/codec/defs.hpp"
+#include "tier/codec/hash.hpp"
+#include "tier/codec/transfer.hpp"
 #include "tier/crypto/ed25519.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/crypto/primitives.hpp"
@@ -235,6 +237,63 @@ void test_set_config_rotation() {
   check(!stale.ok, "stale-epoch set-config rejected (replay guard)");
 }
 
+// A spend approval can carry the transfer body (plus recipient key hints): the
+// module accepts it only if the body hashes to the tx_hash, keeps it in the
+// proposal for the other signers, and a later approval need not repeat it.
+void test_spend_with_body() {
+  Signers s = make_signers(3);
+  ms::MultisigModule mod;
+  Instance inst = Instance::create(mod, cfg(2, s.pubs));
+  const std::vector<Byte> body = {0x01, 0x02, 0x03, 0x04, 0x05};
+  const Digest256 tx = tier::codec::tagged_hash(
+      tier::codec::kTransferDomain, ByteSpan(body.data(), body.size()));
+  const Ed25519PublicKey hint = s.pubs[2];
+  const auto payload =
+      ms::encode_spend_payload(ByteSpan(body.data(), body.size()), {hint});
+
+  const auto decoded = ms::decode_spend_payload(ByteSpan(payload.data(), payload.size()));
+  check(decoded && decoded->hints.size() == 1 && decoded->hints[0] == hint &&
+            std::vector<Byte>(decoded->body.begin(), decoded->body.end()) == body,
+        "spend payload round-trips");
+
+  auto with_payload = [&](std::uint16_t idx, const Digest256& digest,
+                          const std::vector<Byte>& p) {
+    const std::vector<Byte> sig =
+        s.ids[idx].signer().sign(ByteSpan(digest.data(), digest.size()));
+    return ms::encode_spend_approve_with_body(digest, idx,
+                                              ByteSpan(sig.data(), sig.size()),
+                                              ByteSpan(p.data(), p.size()));
+  };
+
+  // A body that does not hash to the signed tx is refused.
+  const Digest256 other = tx_filled(0x77);
+  check(!inst.submit(with_payload(0, other, payload)).ok,
+        "body not matching the tx_hash is rejected");
+  // A malformed payload is refused.
+  const std::vector<Byte> junk = {0x00, 0x09, 0x01};
+  check(!inst.submit(with_payload(0, tx, junk)).ok, "malformed payload rejected");
+
+  check(inst.submit(with_payload(0, tx, payload)).ok, "approval with body");
+  {
+    auto st = ms::decode_state(inst.state());
+    check(st && st->pending.size() == 1 && st->pending[0].payload == payload,
+          "proposal keeps the payload");
+  }
+  ApplyResult fin = inst.submit(approve_req(s, tx, 1));  // no body this time
+  check(fin.ok && fin.outputs.size() == 1, "plain approval completes it");
+  auto st = ms::decode_state(inst.state());
+  check(st && st->pending.empty() && st->authorized.size() == 1,
+        "authorized after threshold");
+
+  // A proposal opened without a body takes the body from a later approval.
+  Instance inst2 = Instance::create(mod, cfg(3, s.pubs));
+  check(inst2.submit(approve_req(s, tx, 0)).ok, "bodiless first approval");
+  check(inst2.submit(with_payload(1, tx, payload)).ok, "second brings the body");
+  auto st2 = ms::decode_state(inst2.state());
+  check(st2 && st2->pending.size() == 1 && st2->pending[0].payload == payload,
+        "body attached by a later approval");
+}
+
 }  // namespace
 
 int main() {
@@ -244,6 +303,7 @@ int main() {
   test_one_of_one();
   test_bad_config();
   test_set_config_rotation();
+  test_spend_with_body();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);
     return 1;

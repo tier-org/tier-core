@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -68,6 +69,14 @@ std::optional<PlannedSpend> plan_payment(const Wallet& w,
                                          std::uint64_t amount, std::uint64_t fee,
                                          std::string& err);
 
+// The same, to any owner: a key (kind 1, sha256(pubkey)) or a module (kind 3,
+// its MDA - paying into a multisig).
+std::optional<PlannedSpend> plan_payment_to(const Wallet& w,
+                                            const tier::crypto::NodeIdentity& id,
+                                            const tier::ledger::Owner& recipient,
+                                            std::uint64_t amount,
+                                            std::uint64_t fee, std::string& err);
+
 // Decode a payment parcel (an encoded transfer_commit) and check it: the right
 // network, a certificate for exactly this transfer, valid under the genesis
 // committee. nullopt if any check fails.
@@ -79,8 +88,10 @@ std::optional<tier::ledger::CommitMessage> verify_parcel(
 void apply_own_spend(Wallet& w, const PlannedSpend& spend,
                      const std::vector<std::uint8_t>& parcel);
 
-// Take in a received parcel: verify it and record every output we own.
-// Returns the coins added (empty if the parcel is invalid or pays us nothing).
+// Take in a received parcel: verify it and record every output we own - ours
+// and those of the multisigs the wallet tracks (owner id = the MDA) - and mark
+// any of our coins it consumed as spent. Returns the coins added (empty if the
+// parcel is invalid or pays us nothing). Also used on our own commits.
 std::vector<tier::cli::WalletCoin> ingest_parcel(
     Wallet& w, const std::vector<std::uint8_t>& parcel);
 
@@ -97,16 +108,49 @@ std::vector<tier::cli::WalletCoin> ingest_parcel(
 std::optional<tier::ledger::GenesisModule> genesis_multisig(
     const tier::ledger::GenesisFile& genesis, std::string& err);
 
+// The wallet tracks the multisigs in its store (created, added by address, and
+// the genesis one, registered as "foundation" on open); their coins are stored
+// with owner_id = hex(MDA).
+
+// Choose one free asset-0 coin of multisig `mda` covering amount + fee (coins
+// in `busy` - inputs of open proposals - are skipped) and build the keyless
+// spend paying `recipient`, change back to the multisig.
+std::optional<PlannedSpend> plan_multisig_spend(
+    const Wallet& w, const tier::crypto::Digest256& mda,
+    const tier::ledger::Owner& recipient, std::uint64_t amount,
+    std::uint64_t fee, const std::set<std::string>& busy, std::string& err);
+
+// The submit-ready transfer for an authorized multisig spend body: zero
+// witnesses, and the parent proof of every transaction input from the wallet's
+// coin store. nullopt (with `err`) if a proof is missing.
+std::optional<tier::ledger::Transfer> module_transfer_from_body(
+    const Wallet& w, const tier::ledger::TransferBody& body, std::string& err);
+
+// Track the genesis multisig in `store` as "foundation" (or
+// "foundation-<mda8>" if that label is taken), unless already tracked.
+void register_genesis_multisig(tier::cli::WalletStore& store,
+                               const tier::ledger::GenesisFile& genesis);
+
 // Wrap a module request as [ControlType::shard_message][kSubmit][request].
 [[nodiscard]] std::vector<std::uint8_t> shard_submit_frame(
     const std::vector<std::uint8_t>& request);
 
 // A spend approval by `signer` (must be one of `members`; its index is its
-// position), as a ready shard frame.
+// position), as a ready shard frame. `body` (a multisig::encode_spend_payload,
+// may be empty) rides along so the other signers can read the spend from the
+// state.
 std::optional<std::vector<std::uint8_t>> multisig_approve_frame(
     const std::vector<tier::crypto::Ed25519PublicKey>& members,
     const tier::crypto::NodeIdentity& signer,
-    const tier::crypto::Digest256& tx_hash, std::string& err);
+    const tier::crypto::Digest256& tx_hash, std::string& err,
+    const std::vector<std::uint8_t>& body = {});
+
+// An approval of an already proposed set-config `payload` (as the state holds
+// it).
+std::optional<std::vector<std::uint8_t>> multisig_set_config_payload_frame(
+    const std::vector<tier::crypto::Ed25519PublicKey>& members,
+    const tier::crypto::NodeIdentity& signer,
+    const std::vector<std::uint8_t>& payload, std::string& err);
 
 // A set-config approval: change to `new_threshold` of `new_members` at config
 // epoch `epoch` (must equal the instance's current epoch; genesis is 0).

@@ -272,9 +272,27 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
                       reply(id, gateway::SubmitResult{ok, std::move(detail)});
                     }
                   });
+        } else if constexpr (std::is_same_v<T, gateway::ModuleQuery>) {
+          if (!s.authed) {
+            reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
+            return;
+          }
+          const gateway::Pubkey mda = msg.mda;
+          if (!module_query_) {
+            const std::string why = "module queries not available on this node";
+            reply(id, gateway::ModuleState{mda, false, 0,
+                                           std::vector<Byte>(why.begin(), why.end())});
+            return;
+          }
+          module_query_(mda, [this, id, mda](bool ok, std::uint64_t seq,
+                                             std::vector<Byte> data) {
+            if (sessions_.find(id) != sessions_.end()) {
+              reply(id, gateway::ModuleState{mda, ok, seq, std::move(data)});
+            }
+          });
         } else {
-          // Challenge/AuthOk/Deliver/SubmitResult/Error/LookupResult/NodeInfo
-          // are server->client only.
+          // Challenge/AuthOk/Deliver/SubmitResult/Error/LookupResult/NodeInfo/
+          // ModuleState are server->client only.
           reply(id, gateway::Error{kErrProtocol, "unexpected message"});
           listener_.close(id);
         }

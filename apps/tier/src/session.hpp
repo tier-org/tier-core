@@ -12,6 +12,7 @@
 #include "tier/app/frame.hpp"
 #include "tier/crypto/ed25519.hpp"
 #include "tier/crypto/identity.hpp"
+#include "tier/crypto/primitives.hpp"
 #include "tier/gateway/protocol.hpp"
 #include "tier/msg/sealed.hpp"
 
@@ -112,6 +113,17 @@ class Session {
   std::optional<SubmitOutcome> submit_shard(const std::vector<std::uint8_t>& frame,
                                             int timeout_ms = 10000);
 
+  // The live state of a state-module instance (by MDA), as agreed by more than
+  // a third of the committee (tierd checks that). ok=false: `state` is the
+  // reason. nullopt if tierd did not answer.
+  struct ModuleStateOutcome {
+    bool ok = false;
+    std::uint64_t seq = 0;
+    std::vector<std::uint8_t> state;
+  };
+  std::optional<ModuleStateOutcome> query_module(
+      const tier::crypto::Digest256& mda, int timeout_ms = 10000);
+
   [[nodiscard]] bool connected() const noexcept { return !client_.closed(); }
   [[nodiscard]] std::size_t dropped() const noexcept { return dropped_; }
 
@@ -148,6 +160,28 @@ class Session {
 // for compatibility, 64 hex characters.
 [[nodiscard]] std::string address_of(const Ed25519PublicKey& pub);
 [[nodiscard]] std::optional<Ed25519PublicKey> parse_pubkey(const std::string& s);
+
+// Read a module's live state without an identity of ours: authenticate with a
+// throwaway key (no directory enrollment, no registration) and ask once. The
+// state is public. nullopt with `err` if tierd is unreachable or silent.
+[[nodiscard]] std::optional<Session::ModuleStateOutcome> query_module_anonymous(
+    const std::string& socket_path, const tier::crypto::Digest256& mda,
+    std::string& err, int timeout_ms = 10000);
+
+// A multisig (state module) address over its MDA: the same 58 characters as a
+// key address, but checksummed under another prefix ("tierm"), so it never
+// parses as a key address and vice versa.
+[[nodiscard]] std::string module_address_of(const tier::crypto::Digest256& mda);
+[[nodiscard]] std::optional<tier::crypto::Digest256> parse_module_address(
+    const std::string& s);
+
+// Who a payment goes to: a key (tier address / 64 hex) or a multisig address.
+struct Recipient {
+  bool module = false;
+  Ed25519PublicKey key{};         // when !module
+  tier::crypto::Digest256 mda{};  // when module
+};
+[[nodiscard]] std::optional<Recipient> parse_recipient(const std::string& s);
 
 // A fresh random app-level message id.
 [[nodiscard]] std::array<std::uint8_t, tier::app::kMsgIdLen> new_msg_id();

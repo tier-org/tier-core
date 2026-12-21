@@ -68,6 +68,17 @@ using tier::codec::TransferBody;
     std::uint16_t output_index, const Owner& recipient, std::uint64_t amount,
     std::uint64_t fee);
 
+// The module counterpart of build_tx_spend: spend ONE module-owned coin that a
+// prior transaction created (e.g. a multisig's change). Keyless like
+// build_genesis_module_spend (zero owner_pub and witness; the module authority
+// attests the tx_hash), with the parent body + certificate as its input proof.
+// Change returns to the same module. nullopt if the output is not module-owned,
+// out of range, amount == 0, or amount + fee exceeds the coin.
+[[nodiscard]] std::optional<Transfer> build_tx_module_spend(
+    const CommitteeVersion& committee, const TransferBody& parent_body,
+    const Certificate& parent_cert, std::uint16_t output_index,
+    const Owner& recipient, std::uint64_t amount, std::uint64_t fee);
+
 // One output of a committed transfer that a given owner holds, with its derived
 // coin_id - what a wallet records as a spendable coin (received payment or
 // change).

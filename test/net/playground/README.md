@@ -4,7 +4,8 @@ Four validators and two client nodes in Docker, set up the way mainnet is:
 packaged config (`/etc/tier/tierd.toml` with only `preset`, `network`, `seeds`),
 genesis at the packaged path (`/usr/share/tier/genesis/localnet.json`),
 payments and the foundation-multisig shard switched on by genesis alone, a
-2-of-4 multisig created by its signers and paid out from by approvals. The
+2-of-4 multisig created by its signers, paid out from by approvals, funded
+and rotated. The
 network is an internal Docker bridge named `localnet`: it cannot reach mainnet.
 
 Nodes: `val1`..`val4` (validators, committee of genesis) and `alice`, `bob`
@@ -48,12 +49,13 @@ In **val1** only (another `create` would make a different multisig - new salt,
 new address):
 
 ```sh
-tier wallet multisig create fund --threshold 2 \
+tier wallet multisig create foundation --threshold 2 \
   --member <addr-val1> --member <addr-val2> --member <addr-val3> --member <addr-val4>
 ```
 
-Copy the `{ "type": 1, "salt": ..., "members": [...] }` object it prints. In
-the **host** window:
+It prints the multisig address and a
+`{ "type": 1, "salt": ..., "members": [...] }` object. Copy the object. In the
+**host** window:
 
 ```sh
 ./test/net/playground/playground.sh genesis      # paste the object, then Ctrl-D
@@ -64,6 +66,14 @@ weight 1; the multisig; 1e18 to the multisig), checks it with
 `tierctl genesis show`, installs it on every node and restarts them, then waits
 for `payments: validator active` and `shard: active` on all four validators.
 `playground.sh status` shows the same at any time.
+
+The other signers need no `create`: every wallet tracks the genesis multisig as
+`foundation` on its own. Any wallet can look at it, no passphrase needed:
+
+```sh
+tier wallet multisig ls
+tier wallet multisig show foundation   # live signers, threshold, proposals, balance
+```
 
 ## 4. Pay out from the fund (2 of 4 approvals)
 
@@ -76,30 +86,75 @@ tier wallet receive alice --wait 1
 
 Her address is what `id new` printed (`tier wallet id show alice` repeats it).
 
-**val1** proposes a spend of the genesis coin to alice:
+**val1** proposes the payment. The wallet picks a coin of the multisig, puts
+the transfer into the proposal, and approves it as val1 (1 of 2):
 
 ```sh
-tier wallet multisig send signer --coin 0 --to <alice-addr> --amount 1000000000000
+tier wallet multisig send signer foundation <alice-addr> 1000000000000
 ```
 
-It prints the tx hash. **val1** and **val2** approve it:
+It prints the proposal hash. **val2** looks at it and approves:
 
 ```sh
-tier wallet multisig approve signer <tx-hash>
+tier wallet multisig show foundation
+tier wallet multisig approve signer foundation <hash>    # shows amount and recipient, asks y/N
 ```
 
-**val1** commits it once two approvals are in:
+Proposals show the recipient's tier address (checked against the transfer).
+The approval that reaches the threshold also submits the spend and hands the
+parcel to alice and to every signer. If that submit did not get through, any
+signer who proposed or approved it can retry:
+`tier wallet multisig submit signer foundation <hash>`.
+
+**alice** takes the payment in; the signers take in the multisig's change:
 
 ```sh
-tier wallet multisig send signer --coin 0 --to <alice-addr> --amount 1000000000000 --submit
+tier wallet receive alice --wait 5 && tier wallet balance alice    # alice
+tier wallet receive signer --wait 5                                # each signer
 ```
 
-**alice** takes the payment in:
+## 4a. Pay into the fund
+
+Anyone can pay to the multisig address; the parcel goes to every signer.
+**alice**:
 
 ```sh
-tier wallet receive alice --wait 5
-tier wallet balance alice
+tier wallet pay alice <multisig-address> 5000
 ```
+
+Each signer: `tier wallet receive signer --wait 5`, then
+`tier wallet multisig show foundation` lists the new balance. A multisig
+address has the same length as a person's but its own checksum, so one is
+never taken for the other (`pay` says which it is paying), and `pay` refuses a
+multisig address no committee runs.
+
+## 4b. Rotate a signer (the address stays)
+
+Say val4's key is to be replaced. **val4** makes a new key:
+
+```sh
+tier wallet id new signer2
+```
+
+**val1** proposes the new set: the same threshold, val4's old key swapped for
+`signer2`:
+
+```sh
+tier wallet multisig set-config signer foundation --threshold 2 \
+  --member <addr-val1> --member <addr-val2> --member <addr-val3> --member <addr-val4-signer2>
+```
+
+**val2** approves it (`show` prints it as a set-config proposal with the new
+member list):
+
+```sh
+tier wallet multisig approve signer foundation <hash>
+```
+
+`tier wallet multisig show foundation` now reports config epoch 1 and the new
+signers under the same address. val4 signs with `signer2` from now on;
+the old key's approvals are refused. Proposals still open at the moment of a
+rotation are dropped and have to be proposed again.
 
 ## 5. Client to client: money and messages
 

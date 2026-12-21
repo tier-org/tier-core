@@ -55,13 +55,19 @@ inline constexpr char kSetConfigDomain[] = "tier-ms-setcfg-v1";
 inline constexpr std::size_t kMaxMembers = 64;
 inline constexpr std::size_t kMaxPending = 1024;     // open proposals
 inline constexpr std::size_t kMaxAuthorized = 65535;  // retained authorizations
+// A spend proposal may carry the transfer body it approves (so every signer can
+// read it from the state); bounded to keep the state small.
+inline constexpr std::size_t kMaxSpendPayload = 4096;
 
-// One open proposal: the digest being approved, its op/payload (so the quorum
+// One open proposal (payload: a spend payload, see encode_spend_payload, or the
+// set-config bytes): the digest being approved, its op/payload (so the quorum
 // knows what to execute), and who has approved it so far.
 struct Proposal {
   std::uint8_t op = kOpSpend;
   Digest256 digest{};                    // signed digest (== tx_hash for a spend)
-  std::vector<Byte> payload;             // empty for a spend; set-config bytes
+  // spend: the spend payload (encode_spend_payload), or empty if no approval
+  // carried it; set-config: the set-config bytes.
+  std::vector<Byte> payload;
   std::vector<std::uint16_t> approvers;  // member indices, in approval order
 };
 
@@ -91,6 +97,28 @@ struct MultisigState {
                                                      std::uint16_t member_index,
                                                      ByteSpan signature);
 
+// A spend proposal's payload: [body_len:u16][transfer body][hint keys:32 x n].
+// The body is codec::encode_transfer_body of the spend (the module checks
+// tagged_hash(kTransferDomain, body) == tx_hash). The hints are the public keys
+// of key-owned recipients, so signers can show tier addresses (an output names
+// only sha256(key)); they are NOT checked by the module - a client must accept
+// a hint only if sha256(hint) equals an output owner id.
+struct SpendPayload {
+  ByteSpan body;  // views into the decoded payload
+  std::vector<Ed25519PublicKey> hints;
+};
+[[nodiscard]] std::vector<Byte> encode_spend_payload(
+    ByteSpan transfer_body, const std::vector<Ed25519PublicKey>& hints);
+[[nodiscard]] std::optional<SpendPayload> decode_spend_payload(ByteSpan payload);
+
+// The same as encode_spend_approve, carrying a spend payload
+// (encode_spend_payload). The module verifies the body against tx_hash and
+// keeps the payload in the proposal, so the other signers can read the spend
+// before approving. The first approval should carry it.
+[[nodiscard]] std::vector<Byte> encode_spend_approve_with_body(
+    const Digest256& tx_hash, std::uint16_t member_index, ByteSpan signature,
+    ByteSpan spend_payload);
+
 // The canonical set-config payload: the epoch it applies to (must equal the
 // instance's current config_epoch) plus the NEW threshold and member set.
 [[nodiscard]] std::vector<Byte> encode_set_config_payload(
@@ -105,6 +133,15 @@ struct MultisigState {
 // full payload rides along so every replica can execute the change at threshold.
 [[nodiscard]] std::vector<Byte> encode_set_config_approve(
     ByteSpan payload, std::uint16_t member_index, ByteSpan signature);
+
+// A set-config payload decoded (for showing a pending rotation to signers).
+struct SetConfigChange {
+  std::uint64_t epoch = 0;  // the config epoch it applies to
+  std::uint16_t threshold = 0;
+  std::vector<Ed25519PublicKey> members;
+};
+[[nodiscard]] std::optional<SetConfigChange> decode_set_config_payload(
+    ByteSpan payload);
 
 // Decode the serialized instance state (for M3/tests/inspection). nullopt on any
 // malformed encoding.
