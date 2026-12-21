@@ -45,7 +45,7 @@ C/C++ toolchain are needed:
 | `vendor/openssl` | Git submodule        | TLS and crypto primitives (built static)  |
 | `vendor/ngtcp2`  | Git submodule        | QUIC transport                            |
 | `vendor/lmdb`    | Git submodule        | Node coin store                           |
-| `vendor/ftxui`   | Git submodule        | `tier-messenger` terminal UI              |
+| `vendor/ftxui`   | Git submodule        | `tier messenger` terminal UI              |
 | `vendor/sqlite`  | Checked in (amalgamation) | `tierctl` wallet and messenger stores |
 
 ## Getting the source
@@ -89,7 +89,7 @@ raising it or using a bare `-j`.
 |-------------------------|---------|--------|
 | `TIER_SANITIZE`         | `ON`    | Build Tier code with AddressSanitizer and UndefinedBehaviorSanitizer. Vendored code is never instrumented. |
 | `TIER_WERROR`           | `ON`    | Treat compiler warnings as errors. |
-| `TIER_MESSENGER`        | `ON`    | Build `tier-messenger`. Turn off for a node-only build without FTXUI. |
+| `TIER_MESSENGER`        | `ON`    | Build the `tier messenger` TUI into `tier`. Turn off for a build without FTXUI. |
 | `TIER_FUZZ`             | `OFF`   | Build the libFuzzer targets in `fuzz/`. Requires Clang. |
 | `TIER_VERSION_OVERRIDE` | empty   | Use this version string instead of deriving one from Git. |
 
@@ -102,7 +102,6 @@ The release build turns sanitizers and `-Werror` off.
 |------------------|------------------------------|
 | `tierd`          | `apps/node/tierd`            |
 | `tierctl`        | `apps/cli/tierctl`           |
-| `tier-messenger` | `apps/messenger/tier-messenger` |
 | `tier-agent`     | `apps/agent/tier-agent`      |
 | `tier-vanity`    | `apps/vanity/tier-vanity`    |
 | `tier`           | `apps/tier/tier`             |
@@ -208,7 +207,7 @@ JOBS=2 MEM_MAX=4G make run-tests
 ## End-to-end tests
 
 The end-to-end tests in `test/net/` start small Tier networks in Docker
-containers and drive them with `tierctl`. Each network runs on an internal
+containers and drive them with `tierctl` (and `tier`, in `e2e-clients.sh`). Each network runs on an internal
 Docker bridge with no route to the internet, uses a private network name
 (`TIER_NETWORK=localnet`) and replaces the baked-in production seeds with
 `TIER_SEEDS`. The tests cannot reach the public Tier network.
@@ -221,6 +220,7 @@ Docker bridge with no route to the internet, uses a private network name
 | `e2e-mesh.sh`     | yes   | All-role mesh: delivery and receipts |
 | `e2e-agent.sh`    | yes   | `tier-agent` telemetry through a communicator to a collector |
 | `e2e-payments.sh` | yes   | Spending genesis coins and rejecting double spends |
+| `e2e-clients.sh`  | yes   | `tier msg` and `tier wallet` between clients on different nodes: offline and live messages, receipts, payments (genesis and multi-hop) |
 | `e2e-wallet.sh`   | no    | `tierctl wallet`: delivery, multi-hop spend, offline recipient and resend |
 
 `make run-e2e` runs every script marked "In CI" with binaries from

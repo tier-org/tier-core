@@ -17,6 +17,7 @@ constexpr std::uint16_t kErrUnauthenticated = 2;
 constexpr std::uint16_t kErrAuthFailed = 3;
 constexpr std::uint16_t kErrProtocol = 4;
 constexpr std::uint16_t kErrForward = 5;
+constexpr std::uint16_t kErrDelegate = 6;
 
 tier::crypto::Ed25519PublicKey as_pub(const gateway::Pubkey& p) {
   tier::crypto::Ed25519PublicKey k{};
@@ -83,9 +84,11 @@ void GatewayServer::queue_and_maybe_deliver(const gateway::Pubkey& recipient,
   (void)mailbox_.enqueue(span_of(recipient), sealed);
   const auto oit = online_.find(recipient);
   if (oit != online_.end()) {
-    const auto sit = sessions_.find(oit->second);
-    if (sit != sessions_.end() && sit->second.subscribed) {
-      deliver_pending(oit->second, recipient);
+    for (const ConnId conn : oit->second) {
+      const auto sit = sessions_.find(conn);
+      if (sit != sessions_.end() && sit->second.subscribed) {
+        deliver_pending(conn, recipient);
+      }
     }
   }
 }
@@ -100,8 +103,11 @@ void GatewayServer::on_close(ConnId id) {
   if (it != sessions_.end()) {
     if (it->second.authed) {
       const auto oit = online_.find(it->second.pubkey);
-      if (oit != online_.end() && oit->second == id) {
-        online_.erase(oit);
+      if (oit != online_.end()) {
+        oit->second.erase(id);
+        if (oit->second.empty()) {
+          online_.erase(oit);
+        }
       }
     }
     sessions_.erase(it);
@@ -121,6 +127,14 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
       [&](const auto& msg) {
         using T = std::decay_t<decltype(msg)>;
         if constexpr (std::is_same_v<T, gateway::Hello>) {
+          if (s.authed) {  // re-handshake: drop the old identity's entry
+            if (const auto oit = online_.find(s.pubkey); oit != online_.end()) {
+              oit->second.erase(id);
+              if (oit->second.empty()) {
+                online_.erase(oit);
+              }
+            }
+          }
           s.pubkey = msg.pubkey;
           s.authed = false;
           tier::crypto::random_bytes(s.challenge);
@@ -136,8 +150,11 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
             return;
           }
           s.authed = true;
-          online_[s.pubkey] = id;  // last attach wins for this identity
+          online_[s.pubkey].insert(id);
           reply(id, gateway::AuthOk{});
+          if (node_id_) {
+            reply(id, gateway::NodeInfo{*node_id_});
+          }
         } else if constexpr (std::is_same_v<T, gateway::Register>) {
           if (!s.authed) {
             reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
@@ -177,13 +194,43 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
           r.pubkey = msg.pubkey;
           auto rec = mailbox_.get_record(span_of(msg.pubkey));
           if (!rec && lookup_) {
-            rec = lookup_(msg.pubkey);
+            // Not ours: ask the network. The answer comes later; the client
+            // matches it by pubkey, so other traffic may interleave.
+            const gateway::Pubkey want = msg.pubkey;
+            const gateway::Pubkey asker = s.pubkey;
+            lookup_(want, [this, id, want, asker](
+                              std::optional<std::vector<Byte>> found) {
+              const auto sit = sessions_.find(id);
+              if (sit == sessions_.end() || sit->second.pubkey != asker) {
+                return;  // the asker disconnected meanwhile
+              }
+              gateway::LookupResult res;
+              res.pubkey = want;
+              if (found) {
+                res.found = true;
+                res.record = std::move(*found);
+              }
+              reply(id, res);
+            });
+            return;
           }
           if (rec) {
             r.found = true;
             r.record = std::move(*rec);
           }
           reply(id, r);
+        } else if constexpr (std::is_same_v<T, gateway::Delegate>) {
+          if (!s.authed) {
+            reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
+            return;
+          }
+          // Only a verified credential is kept; a bad one is reported but does
+          // not end the session (the client still works on this node).
+          if (!delegate_ || !delegate_(s.pubkey, msg.credential)) {
+            reply(id, gateway::Error{kErrDelegate, "delegation refused"});
+            return;
+          }
+          (void)mailbox_.put_delegation(span_of(s.pubkey), msg.credential);
         } else if constexpr (std::is_same_v<T, gateway::Subscribe>) {
           if (!s.authed) {
             reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
@@ -226,8 +273,8 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
                     }
                   });
         } else {
-          // Challenge/AuthOk/Deliver/SubmitResult/Error/LookupResult are
-          // server->client only.
+          // Challenge/AuthOk/Deliver/SubmitResult/Error/LookupResult/NodeInfo
+          // are server->client only.
           reply(id, gateway::Error{kErrProtocol, "unexpected message"});
           listener_.close(id);
         }

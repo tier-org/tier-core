@@ -31,6 +31,11 @@ constexpr const char* kSchema =
     "  pubkey BLOB PRIMARY KEY,"  // 32-byte client identity pubkey
     "  record BLOB NOT NULL,"     // opaque published record (enc_keys announce)
     "  ts     INTEGER NOT NULL"
+    ");"
+    "CREATE TABLE IF NOT EXISTS client_delegations("
+    "  pubkey     BLOB PRIMARY KEY,"  // 32-byte client identity pubkey
+    "  credential BLOB NOT NULL,"     // client-signed device credential for us
+    "  ts         INTEGER NOT NULL"
     ");";
 
 void bind_blob(sqlite3_stmt* st, int idx, std::span<const std::uint8_t> b) {
@@ -215,6 +220,52 @@ std::vector<std::array<std::uint8_t, 32>> MailboxStore::record_pubkeys() const {
     std::array<std::uint8_t, 32> pk{};
     std::copy(p, p + 32, pk.begin());
     out.push_back(pk);
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
+bool MailboxStore::put_delegation(std::span<const std::uint8_t> pubkey,
+                                  std::span<const std::uint8_t> credential) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "INSERT INTO client_delegations(pubkey, credential, ts) "
+                         "VALUES(?1,?2,?3) ON CONFLICT(pubkey) DO UPDATE SET "
+                         "credential=excluded.credential, ts=excluded.ts",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  bind_blob(st, 1, pubkey);
+  bind_blob(st, 2, credential);
+  sqlite3_bind_int64(st, 3, static_cast<sqlite3_int64>(std::time(nullptr)));
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  return ok;
+}
+
+std::vector<MailboxStore::Delegation> MailboxStore::delegations() const {
+  std::vector<Delegation> out;
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "SELECT pubkey, credential FROM client_delegations",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return out;
+  }
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    const void* pk_blob = sqlite3_column_blob(st, 0);
+    if (pk_blob == nullptr || sqlite3_column_bytes(st, 0) != 32) {
+      continue;
+    }
+    Delegation d;
+    const auto* p = static_cast<const std::uint8_t*>(pk_blob);
+    std::copy(p, p + 32, d.pubkey.begin());
+    const void* cred = sqlite3_column_blob(st, 1);
+    const int len = sqlite3_column_bytes(st, 1);
+    if (cred != nullptr && len > 0) {
+      const auto* c = static_cast<const std::uint8_t*>(cred);
+      d.credential.assign(c, c + len);
+    }
+    out.push_back(std::move(d));
   }
   sqlite3_finalize(st);
   return out;

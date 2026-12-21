@@ -440,8 +440,8 @@ void load_users(tier::net::Node& node, const std::string& dir) {
 
 // Bridges the application dispatcher (layer 2) to the node and the subscriber
 // hub: it delivers chat messages and receipts to a user's live subscribers
-// (tier-messenger, `tierctl stream`) and sends frames via the node when a
-// handler emits one (e.g. a delivery receipt). See docs/messenger.md.
+// (`tierctl stream`) and sends frames via the node when a handler emits one
+// (e.g. a delivery receipt).
 class DaemonAppContext final : public tier::app::AppContext {
  public:
   DaemonAppContext(tier::net::Node& node, tier::net::SubscriberHub& hub)
@@ -1305,9 +1305,11 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   // Thin-client gateway: wallet/messenger clients attach here, prove key
   // possession, then exchange sealed messages (the node routes them by recipient
   // pubkey to the attached session or the mailbox, never decrypting) and submit
-  // signed transactions. Optional: if the socket or mailbox cannot be set up the
-  // node runs without it. Submit/register proxying into the network is not wired
-  // yet (injected callbacks left empty); sealed routing and the mailbox are live.
+  // signed transactions. A client delegates to this node (Delegate) and is then
+  // enrolled in the network user directory with this node as its home, so a
+  // client of ANY node finds it: its sealed messages and its published record
+  // are carried node-to-node to and from the home node. Optional: if the socket
+  // or mailbox cannot be set up the node runs without it.
   std::optional<tier::node::GatewayServer> gateway;
   const std::string client_sock = resolve_client_socket_path();
   const std::string mailbox_path = resolve_mailbox_path();
@@ -1323,9 +1325,8 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   };
   auto client_routing =
       std::make_shared<std::map<tier::core::PeerId, tier::gateway::Pubkey>>();
-  // Register: mark the client reachable through this node. Publishing its signed
-  // enrollment + enc keys into the directory so off-node senders can discover it
-  // is the remaining networking step (see thin-client notes).
+  // Register: mark the client reachable through this node. Its directory
+  // enrollment comes with its delegation (on_delegate below).
   tier::node::GatewayServer::RegisterFn on_register =
       [&node, client_routing, routing_id](
           const tier::gateway::Pubkey& pk, std::span<const std::uint8_t>) {
@@ -1339,9 +1340,17 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
       [&node, routing_id](const tier::gateway::Pubkey& recipient,
                           const tier::gateway::Pubkey& sender,
                           std::span<const std::uint8_t> sealed) {
+        // Queued for directory resolution counts as handed off: the node
+        // carries it to the recipient's home node as soon as it is found.
         return node.forward_client_sealed(routing_id(recipient), sender,
-                                          sealed) ==
-               tier::net::Node::SendResult::sent;
+                                          sealed) !=
+               tier::net::Node::SendResult::failed;
+      };
+  // Lookup of a client that is not ours: fetch its record from its home node.
+  tier::node::GatewayServer::LookupFn lookup =
+      [&node](const tier::gateway::Pubkey& pk,
+              tier::node::GatewayServer::LookupDone done) {
+        node.lookup_client_record(pk, std::move(done));
       };
   // Transfer proxy: drives a client's signed transfer through the payment
   // committee on this node's connections (submit -> votes -> certificate ->
@@ -1399,13 +1408,37 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   }
   try {
     gateway.emplace(client_sock, mailbox_path, std::move(submit_fn),
-                    std::move(on_register), std::move(forward));
+                    std::move(on_register), std::move(forward),
+                    std::move(lookup));
+    // Clients learn our device id after AuthOk and delegate to it.
+    gateway->set_node_id(node.peer_id());
+    gateway->on_delegate([&node](const tier::gateway::Pubkey& pk,
+                                 std::span<const std::uint8_t> credential) {
+      return node.add_client_delegation(
+          pk, std::vector<std::uint8_t>(credential.begin(), credential.end()));
+    });
+    // A remote node asks for the record of one of our clients.
+    node.on_client_record_request(
+        [&gateway](const tier::crypto::Ed25519PublicKey& pk)
+            -> std::optional<std::vector<std::uint8_t>> {
+          if (!gateway) {
+            return std::nullopt;
+          }
+          return gateway->record_of(pk);
+        });
     // Clients that registered before a restart (their records survive in the
     // mailbox) are still relayed for here: restore the routing for each.
     for (const auto& pk : gateway->local_clients()) {
       const auto d = routing_id(pk);
       (*client_routing)[d] = pk;
       node.add_local_client(d);
+    }
+    // ... and still enrolled in the directory with us as their home.
+    for (const auto& del : gateway->delegations()) {
+      if (!node.add_client_delegation(del.pubkey, del.credential)) {
+        std::fprintf(stderr, "client gateway: stored delegation no longer "
+                             "verifies; the client re-delegates on connect\n");
+      }
     }
     // Egress: a sealed blob relayed in for one of our clients -> hand it to the
     // gateway (queue + deliver if attached). The node never opened it.

@@ -509,7 +509,7 @@ std::string short_hex(const std::array<std::uint8_t, 16>& id) {
 // Subscribe as a local user and print the push event stream (chat messages and
 // delivery receipts) until the daemon closes or this process is stopped. This
 // is the observation path for user messages (they are not buffered in the
-// inbox); tier-messenger uses the same protocol. See docs/messenger.md.
+// inbox).
 int cmd_status(const std::string& path, std::string_view user_hex) {
   const auto user = parse_peer_id(user_hex);
   if (!user) {

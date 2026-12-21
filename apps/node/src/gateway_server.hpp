@@ -59,11 +59,20 @@ class GatewayServer {
                                        const gateway::Pubkey& sender,
                                        std::span<const Byte>)>;
 
-  // Resolve a client that never registered on THIS node (its record lives in
-  // the network directory). nullopt when unknown. Empty while directory publish
-  // is not wired; then Lookup answers only for clients registered here.
-  using LookupFn = std::function<std::optional<std::vector<Byte>>(
-      const gateway::Pubkey&)>;
+  // Resolve a client that never registered on THIS node: its record is fetched
+  // from its home node, found through the network user directory. Asynchronous:
+  // the resolver calls `done` exactly once (nullopt when not found in time). The
+  // reply is dropped if the client disconnected meanwhile. Empty: Lookup
+  // answers only for clients registered here.
+  using LookupDone = std::function<void(std::optional<std::vector<Byte>>)>;
+  using LookupFn = std::function<void(const gateway::Pubkey&, LookupDone)>;
+
+  // A client delegated to this node (gateway Delegate): verify the credential
+  // and start enrolling the client in the network directory with this node as
+  // its home. Returns false for a credential that does not verify; then it is
+  // not stored.
+  using DelegateFn = std::function<bool(const gateway::Pubkey&,
+                                        std::span<const Byte> credential)>;
 
   // Binds the client socket and opens the mailbox. Throws std::runtime_error if
   // either fails, so the daemon can decide to run without the gateway.
@@ -92,6 +101,23 @@ class GatewayServer {
   // (add_local_client) after a restart.
   [[nodiscard]] std::vector<gateway::Pubkey> local_clients() const {
     return {local_registered_.begin(), local_registered_.end()};
+  }
+
+  // This node's device id, announced to each client after AuthOk (NodeInfo) so
+  // it can delegate to us. Unset (tests): no NodeInfo is sent.
+  void set_node_id(const gateway::Pubkey& node_id) { node_id_ = node_id; }
+  void on_delegate(DelegateFn fn) { delegate_ = std::move(fn); }
+
+  // Stored delegations, for re-enrolling the clients after a restart.
+  [[nodiscard]] std::vector<MailboxStore::Delegation> delegations() const {
+    return mailbox_.delegations();
+  }
+  // The record a client published here (Register), if any: what a remote node
+  // asks for when one of its clients wants to seal to ours.
+  [[nodiscard]] std::optional<std::vector<Byte>> record_of(
+      const gateway::Pubkey& pubkey) const {
+    return mailbox_.get_record(
+        std::span<const Byte>(pubkey.data(), pubkey.size()));
   }
 
  private:
@@ -125,8 +151,13 @@ class GatewayServer {
   RegisterFn on_register_;
   ForwardFn forward_;
   LookupFn lookup_;
+  DelegateFn delegate_;
+  std::optional<gateway::Pubkey> node_id_;
   std::map<ConnId, Session> sessions_;
-  std::map<gateway::Pubkey, ConnId> online_;  // authed pubkey -> its connection
+  // Authed pubkey -> its live connections. One identity may have several at
+  // once (a receiver plus a one-shot sender, or a TUI); queued mail is pushed
+  // to every subscribed one, so a short-lived extra session cannot steal it.
+  std::map<gateway::Pubkey, std::set<ConnId>> online_;
   std::set<gateway::Pubkey> local_registered_;  // clients that registered here
 };
 

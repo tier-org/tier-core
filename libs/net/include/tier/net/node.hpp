@@ -282,6 +282,34 @@ class Node {
       const tier::core::PeerId& dst, const tier::core::PeerId& src_client,
       std::span<const tier::crypto::Byte> sealed);
 
+  // Thin-client directory. A gateway client delegates to this node with a
+  // device credential: its identity key authorizes THIS node's device id. The
+  // node then enrolls the client's user id (= sha256 of its pubkey = its routing
+  // id) in the network user directory, exactly as for a hosted user, so a sender
+  // on any node resolves the client's home node and delivers to it. The client
+  // stays enrolled while it is offline (its home node queues for it). Returns
+  // false (and stores nothing) if the credential does not authorize this node.
+  bool add_client_delegation(const tier::crypto::Ed25519PublicKey& client_pub,
+                             std::vector<tier::crypto::Byte> credential);
+  [[nodiscard]] bool has_client_delegation(const tier::core::PeerId& device) const;
+
+  // Fetch the record a client of ANOTHER node published there (its signed
+  // enc_keys announce), so one of our clients can seal to it: resolve the
+  // client's home node through the directory and ask it. `done` runs exactly
+  // once, from poll(): with a record that verifies under `client_pub`, or
+  // nullopt when none arrived in time. Answers are cached for a while.
+  using ClientRecordDone =
+      std::function<void(std::optional<std::vector<tier::crypto::Byte>>)>;
+  void lookup_client_record(const tier::crypto::Ed25519PublicKey& client_pub,
+                            ClientRecordDone done);
+
+  // Answer a remote node asking for the record of one of OUR clients (the
+  // daemon reads it from the gateway mailbox). nullopt: not ours, stay silent.
+  void on_client_record_request(
+      std::function<std::optional<std::vector<tier::crypto::Byte>>(
+          const tier::crypto::Ed25519PublicKey&)>
+          cb);
+
   // Witness role: start probing every backbone node's addresses each poll (see
   // WitnessProber). Whether this node may do so (allowlist, config) is the
   // caller's decision - see tier::core::witness_activation. Calling it again
@@ -466,6 +494,23 @@ class Node {
   // service_user_sends used when this node is itself a responsible communicator.
   void deliver_resolved_user(const tier::core::PeerId& user,
                              const std::vector<tier::core::PeerId>& devices);
+  // Enroll one identity (a hosted user or a delegated gateway client) with the
+  // communicators responsible for `uid`, re-enrolling at once when that set
+  // changed and otherwise on the refresh timer.
+  void enroll_in_directory(const tier::core::PeerId& uid,
+                           const tier::crypto::Ed25519PublicKey& pub,
+                           const std::vector<tier::crypto::Byte>& credential,
+                           std::vector<tier::core::PeerId>& enrolled_to,
+                           std::chrono::steady_clock::time_point& next_register,
+                           const std::vector<tier::core::PeerId>& comms,
+                           std::chrono::steady_clock::time_point now,
+                           std::uint64_t now_unix);
+  // Node-to-node traffic on behalf of gateway clients (kinds client blob,
+  // record request, record answer), arriving sealed from node `from`.
+  void handle_client_app(tier::crypto::Byte kind, const tier::core::PeerId& from,
+                         tier::crypto::ByteSpan body);
+  // Expire record lookups nobody answered in time.
+  void service_client_lookups(std::chrono::steady_clock::time_point now);
   // If a user identity is attached, (re)publish this device's enrollment to the
   // communicators responsible for the user id.
   void register_user(std::chrono::steady_clock::time_point now,
@@ -629,11 +674,43 @@ class Node {
     bool deregister_pending = false;
   };
   std::map<tier::core::PeerId, LocalUser> users_;
+  // Gateway clients delegated to this node (add_client_delegation), keyed by
+  // user id. Enrolled like hosted users, but always (a client that is away is
+  // still reachable here: the gateway queues for it).
+  struct DelegatedClient {
+    tier::crypto::Ed25519PublicKey pub{};
+    std::vector<tier::crypto::Byte> credential;
+    std::chrono::steady_clock::time_point next_register{};
+    std::vector<tier::core::PeerId> enrolled_to{};
+  };
+  std::map<tier::core::PeerId, DelegatedClient> delegated_clients_;
+  // Pending remote record lookups (lookup_client_record), keyed by user id.
+  struct ClientRecordWait {
+    std::vector<ClientRecordDone> done;
+    std::chrono::steady_clock::time_point deadline;
+  };
+  std::map<tier::core::PeerId, ClientRecordWait> client_record_waits_;
+  // Verified records fetched from other nodes, by user id, with fetch time.
+  struct CachedClientRecord {
+    std::vector<tier::crypto::Byte> record;
+    std::chrono::steady_clock::time_point at;
+  };
+  std::map<tier::core::PeerId, CachedClientRecord> client_record_cache_;
+  std::function<std::optional<std::vector<tier::crypto::Byte>>(
+      const tier::crypto::Ed25519PublicKey&)>
+      on_client_record_request_;
   // Communicator role only: user id -> enrolled device ids.
   UserDirectory user_directory_;
   // A user-level message waiting for the recipient user's devices to be
-  // resolved. `from_user` is the local user it is sent on behalf of.
+  // resolved. `from_user` is the local user it is sent on behalf of. The same
+  // queue carries gateway-client traffic that needs the recipient's home node:
+  // a client's sealed blob (`plaintext`, from `src_client`) or a record request
+  // for `lookup_pub`.
   struct PendingUserSend {
+    enum class Kind : std::uint8_t { user, client_blob, client_lookup };
+    Kind kind = Kind::user;
+    tier::core::PeerId src_client{};
+    tier::crypto::Ed25519PublicKey lookup_pub{};
     tier::core::PeerId from_user{};
     tier::msg::Suite suite;
     std::vector<tier::crypto::Byte> plaintext;

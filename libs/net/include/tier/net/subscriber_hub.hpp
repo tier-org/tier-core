@@ -10,8 +10,8 @@
 
 namespace tier::net {
 
-// Holds the daemon's long-lived subscriber connections (tier-messenger,
-// `tierctl stream`), keyed by the local user id each one subscribes to. The
+// Holds the daemon's long-lived subscriber connections (`tierctl stream`),
+// keyed by the local user id each one subscribes to. The
 // admin listener hands a subscribed connection's fd here; the daemon publishes
 // push events to a user's subscribers as its messages arrive. A user is "live"
 // for delivery/receipt purposes exactly while it has at least one subscriber

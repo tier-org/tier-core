@@ -129,6 +129,16 @@ void test_each_message() {
     check(g && !g->found && g->record.empty(), "not-found LookupResult ok");
   }
   {
+    const auto* g = round_trip<NodeInfo>(NodeInfo{pk(0x7A)});
+    check(g && g->node_id == pk(0x7A), "NodeInfo round-trips");
+  }
+  {
+    Delegate d;
+    d.credential = {1, 2, 3, 4};
+    const auto* g = round_trip<Delegate>(d);
+    check(g && g->credential == d.credential, "Delegate round-trips");
+  }
+  {
     // Empty variable fields are valid.
     SendSealed s;
     s.recipient = pk(0x01);

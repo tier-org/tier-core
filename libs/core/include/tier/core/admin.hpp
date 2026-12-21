@@ -60,7 +60,7 @@ enum class UserPresence : std::uint8_t {
 // from a chosen local user to a user), the recipient user id in inbox messages,
 // and the id reply carrying the device id only (users are listed separately),
 // and to 8 when the subscribe op and the daemon-to-client push event stream
-// (message / receipt, used by tier-messenger and `tierctl stream`) arrived.
+// (message / receipt, used by `tierctl stream`) arrived.
 // tierctl and tierd ship together in one package, so the admin plane need not
 // stay compatible across versions, but the bump makes a mismatched pair fail
 // cleanly. Bumped to 9 when presence arrived: the user_status op, and the

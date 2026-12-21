@@ -673,7 +673,7 @@ int run_ui(Transport& transport, Store& store, const tier::core::PeerId& account
                                  : "(unnamed)";
     const bool conn = transport.connected();
     auto header = hbox({
-        text(" tier-messenger ") | bold | inverted,
+        text(" tier messenger ") | bold | inverted,
         text("  as: " + acct + " " + account_hex.substr(0, 8)) |
             color(Color::Yellow),
         filler(),

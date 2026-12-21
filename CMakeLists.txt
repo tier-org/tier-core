@@ -73,12 +73,12 @@ add_subdirectory(apps/node)
 add_subdirectory(apps/cli)
 add_subdirectory(apps/vanity)
 add_subdirectory(apps/agent)
-# tier-messenger: an interactive TUI client (FTXUI) with a local SQLite store.
-# Built and packaged by default, like tierd and tierctl; it needs the vendored
-# FTXUI (a submodule) and SQLite. CI and the release both check out submodules
-# recursively, so this builds everywhere. Set -DTIER_MESSENGER=OFF to skip it
-# (e.g. a minimal node-only build with no FTXUI).
-option(TIER_MESSENGER "Build the tier-messenger TUI client" ON)
+# The messenger TUI (FTXUI) with a local SQLite store, embedded in `tier` as
+# `tier messenger`. On by default; it needs the vendored FTXUI (a submodule) and
+# SQLite. CI and the release both check out submodules recursively, so this
+# builds everywhere. Set -DTIER_MESSENGER=OFF to build `tier` without the TUI
+# (e.g. a minimal build with no FTXUI).
+option(TIER_MESSENGER "Build the messenger TUI into tier (tier messenger)" ON)
 if(TIER_MESSENGER)
   if(NOT EXISTS "${CMAKE_SOURCE_DIR}/vendor/ftxui/CMakeLists.txt")
     message(FATAL_ERROR

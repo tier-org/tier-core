@@ -38,6 +38,12 @@ class Keyring {
       const std::string& label, const std::string& passphrase,
       std::string& err) const;
 
+  // Same, for an existing 32-byte Ed25519 seed (e.g. a key made with
+  // `tierctl keygen` or a genesis key) instead of a fresh one.
+  std::optional<tier::crypto::Ed25519PublicKey> import_seed(
+      const std::string& label, tier::crypto::ByteSpan seed,
+      const std::string& passphrase, std::string& err) const;
+
   // Every readable entry, sorted by label. Malformed files are skipped.
   [[nodiscard]] std::vector<KeyEntry> list() const;
 
@@ -51,6 +57,9 @@ class Keyring {
 
  private:
   [[nodiscard]] std::string path_for(const std::string& label) const;
+  std::optional<tier::crypto::Ed25519PublicKey> store(
+      const std::string& label, const tier::crypto::NodeIdentity& id,
+      const std::string& passphrase, std::string& err) const;
 
   std::string dir_;
 };

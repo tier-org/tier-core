@@ -47,6 +47,8 @@ enum class MsgType : std::uint8_t {
   kError = 13,               // node -> client: a refusal / failure
   kLookup = 14,              // client -> node: fetch a client's published record
   kLookupResult = 15,        // node -> client: the record, if the node knows it
+  kNodeInfo = 16,            // node -> client: this node's device id (after AuthOk)
+  kDelegate = 17,            // client -> node: authorize the node to enroll us
 };
 
 inline constexpr std::size_t kMsgIdLen = 16;
@@ -112,10 +114,25 @@ struct LookupResult {
   std::vector<Byte> record;
 };
 
+// Sent by the node right after AuthOk: its own device (peer) id, so the client
+// can mint a Delegate credential bound to it. A client that does not know this
+// message skips it; a node that does not send it is simply not delegated to.
+struct NodeInfo {
+  Pubkey node_id{};  // the node's peer id (32 bytes)
+};
+// A device credential (tier::msg::make_device_credential) in which the client's
+// identity key authorizes this node's device id. With it the node enrolls the
+// client in the network user directory, so senders on any node can find the
+// client's home node. The node never gets the client's key: only this signed,
+// expiring authorization, which the directory verifies against the node.
+struct Delegate {
+  std::vector<Byte> credential;
+};
+
 using Message =
     std::variant<Hello, Challenge, Auth, AuthOk, Register, SendSealed, Subscribe,
                  Deliver, Ack, SubmitTransfer, SubmitShardEnvelope, SubmitResult,
-                 Error, Lookup, LookupResult>;
+                 Error, Lookup, LookupResult, NodeInfo, Delegate>;
 
 // Encode exactly one message to its canonical bytes ([type:u8][body]).
 [[nodiscard]] std::vector<Byte> encode(const Message& m);

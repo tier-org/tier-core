@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <iostream>
@@ -50,6 +52,8 @@ int usage() {
   std::fputs(
       "usage: tier <command>\n"
       "  id new <label>             create an identity (asks for a passphrase)\n"
+      "  id import <label> <seed-file>\n"
+      "                             store an existing 32-byte seed as an identity\n"
       "  id ls                      list identities\n"
       "  id show <label>            print an identity's public key (your address)\n"
       "  msg send <label> <pubkey> [--suite classical|hybrid|pq] <text...>\n"
@@ -58,7 +62,8 @@ int usage() {
       "                             interactive messenger (TUI; ? for help)\n"
       "  msg recv <label> [--follow] [--wait <seconds>]\n"
       "                             print received messages (and queued ones)\n"
-      "  wallet id new|ls|show ...  wallet identities (a separate keystore)\n"
+      "  wallet id new|import|ls|show ...\n"
+      "                             wallet identities (a separate keystore)\n"
       "  wallet balance <label>     spendable coins by asset\n"
       "  wallet list <label>        every coin the wallet knows, with status\n"
       "  wallet pay <label> <pubkey> <amount> [--fee <n>]\n"
@@ -154,6 +159,13 @@ void wipe(std::string& s) {
   s.clear();
 }
 
+void wipe_bytes(std::vector<std::uint8_t>& b) {
+  if (!b.empty()) {
+    tier::client::secure_zero(b.data(), b.size());
+  }
+  b.clear();
+}
+
 std::optional<tier::crypto::NodeIdentity> unlock(const Keyring& ring,
                                                  const std::string& label) {
   if (!ring.find(label)) {
@@ -198,6 +210,33 @@ int cmd_id(const Keyring& ring, const std::vector<std::string>& args) {
     std::string err;
     const auto pub = ring.create(args[2], *pass, err);
     wipe(*pass);
+    if (!pub) {
+      std::fprintf(stderr, "tier: %s\n", err.c_str());
+      return 1;
+    }
+    std::printf("%s\n", hex(*pub).c_str());
+    return 0;
+  }
+  if (args.size() == 4 && args[1] == "import") {
+    std::ifstream in(args[3], std::ios::binary);
+    std::vector<std::uint8_t> seed((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+    if (seed.size() != 32) {
+      std::fprintf(stderr, "tier: %s is not a 32-byte seed file\n",
+                   args[3].c_str());
+      wipe_bytes(seed);
+      return 1;
+    }
+    auto pass = passphrase(/*confirm=*/true);
+    if (!pass) {
+      wipe_bytes(seed);
+      return 1;
+    }
+    std::string err;
+    const auto pub = ring.import_seed(
+        args[2], tier::crypto::ByteSpan(seed.data(), seed.size()), *pass, err);
+    wipe(*pass);
+    wipe_bytes(seed);
     if (!pub) {
       std::fprintf(stderr, "tier: %s\n", err.c_str());
       return 1;

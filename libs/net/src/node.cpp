@@ -97,6 +97,22 @@ constexpr std::uint64_t kDeviceCredentialTtlSeconds = 365ULL * 24 * 3600;
 // This framing is internal to the node: callers see only the inner payload.
 constexpr tier::crypto::Byte kAppKindNode = 0x00;
 constexpr tier::crypto::Byte kAppKindUser = 0x01;
+// Gateway-client traffic between nodes (thin clients hold their own keys; the
+// node only carries their sealed blobs and published records):
+//   client        [dst device:32][src client key:32][sealed...]  -> dst's home
+//   client_lookup [client pubkey:32]                              -> its home
+//   client_record [client pubkey:32][record...]                  -> the asker
+constexpr tier::crypto::Byte kAppKindClient = 0x02;
+constexpr tier::crypto::Byte kAppKindClientLookup = 0x03;
+constexpr tier::crypto::Byte kAppKindClientRecord = 0x04;
+// The outer node-to-node suite for client traffic. The client blob inside is
+// already end-to-end sealed under the client's own choice of suite.
+constexpr tier::msg::Suite kClientCarrySuite = tier::msg::Suite::hybrid;
+// How long a remote record lookup may take (directory lookup, dial the home
+// node, ask, answer) before the asker is told "not found".
+constexpr auto kClientLookupTimeout = std::chrono::seconds(8);
+// How long a fetched record is reused before asking the home node again.
+constexpr auto kClientRecordCacheTtl = std::chrono::minutes(10);
 
 // Hole punch: how long to let a direct dial try before escalating to a
 // coordinated punch, and how often to re-issue a punch request while a target
@@ -454,6 +470,7 @@ void Node::poll(int timeout_ms) {
   // are a communicator).
   register_user(now, unow);
   service_user_sends(now);
+  service_client_lookups(now);
   service_presence(now);
   user_directory_.prune(unow);
 
@@ -910,6 +927,12 @@ void Node::handle_sealed(const PeerId& sender_key,
   const tier::crypto::Byte kind = opened->plaintext.front();
   const tier::crypto::ByteSpan body(opened->plaintext.data() + 1,
                                     opened->plaintext.size() - 1);
+  if (kind == kAppKindClient || kind == kAppKindClientLookup ||
+      kind == kAppKindClientRecord) {
+    // Carried for gateway clients: never surfaced as a message of ours.
+    handle_client_app(kind, opened->sender_id, body);
+    return;
+  }
 
   ReceivedMessage rx;
   rx.sender = opened->sender_id;
@@ -1585,11 +1608,172 @@ Node::SendResult Node::forward_client_sealed(
     }
     return SendResult::sent;
   }
-  // Otherwise relay to a communicator responsible for `dst`. The client already
-  // sealed the blob; we only wrap it in a relay frame (src_key = the client's
-  // device key) and forward. We neither seal nor open anything.
-  const auto frame = tier::msg::make_relay_frame(dst, src_client, sealed);
-  return send_relay_frame(dst, frame) ? SendResult::sent : SendResult::failed;
+  // Otherwise find the recipient's home node through the user directory (a
+  // client's user id is its routing id) and carry the blob there node-to-node;
+  // send_framed handles dialing, hole punching and the relay fallback. The
+  // client already sealed the blob; we neither seal nor open it.
+  PendingUserSend pending;
+  pending.kind = PendingUserSend::Kind::client_blob;
+  pending.src_client = src_client;
+  pending.suite = kClientCarrySuite;
+  pending.plaintext.assign(sealed.begin(), sealed.end());
+  pending.deadline = std::chrono::steady_clock::now() + kPendingSendTimeout;
+  pending_user_sends_[dst].push_back(std::move(pending));
+  service_user_sends(std::chrono::steady_clock::now());
+  return SendResult::queued;
+}
+
+bool Node::add_client_delegation(const tier::crypto::Ed25519PublicKey& client_pub,
+                                 std::vector<tier::crypto::Byte> credential) {
+  if (!tier::msg::verify_device_credential(
+          network_, client_pub, self_id_, unix_now(),
+          tier::crypto::ByteSpan(credential.data(), credential.size()))) {
+    return false;
+  }
+  const tier::core::PeerId uid = tier::msg::user_id_of(client_pub);
+  DelegatedClient& dc = delegated_clients_[uid];
+  dc.pub = client_pub;
+  dc.credential = std::move(credential);
+  dc.next_register = std::chrono::steady_clock::time_point{};  // enroll now
+  return true;
+}
+
+bool Node::has_client_delegation(const tier::core::PeerId& device) const {
+  return delegated_clients_.find(device) != delegated_clients_.end();
+}
+
+void Node::on_client_record_request(
+    std::function<std::optional<std::vector<tier::crypto::Byte>>(
+        const tier::crypto::Ed25519PublicKey&)>
+        cb) {
+  on_client_record_request_ = std::move(cb);
+}
+
+void Node::lookup_client_record(const tier::crypto::Ed25519PublicKey& client_pub,
+                                ClientRecordDone done) {
+  const auto now = std::chrono::steady_clock::now();
+  const tier::core::PeerId uid = tier::msg::user_id_of(client_pub);
+  if (const auto c = client_record_cache_.find(uid);
+      c != client_record_cache_.end()) {
+    if (now - c->second.at < kClientRecordCacheTtl) {
+      done(c->second.record);
+      return;
+    }
+    client_record_cache_.erase(c);
+  }
+  auto& wait = client_record_waits_[uid];
+  const bool first = wait.done.empty();
+  wait.done.push_back(std::move(done));
+  if (!first) {
+    return;  // a request for this client is already in flight
+  }
+  wait.deadline = now + kClientLookupTimeout;
+  PendingUserSend pending;
+  pending.kind = PendingUserSend::Kind::client_lookup;
+  pending.lookup_pub = client_pub;
+  pending.suite = kClientCarrySuite;
+  pending.deadline = wait.deadline;
+  pending_user_sends_[uid].push_back(std::move(pending));
+  service_user_sends(now);
+}
+
+void Node::handle_client_app(tier::crypto::Byte kind,
+                             const tier::core::PeerId& from,
+                             tier::crypto::ByteSpan body) {
+  constexpr std::size_t kKey = 32;
+  if (kind == kAppKindClient) {
+    // A blob for one of our gateway clients, from another node's client.
+    if (body.size() <= 2 * kKey) {
+      return;
+    }
+    tier::core::PeerId dst{};
+    tier::core::PeerId src{};
+    const auto dst_bytes = body.first(kKey);
+    const auto src_bytes = body.subspan(kKey, kKey);
+    std::copy(dst_bytes.begin(), dst_bytes.end(), dst.begin());
+    std::copy(src_bytes.begin(), src_bytes.end(), src.begin());
+    if (local_clients_.find(dst) == local_clients_.end()) {
+      return;  // not a client of ours (any more)
+    }
+    if (on_relay_for_local_client_) {
+      on_relay_for_local_client_(dst, src, body.subspan(2 * kKey));
+    }
+    return;
+  }
+  if (kind == kAppKindClientLookup) {
+    // Another node wants the record one of our clients published here.
+    if (body.size() != kKey || !on_client_record_request_) {
+      return;
+    }
+    tier::crypto::Ed25519PublicKey pub{};
+    std::copy(body.begin(), body.end(), pub.begin());
+    const auto record = on_client_record_request_(pub);
+    if (!record || record->empty()) {
+      return;  // not ours: stay silent, another home may answer
+    }
+    std::vector<tier::crypto::Byte> framed;
+    framed.reserve(1 + kKey + record->size());
+    framed.push_back(kAppKindClientRecord);
+    framed.insert(framed.end(), pub.begin(), pub.end());
+    framed.insert(framed.end(), record->begin(), record->end());
+    (void)send_framed(from, kClientCarrySuite, std::move(framed));
+    return;
+  }
+  if (kind == kAppKindClientRecord) {
+    // An answer to a lookup we sent. Keep it only if we asked and it verifies
+    // under the client's key, so a node cannot plant a record for someone else.
+    if (body.size() <= kKey) {
+      return;
+    }
+    tier::crypto::Ed25519PublicKey pub{};
+    const auto pub_bytes = body.first(kKey);
+    std::copy(pub_bytes.begin(), pub_bytes.end(), pub.begin());
+    const tier::core::PeerId uid = tier::msg::user_id_of(pub);
+    const auto wait = client_record_waits_.find(uid);
+    if (wait == client_record_waits_.end()) {
+      return;  // unsolicited or late
+    }
+    const auto record = body.subspan(kKey);
+    if (!tier::msg::open_enc_keys_announce(network_, pub, record)) {
+      return;  // does not verify: ignore, keep waiting for a real one
+    }
+    std::vector<tier::crypto::Byte> rec(record.begin(), record.end());
+    client_record_cache_[uid] =
+        CachedClientRecord{rec, std::chrono::steady_clock::now()};
+    auto callbacks = std::move(wait->second.done);
+    client_record_waits_.erase(wait);
+    // Stop asking further home nodes for it.
+    if (const auto q = pending_user_sends_.find(uid);
+        q != pending_user_sends_.end()) {
+      auto& v = q->second;
+      v.erase(std::remove_if(v.begin(), v.end(),
+                             [](const PendingUserSend& m) {
+                               return m.kind ==
+                                      PendingUserSend::Kind::client_lookup;
+                             }),
+              v.end());
+    }
+    for (auto& cb : callbacks) {
+      cb(rec);
+    }
+  }
+}
+
+void Node::service_client_lookups(std::chrono::steady_clock::time_point now) {
+  std::vector<ClientRecordDone> expired;
+  for (auto it = client_record_waits_.begin(); it != client_record_waits_.end();) {
+    if (now >= it->second.deadline) {
+      for (auto& cb : it->second.done) {
+        expired.push_back(std::move(cb));
+      }
+      it = client_record_waits_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto& cb : expired) {
+    cb(std::nullopt);
+  }
 }
 
 void Node::handle_user_register(const tier::core::PeerId& from_device,
@@ -1722,6 +1906,28 @@ void Node::deliver_resolved_user(
   // passes. A device hosted on this same node (self) is skipped: that copy was
   // delivered synchronously by send_as_user (loopback).
   for (auto& m : it->second) {
+    if (m.kind != PendingUserSend::Kind::user) {
+      // Gateway-client traffic: carry it to each home node of the recipient.
+      for (const auto& device : devices) {
+        if (device == self_id_ || !m.delivered.insert(device).second) {
+          continue;  // ours is handled locally; each home once
+        }
+        std::vector<tier::crypto::Byte> framed;
+        if (m.kind == PendingUserSend::Kind::client_blob) {
+          framed.reserve(1 + 2 * user.size() + m.plaintext.size());
+          framed.push_back(kAppKindClient);
+          framed.insert(framed.end(), user.begin(), user.end());
+          framed.insert(framed.end(), m.src_client.begin(), m.src_client.end());
+          framed.insert(framed.end(), m.plaintext.begin(), m.plaintext.end());
+        } else {
+          framed.reserve(1 + m.lookup_pub.size());
+          framed.push_back(kAppKindClientLookup);
+          framed.insert(framed.end(), m.lookup_pub.begin(), m.lookup_pub.end());
+        }
+        (void)send_framed(device, m.suite, std::move(framed));
+      }
+      continue;
+    }
     const auto from = users_.find(m.from_user);
     if (from == users_.end()) {
       continue;  // the sending user was removed since this was queued
@@ -1750,10 +1956,19 @@ void Node::deliver_resolved_user(
 
 void Node::register_user(std::chrono::steady_clock::time_point now,
                          std::uint64_t now_unix) {
-  if (users_.empty()) {
+  if (users_.empty() && delegated_clients_.empty()) {
     return;
   }
   const auto comms = live_communicators();
+  // Gateway clients delegated to us: always enrolled, with this node as the
+  // device. Their credential (signed by the client) authorizes exactly us, so
+  // the responsible communicators accept the enrollment from our connection.
+  if (!comms.empty()) {
+    for (auto& [uid, dc] : delegated_clients_) {
+      enroll_in_directory(uid, dc.pub, dc.credential, dc.enrolled_to,
+                          dc.next_register, comms, now, now_unix);
+    }
+  }
   // Enroll each ONLINE hosted user with the communicators responsible for its
   // id, and de-enroll any that went offline. The responsible set is recomputed
   // every tick: it depends on the live communicator set, which grows as
@@ -1790,45 +2005,53 @@ void Node::register_user(std::chrono::steady_clock::time_point now,
     if (comms.empty()) {
       continue;  // online, but no communicator known yet; retry next tick
     }
-    const auto responsible =
-        responsible_communicators(uid, comms, kPresenceReplicas);
-    const bool set_changed = responsible != lu.enrolled_to;
-    if (!set_changed && now < lu.next_register) {
+    enroll_in_directory(uid, lu.identity.public_key(), lu.device_credential,
+                        lu.enrolled_to, lu.next_register, comms, now, now_unix);
+  }
+}
+
+void Node::enroll_in_directory(
+    const tier::core::PeerId& uid, const tier::crypto::Ed25519PublicKey& pub,
+    const std::vector<tier::crypto::Byte>& credential,
+    std::vector<tier::core::PeerId>& enrolled_to,
+    std::chrono::steady_clock::time_point& next_register,
+    const std::vector<tier::core::PeerId>& comms,
+    std::chrono::steady_clock::time_point now, std::uint64_t now_unix) {
+  const auto responsible =
+      responsible_communicators(uid, comms, kPresenceReplicas);
+  const bool set_changed = responsible != enrolled_to;
+  if (!set_changed && now < next_register) {
+    return;
+  }
+  const std::vector<tier::crypto::Byte> frame = tier::msg::make_user_register(
+      pub, tier::crypto::ByteSpan(credential.data(), credential.size()),
+      now_unix, now_unix + kUserEnrollTtlSeconds);
+  bool reached_all = true;
+  for (const auto& c : responsible) {
+    if (c == self_id_) {
+      // This node is itself a responsible communicator for the identity. We
+      // never open a connection to ourselves, so storing the entry locally (as
+      // handle_user_register does for a wire enrollment) is the only way this
+      // replica exists - otherwise a remote node whose lookup lands on us would
+      // get "not found" and could never reach the identity.
+      (void)user_directory_.enroll(uid, self_id_, now_unix,
+                                   now_unix + kUserEnrollTtlSeconds, now_unix);
       continue;
     }
-    const std::vector<tier::crypto::Byte> frame = tier::msg::make_user_register(
-        lu.identity.public_key(),
-        tier::crypto::ByteSpan(lu.device_credential.data(),
-                               lu.device_credential.size()),
-        now_unix, now_unix + kUserEnrollTtlSeconds);
-    bool reached_all = true;
-    for (const auto& c : responsible) {
-      if (c == self_id_) {
-        // This node is itself a responsible communicator for its own hosted
-        // user. We never open a connection to ourselves, so storing the entry
-        // locally (as handle_user_register does for a wire enrollment) is the
-        // only way this replica exists - otherwise a remote node whose lookup
-        // lands on us would get "not found" and could never reach the user.
-        (void)user_directory_.enroll(uid, self_id_, now_unix,
-                                     now_unix + kUserEnrollTtlSeconds, now_unix);
-        continue;
-      }
-      const auto conn = conn_by_peer_.find(c);
-      if (conn != conn_by_peer_.end()) {
-        endpoint_.send(conn->second, frame);
-      } else {
-        // Not connected yet: dial now and retry enrollment soon rather than
-        // leaving this replica unwritten for a full refresh interval.
-        reached_all = false;
-        if (const auto info = membership_.find(c); info) {
-          dial_addresses(info->addresses, now);
-        }
+    const auto conn = conn_by_peer_.find(c);
+    if (conn != conn_by_peer_.end()) {
+      endpoint_.send(conn->second, frame);
+    } else {
+      // Not connected yet: dial now and retry enrollment soon rather than
+      // leaving this replica unwritten for a full refresh interval.
+      reached_all = false;
+      if (const auto info = membership_.find(c); info) {
+        dial_addresses(info->addresses, now);
       }
     }
-    lu.enrolled_to = responsible;
-    lu.next_register =
-        now + (reached_all ? kUserRegisterInterval : kRegisterRetry);
   }
+  enrolled_to = responsible;
+  next_register = now + (reached_all ? kUserRegisterInterval : kRegisterRetry);
 }
 
 void Node::service_user_sends(std::chrono::steady_clock::time_point now) {

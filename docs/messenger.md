@@ -1,27 +1,29 @@
-# tier-messenger
+# tier messenger
 
-`tier-messenger` is the interactive terminal messenger included in the Tier
-package. It connects to a local `tierd` over its Unix admin socket. The daemon
-must be running and connected to the same Tier network as the people you want
-to reach.
+`tier messenger` is the interactive terminal messenger in the `tier` client. It
+reaches the network through the local `tierd` gateway socket
+(`/run/tierd/client.sock`, or `$TIER_CLIENT_SOCK`). The daemon must be running
+and on the same Tier network as the people you want to reach.
 
-Start it in a terminal:
+Your identity lives on your side, not in the node: `tier` keeps the keys in
+`~/.tier/messenger/keystore/` (or `$TIER_HOME`), encrypted with a passphrase,
+and seals and signs every message itself. `tierd` only forwards sealed blobs.
 
-```sh
-tier-messenger
-```
-
-If the node has no hosted user identity, the messenger creates one. If it has
-several, select one or specify it explicitly:
+Create an identity once, then start the messenger with its label:
 
 ```sh
-tier-messenger --as <64-hex-user-id>
+tier id new alice        # asks for a passphrase, prints your public key
+tier id show alice       # print the public key again (your address)
+tier messenger alice     # asks for the passphrase once per session
 ```
 
-The identity is local to the node unless you export/import it through the
-administration tools. To add a contact, use `:contacts/add` and enter their
-full user ID. Verify that ID with the person over a separate trusted channel;
-the in-app verified marker is a reminder, not an independent identity check.
+To add a contact, use `:contacts/add` and enter their full public key. Verify
+it with the person over a separate trusted channel; the in-app verified marker
+is a reminder, not an independent identity check. A contact becomes reachable
+once their client has connected to the network at least once.
+
+For scripts, `tier msg send` and `tier msg recv` send and print messages without
+the interface (see `tier` with no arguments).
 
 ## Using the interface
 
@@ -57,25 +59,17 @@ to protect local history.
 
 ## Delivery and local data
 
-Messages are end-to-end sealed for the recipient and authenticated by the
-sender's identity. Clients use communicator-assisted discovery; when possible,
-the message travels directly between nodes, with a sealed relay fallback.
-
-Delivery is best-effort and online-only. The recipient's messenger (or another
-subscriber for that user) must be connected to receive a message. A check mark
-means the recipient node delivered it to a live subscriber; it is not a read
-receipt. Offline messages are not queued by the network.
+Messages are end-to-end sealed for the recipient and signed by the sender's
+identity. If the recipient's client is not connected, the message waits in the
+mailbox of their node and is delivered when the client connects. A check mark
+means the recipient's client received the message; it is not a read receipt.
 
 Contacts, names, settings, and conversation history are stored locally in
-SQLite, normally at
-`$XDG_DATA_HOME/tier-messenger/store.db` or
-`$HOME/.local/share/tier-messenger/store.db`. They are not stored by the
-network. Override the database or admin socket when needed:
+SQLite at `~/.tier/messenger/<network>.db`. They are not stored by the network.
+Override the database when needed:
 
 ```sh
-tier-messenger --db /path/to/store.db
-tier-messenger --sock /path/to/tierd.sock
-tier-messenger --version
+tier messenger alice --db /path/to/store.db
 ```
 
 See [Install](install.md) for package installation and

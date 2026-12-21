@@ -1,4 +1,4 @@
-// Tests for the tier-messenger local store (SQLite): contacts + aliases,
+// Tests for the messenger local store (tier messenger) (SQLite): contacts + aliases,
 // account aliases, message history, and the receipt -> delivered update keyed by
 // (account, msg_id). Uses a temporary on-disk database.
 #include <unistd.h>
@@ -8,9 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "node_client.hpp"  // StreamParser
 #include "store.hpp"
-#include "tier/core/admin.hpp"
 
 namespace {
 
@@ -171,47 +169,6 @@ int main() {
             "verify false once lock cleared");
     }
     std::remove(p2.c_str());
-  }
-
-  // --- StreamParser: frame several length-prefixed records, decode in order ---
-  {
-    tier::core::AdminStreamMessage m;
-    m.suite = 1;
-    m.type = 0x0001;
-    m.msg_id = mid(0x7);
-    const std::string body = "streamed";
-    m.payload.assign(body.begin(), body.end());
-    tier::core::AdminStreamReceipt r;
-    r.msg_id = mid(0x8);
-
-    auto frame = [](const std::vector<std::uint8_t>& rec) {
-      std::vector<std::uint8_t> out;
-      const auto len = static_cast<std::uint32_t>(rec.size());
-      out.push_back(static_cast<std::uint8_t>((len >> 24) & 0xFF));
-      out.push_back(static_cast<std::uint8_t>((len >> 16) & 0xFF));
-      out.push_back(static_cast<std::uint8_t>((len >> 8) & 0xFF));
-      out.push_back(static_cast<std::uint8_t>(len & 0xFF));
-      out.insert(out.end(), rec.begin(), rec.end());
-      return out;
-    };
-    const auto rec1 = frame(tier::core::encode_admin_stream_message(m));
-    const auto rec2 = frame(tier::core::encode_admin_stream_receipt(r));
-    std::vector<std::uint8_t> wire = rec1;
-    wire.insert(wire.end(), rec2.begin(), rec2.end());
-
-    tier::messenger::StreamParser p;
-    // Feed byte-by-byte to exercise partial-record handling.
-    for (const auto b : wire) {
-      p.feed(&b, 1);
-    }
-    const auto e1 = p.next();
-    const auto e2 = p.next();
-    const auto e3 = p.next();
-    check(e1 && e1->kind == tier::core::AdminStreamKind::message, "first event is a message");
-    check(e1 && e1->message.payload == m.payload, "message payload parsed");
-    check(e2 && e2->kind == tier::core::AdminStreamKind::receipt, "second event is a receipt");
-    check(e2 && e2->receipt.msg_id == r.msg_id, "receipt id parsed");
-    check(!e3.has_value(), "no third event");
   }
 
   if (g_failures == 0) {

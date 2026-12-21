@@ -1,19 +1,21 @@
 # tier-core
 
 Tier is an early-stage peer-to-peer network for encrypted applications. This
-repository contains the node daemon, command-line tools, and the
-`tier-messenger` and `tier-agent` applications.
+repository contains the node daemon, the node administration tool, the `tier`
+client and the `tier-agent` application.
 
 ## What works today
 
 - `tierd` joins a Tier network and maintains peer discovery over QUIC.
 - User messages are end-to-end encrypted. Communicators help clients discover
   one another and relay sealed messages when a direct connection is unavailable.
-- `tier-messenger` provides an interactive terminal client.
+- `tier` is the user client: identities, messages, an interactive terminal
+  messenger (`tier messenger`) and a wallet. Keys stay with the client; the
+  node only relays sealed messages and keeps them in a mailbox until the
+  recipient's client connects.
 - `tier-agent` sends and collects best-effort host telemetry.
 
-Messaging and telemetry are online-only: the network does not store messages
-for offline recipients. Payment, validator, keeper, and block-relay services
+Telemetry is online-only. Payment, validator, keeper, and block-relay services
 are not implemented; role names in configuration do not imply those services
 are available.
 

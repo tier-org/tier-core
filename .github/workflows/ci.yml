@@ -160,6 +160,14 @@ jobs:
           TIERCTL_BIN: ${{ github.workspace }}/build/apps/cli/tierctl
         run: ./test/net/e2e-payments.sh
 
+      - name: E2E cross-node tier msg + wallet gate
+        id: e2e_clients
+        env:
+          TIERD_BIN: ${{ github.workspace }}/build/apps/node/tierd
+          TIERCTL_BIN: ${{ github.workspace }}/build/apps/cli/tierctl
+          TIER_BIN: ${{ github.workspace }}/build/apps/tier/tier
+        run: ./test/net/e2e-clients.sh
+
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
@@ -172,6 +180,7 @@ jobs:
               'allroles ${{ steps.e2e_allroles.outcome }} -' \
               'agent ${{ steps.e2e_agent.outcome }} -' \
               'payments ${{ steps.e2e_payments.outcome }} -' \
+              'clients ${{ steps.e2e_clients.outcome }} -' \
               | bash test/ci/summary-gates.sh
           } >> "$GITHUB_STEP_SUMMARY"
 
