@@ -139,6 +139,20 @@ void test_each_message() {
     check(g && g->credential == d.credential, "Delegate round-trips");
   }
   {
+    const auto* g = round_trip<ModuleQuery>(ModuleQuery{pk(0x5C)});
+    check(g && g->mda == pk(0x5C), "ModuleQuery round-trips");
+  }
+  {
+    ModuleState m;
+    m.mda = pk(0x5D);
+    m.ok = true;
+    m.seq = 0x0102030405060708ULL;
+    m.state = {9, 8, 7};
+    const auto* g = round_trip<ModuleState>(m);
+    check(g && g->mda == m.mda && g->ok && g->seq == m.seq && g->state == m.state,
+          "ModuleState round-trips");
+  }
+  {
     // Empty variable fields are valid.
     SendSealed s;
     s.recipient = pk(0x01);

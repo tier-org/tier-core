@@ -224,6 +224,20 @@ std::optional<Session::SubmitOutcome> Session::submit_shard(
   return SubmitOutcome{r->ok, std::move(r->detail)};
 }
 
+std::optional<Session::ModuleStateOutcome> Session::query_module(
+    const tier::crypto::Digest256& mda, int timeout_ms) {
+  gateway::ModuleQuery q;
+  std::copy(mda.begin(), mda.end(), q.mda.begin());
+  if (!client_.send(q)) {
+    return std::nullopt;
+  }
+  auto r = await<gateway::ModuleState>(timeout_ms);
+  if (!r || r->mda != q.mda) {
+    return std::nullopt;
+  }
+  return ModuleStateOutcome{r->ok, r->seq, std::move(r->state)};
+}
+
 bool Session::ack(const gateway::MsgId& mail_id) {
   return client_.send(gateway::Ack{mail_id});
 }
@@ -330,6 +344,72 @@ std::optional<Ed25519PublicKey> parse_pubkey(const std::string& s) {
   Ed25519PublicKey out{};
   std::copy(id->begin(), id->end(), out.begin());
   return out;
+}
+
+std::optional<Session::ModuleStateOutcome> query_module_anonymous(
+    const std::string& socket_path, const tier::crypto::Digest256& mda,
+    std::string& err, int timeout_ms) {
+  GatewayClient client;
+  const auto throwaway = tier::crypto::NodeIdentity::generate();
+  if (!client.connect(socket_path, err) ||
+      !client.authenticate(throwaway, timeout_ms, err)) {
+    return std::nullopt;
+  }
+  gateway::ModuleQuery q;
+  std::copy(mda.begin(), mda.end(), q.mda.begin());
+  if (!client.send(q)) {
+    err = "gateway connection closed";
+    return std::nullopt;
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  for (;;) {
+    const int left = remaining_ms(deadline);
+    auto m = client.recv(left);
+    if (auto* r = m ? std::get_if<gateway::ModuleState>(&*m) : nullptr) {
+      if (r->mda == q.mda) {
+        return Session::ModuleStateOutcome{r->ok, r->seq, std::move(r->state)};
+      }
+    }
+    if (auto* e = m ? std::get_if<gateway::Error>(&*m) : nullptr) {
+      err = "tierd: " + e->message;
+      return std::nullopt;
+    }
+    if (client.closed() || remaining_ms(deadline) == 0) {
+      err = "tierd did not answer the state query (an older tierd?)";
+      return std::nullopt;
+    }
+  }
+}
+
+std::string module_address_of(const tier::crypto::Digest256& mda) {
+  tier::core::PeerId id{};
+  std::copy(mda.begin(), mda.end(), id.begin());
+  return tier::core::module_address_from_id(id);
+}
+
+std::optional<tier::crypto::Digest256> parse_module_address(const std::string& s) {
+  const auto id = tier::core::module_id_from_address(s);
+  if (!id) {
+    return std::nullopt;
+  }
+  tier::crypto::Digest256 out{};
+  std::copy(id->begin(), id->end(), out.begin());
+  return out;
+}
+
+std::optional<Recipient> parse_recipient(const std::string& s) {
+  Recipient r;
+  if (const auto mda = parse_module_address(s)) {
+    r.module = true;
+    r.mda = *mda;
+    return r;
+  }
+  if (const auto pk = parse_pubkey(s)) {
+    r.key = *pk;
+    return r;
+  }
+  return std::nullopt;
 }
 
 std::optional<Ed25519PublicKey> parse_pubkey_hex(const std::string& hex) {

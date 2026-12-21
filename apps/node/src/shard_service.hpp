@@ -104,7 +104,20 @@ class ShardService {
   bool checkpoint() { return shard_->checkpoint(); }
 
   // Envelope kinds inside a shard_message payload (after the ControlType byte).
-  enum class Kind : std::uint8_t { kPbft = 0, kSync = 1, kSubmit = 2 };
+  // kQuery [nonce:8] asks a replica for its state; it answers kState
+  // [nonce:8][mda:32][seq:8][state...] (read by TransferProxy::on_shard_state,
+  // which needs > f matching answers before it trusts one).
+  enum class Kind : std::uint8_t {
+    kPbft = 0,
+    kSync = 1,
+    kSubmit = 2,
+    kQuery = 3,
+    kState = 4
+  };
+
+  // Our folded state and the last committed sequence it reflects.
+  [[nodiscard]] std::vector<tier::crypto::Byte> state_reply_payload(
+      tier::codec::ByteSpan nonce) const;
 
  private:
   ShardService(const tier::codec::CommitteeVersion& committee,

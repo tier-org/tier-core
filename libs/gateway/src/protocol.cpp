@@ -77,6 +77,15 @@ std::vector<Byte> encode(const Message& m) {
         } else if constexpr (std::is_same_v<T, Delegate>) {
           put_type(e, MsgType::kDelegate);
           e.bytes_u32(msg.credential);
+        } else if constexpr (std::is_same_v<T, ModuleQuery>) {
+          put_type(e, MsgType::kModuleQuery);
+          e.fixed(msg.mda);
+        } else if constexpr (std::is_same_v<T, ModuleState>) {
+          put_type(e, MsgType::kModuleState);
+          e.fixed(msg.mda);
+          e.boolean(msg.ok);
+          e.u64(msg.seq);
+          e.bytes_u32(msg.state);
         }
       },
       m);
@@ -190,6 +199,21 @@ std::optional<Message> decode(ByteSpan input) {
         Delegate g;
         g.credential = d.bytes_u32(kMaxBlob);
         out = g;
+        break;
+      }
+      case MsgType::kModuleQuery: {
+        ModuleQuery q;
+        q.mda = d.fixed<32>();
+        out = q;
+        break;
+      }
+      case MsgType::kModuleState: {
+        ModuleState s;
+        s.mda = d.fixed<32>();
+        s.ok = d.boolean();
+        s.seq = d.u64();
+        s.state = d.bytes_u32(kMaxBlob);
+        out = s;
         break;
       }
       default:

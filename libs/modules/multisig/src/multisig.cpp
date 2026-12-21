@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "tier/codec/decoder.hpp"
+#include "tier/codec/transfer.hpp"
 #include "tier/codec/defs.hpp"
 #include "tier/codec/encoder.hpp"
 #include "tier/codec/hash.hpp"  // tagged_hash
@@ -21,7 +22,11 @@ using tier::codec::Encoder;
 constexpr std::size_t kHashLen = 32;
 constexpr std::size_t kSigLen = 64;
 // A set-config payload is epoch(8) + threshold(2) + count(2) + <=64 members*32.
-constexpr std::size_t kMaxPayload = 16 + (kMaxMembers * kHashLen);
+constexpr std::size_t kMaxSetConfigPayload = 16 + (kMaxMembers * kHashLen);
+// Either op's payload; a spend's is the encoded transfer body (bounded by
+// kMaxSpendPayload), so signers can read what they approve from the state.
+constexpr std::size_t kMaxPayload =
+    kMaxSpendPayload > kMaxSetConfigPayload ? kMaxSpendPayload : kMaxSetConfigPayload;
 
 void put_fixed(Encoder& e, ByteSpan data) { e.fixed(data); }
 
@@ -82,6 +87,47 @@ std::vector<Byte> encode_request(std::uint8_t op, const Digest256& digest,
 }
 
 }  // namespace
+
+std::vector<Byte> encode_spend_payload(ByteSpan transfer_body,
+                                       const std::vector<Ed25519PublicKey>& hints) {
+  std::vector<Byte> out;
+  out.reserve(2 + transfer_body.size() + hints.size() * kHashLen);
+  out.push_back(static_cast<Byte>(transfer_body.size() >> 8));
+  out.push_back(static_cast<Byte>(transfer_body.size() & 0xFF));
+  out.insert(out.end(), transfer_body.begin(), transfer_body.end());
+  for (const auto& h : hints) {
+    out.insert(out.end(), h.begin(), h.end());
+  }
+  return out;
+}
+
+std::optional<SpendPayload> decode_spend_payload(ByteSpan payload) {
+  if (payload.size() < 2) {
+    return std::nullopt;
+  }
+  const std::size_t len = (static_cast<std::size_t>(payload[0]) << 8) | payload[1];
+  if (len == 0 || 2 + len > payload.size() ||
+      (payload.size() - 2 - len) % kHashLen != 0) {
+    return std::nullopt;
+  }
+  SpendPayload sp;
+  sp.body = payload.subspan(2, len);
+  for (std::size_t off = 2 + len; off < payload.size(); off += kHashLen) {
+    Ed25519PublicKey k{};
+    std::copy(payload.begin() + static_cast<std::ptrdiff_t>(off),
+              payload.begin() + static_cast<std::ptrdiff_t>(off + kHashLen),
+              k.begin());
+    sp.hints.push_back(k);
+  }
+  return sp;
+}
+
+std::vector<Byte> encode_spend_approve_with_body(const Digest256& tx_hash,
+                                                std::uint16_t member_index,
+                                                ByteSpan signature,
+                                                ByteSpan spend_payload) {
+  return encode_request(kOpSpend, tx_hash, member_index, signature, spend_payload);
+}
 
 std::vector<Byte> encode_spend_approve(const Digest256& tx_hash,
                                        std::uint16_t member_index,
@@ -218,6 +264,27 @@ SetConfig decode_set_config(ByteSpan payload, std::uint64_t current_epoch) {
 
 }  // namespace
 
+std::optional<SetConfigChange> decode_set_config_payload(ByteSpan payload) {
+  try {
+    Decoder d(payload);
+    SetConfigChange c;
+    c.epoch = d.u64();
+    c.threshold = d.u16();
+    const std::size_t m = d.count_u16(kMaxMembers);
+    c.members.reserve(m);
+    for (std::size_t i = 0; i < m; ++i) {
+      c.members.push_back(d.fixed<kHashLen>());
+    }
+    d.expect_end();
+    if (m == 0 || c.threshold == 0 || c.threshold > m) {
+      return std::nullopt;
+    }
+    return c;
+  } catch (const CodecError&) {
+    return std::nullopt;
+  }
+}
+
 tier::state::ApplyResult MultisigModule::apply(ByteSpan state,
                                                ByteSpan request) const {
   tier::state::ApplyResult r;  // ok=false until proven
@@ -249,8 +316,21 @@ tier::state::ApplyResult MultisigModule::apply(ByteSpan state,
     // payload, which must decode and apply to the current epoch; this both binds
     // the member's signature to the exact change and blocks replay/stale edits.
     if (op == kOpSpend) {
+      // Optional payload (encode_spend_payload): the encoded transfer body
+      // this tx_hash names, plus recipient key hints. The body must hash to
+      // exactly the digest the member signs, so it cannot misdescribe the
+      // spend; it only lets the other signers see what they approve. Hints are
+      // checked by the signers' clients against the body's output owners.
       if (!payload.empty()) {
-        return r;
+        if (payload.size() > kMaxSpendPayload) {
+          return r;
+        }
+        const auto sp =
+            decode_spend_payload(ByteSpan(payload.data(), payload.size()));
+        if (!sp || tier::codec::tagged_hash(tier::codec::kTransferDomain,
+                                            sp->body) != digest) {
+          return r;
+        }
       }
       for (const auto& h : st.authorized) {
         if (h == digest) {
@@ -258,6 +338,9 @@ tier::state::ApplyResult MultisigModule::apply(ByteSpan state,
         }
       }
     } else {  // kOpSetConfig
+      if (payload.size() > kMaxSetConfigPayload) {
+        return r;
+      }
       if (set_config_digest(ByteSpan(payload.data(), payload.size())) !=
           digest) {
         return r;  // digest does not bind this payload
@@ -287,6 +370,9 @@ tier::state::ApplyResult MultisigModule::apply(ByteSpan state,
         }
       }
       st.pending[pidx].approvers.push_back(mi);
+      if (st.pending[pidx].payload.empty() && !payload.empty()) {
+        st.pending[pidx].payload = payload;  // a later approval brought the body
+      }
     } else {
       if (st.pending.size() >= kMaxPending) {
         return r;  // too many open proposals

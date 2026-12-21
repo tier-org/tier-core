@@ -1437,6 +1437,33 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
               }
             });
       }
+      // Module state queries: a replica here answers locally; answers from the
+      // other replicas (shard_message kState) go to the proxy, everything else
+      // to the shard as before.
+      if (shard.service) {
+        transfer_proxy->set_local_state(
+            [&shard](std::span<const std::uint8_t> nonce) {
+              return shard.service->state_reply_payload(
+                  tier::codec::ByteSpan(nonce.data(), nonce.size()));
+            });
+      }
+      node.on_shard_message(
+          [&shard, &transfer_proxy](const tier::core::PeerId& from,
+                                    std::span<const tier::crypto::Byte> payload) {
+            constexpr auto kState = static_cast<tier::crypto::Byte>(
+                tier::node::ShardService::Kind::kState);
+            if (payload.size() >= 2 && payload[1] == kState) {
+              if (transfer_proxy) {
+                transfer_proxy->on_shard_state(from, payload.subspan(2));
+              }
+              return;
+            }
+            if (shard.service) {
+              shard.service->handle(
+                  std::chrono::steady_clock::now(), from,
+                  tier::codec::ByteSpan(payload.data(), payload.size()));
+            }
+          });
     }
   }
   tier::node::GatewayServer::SubmitFn submit_fn;
@@ -1460,6 +1487,20 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
                     std::move(lookup));
     // Clients learn our device id after AuthOk and delegate to it.
     gateway->set_node_id(node.peer_id());
+    // Live state of a module (the foundation multisig), agreed by > 1/3 of the
+    // committee weight; see TransferProxy::query_module.
+    gateway->on_module_query(
+        [&transfer_proxy](const tier::gateway::Pubkey& mda,
+                          tier::node::GatewayServer::ModuleStateDone done) {
+          if (!transfer_proxy) {
+            const std::string why = "no genesis for this network on this node";
+            done(false, 0, std::vector<std::uint8_t>(why.begin(), why.end()));
+            return;
+          }
+          tier::crypto::Digest256 d{};
+          std::copy(mda.begin(), mda.end(), d.begin());
+          transfer_proxy->query_module(d, std::move(done));
+        });
     gateway->on_delegate([&node](const tier::gateway::Pubkey& pk,
                                  std::span<const std::uint8_t> credential) {
       return node.add_client_delegation(

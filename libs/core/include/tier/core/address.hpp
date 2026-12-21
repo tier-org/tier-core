@@ -37,4 +37,13 @@ namespace tier::core {
 // or all-uppercase input.
 [[nodiscard]] std::optional<PeerId> id_from_address(std::string_view address);
 
+// State-module (multisig) addresses: the same bech32m over the 32-byte MDA, but
+// under the implicit prefix "tierm", so a module address fails verification as
+// a key address and the other way round - paying a multisig cannot be confused
+// with paying a person. Printed like a key address, without a visible prefix
+// (58 chars, so every tier address has one length); parsing also accepts the
+// "tierm1"-prefixed form.
+[[nodiscard]] std::string module_address_from_id(const PeerId& id);
+[[nodiscard]] std::optional<PeerId> module_id_from_address(std::string_view address);
+
 }  // namespace tier::core

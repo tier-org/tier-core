@@ -133,6 +133,44 @@ std::optional<Transfer> build_tx_spend(
                                      amount, fee, std::move(proofs));
 }
 
+std::optional<Transfer> build_tx_module_spend(
+    const CommitteeVersion& committee, const TransferBody& parent_body,
+    const Certificate& parent_cert, std::uint16_t output_index,
+    const Owner& recipient, std::uint64_t amount, std::uint64_t fee) {
+  if (output_index >= parent_body.outputs.size() || amount == 0) {
+    return std::nullopt;
+  }
+  const Output coin = parent_body.outputs[output_index];
+  if (coin.owner.kind != tier::codec::kOwnerKindModule) {
+    return std::nullopt;
+  }
+  if (amount > coin.amount || fee > coin.amount - amount) {
+    return std::nullopt;
+  }
+  const std::uint64_t change = coin.amount - amount - fee;
+  const auto parent_tx = tier::codec::transfer_tx_hash(parent_body);
+
+  InputRef in;
+  in.coin_id = tier::codec::compute_coin_id(parent_tx, output_index);
+  in.owner_pub = {};  // module input: keyless
+  in.source = InputSource::transaction;
+  in.parent_tx_hash = parent_tx;
+  in.output_index = output_index;
+
+  Transfer t;
+  t.body.network_id = committee.network_id;
+  t.body.committee_hash = tier::codec::committee_version_hash(committee);
+  t.body.inputs = {in};
+  t.body.outputs.push_back(Output{recipient, coin.asset_id, amount});
+  if (change > 0) {
+    t.body.outputs.push_back(Output{coin.owner, coin.asset_id, change});
+  }
+  t.body.fee = fee;
+  t.witnesses = {Signature{}};
+  t.input_proofs.push_back(InputProof{parent_body, parent_cert});
+  return t;
+}
+
 std::vector<OwnedOutput> scan_owned_outputs(
     const TransferBody& body, const tier::crypto::Digest256& owner_id) {
   std::vector<OwnedOutput> owned;

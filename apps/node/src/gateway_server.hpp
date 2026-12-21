@@ -71,6 +71,12 @@ class GatewayServer {
   // and start enrolling the client in the network directory with this node as
   // its home. Returns false for a credential that does not verify; then it is
   // not stored.
+  // Live state of a module instance (by MDA), answered asynchronously:
+  // done(ok, seq, state-or-error-text).
+  using ModuleStateDone =
+      std::function<void(bool, std::uint64_t, std::vector<Byte>)>;
+  using ModuleQueryFn =
+      std::function<void(const gateway::Pubkey& mda, ModuleStateDone)>;
   using DelegateFn = std::function<bool(const gateway::Pubkey&,
                                         std::span<const Byte> credential)>;
 
@@ -107,6 +113,7 @@ class GatewayServer {
   // it can delegate to us. Unset (tests): no NodeInfo is sent.
   void set_node_id(const gateway::Pubkey& node_id) { node_id_ = node_id; }
   void on_delegate(DelegateFn fn) { delegate_ = std::move(fn); }
+  void on_module_query(ModuleQueryFn fn) { module_query_ = std::move(fn); }
 
   // Stored delegations, for re-enrolling the clients after a restart.
   [[nodiscard]] std::vector<MailboxStore::Delegation> delegations() const {
@@ -152,6 +159,7 @@ class GatewayServer {
   ForwardFn forward_;
   LookupFn lookup_;
   DelegateFn delegate_;
+  ModuleQueryFn module_query_;
   std::optional<gateway::Pubkey> node_id_;
   std::map<ConnId, Session> sessions_;
   // Authed pubkey -> its live connections. One identity may have several at

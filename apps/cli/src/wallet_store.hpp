@@ -116,6 +116,15 @@ class WalletStore {
   [[nodiscard]] std::optional<WalletMultisig> multisig(
       const std::string& label) const;
   [[nodiscard]] std::vector<WalletMultisig> multisigs() const;  // label order
+  [[nodiscard]] std::optional<WalletMultisig> multisig_by_mda(
+      const std::string& mda) const;
+
+  // Multisig spend bodies (encoded transfer bodies) by tx_hash, kept so any
+  // approver can submit the spend after the shard authorized it. Insert-once.
+  void put_module_tx(const std::string& tx_hash, const std::string& mda,
+                     const std::vector<std::uint8_t>& body, std::int64_t ts);
+  [[nodiscard]] std::optional<std::vector<std::uint8_t>> module_tx(
+      const std::string& tx_hash) const;
 
  private:
   explicit WalletStore(sqlite3* db) : db_(db) {}
