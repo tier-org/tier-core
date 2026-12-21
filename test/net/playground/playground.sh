@@ -57,12 +57,24 @@ wait_log() {  # $1 = node, $2 = pattern, $3 = timeout s
   return 1
 }
 
-# Import a seed from keys/ as an identity unless the label already exists.
+# Import a seed from keys/ as an identity unless the label already exists. An
+# existing one must be that key: a different key under the label (left from a
+# playground older than keys/) is reported, never overwritten.
 # $1 = node, $2 = "wallet" or "" (messenger), $3 = label, $4 = seed in container
+stale_ids=0
 ensure_id() {
-  local n="$1" label="$3" seed="$4" scope=()
+  local n="$1" label="$3" seed="$4" scope=() have want
   [ -n "$2" ] && scope=("$2")
-  if compose exec -T "$n" tier "${scope[@]}" id show "$label" >/dev/null 2>&1; then
+  if have="$(compose exec -T "$n" tier "${scope[@]}" id show "$label" 2>/dev/null)"; then
+    # The seed's address: import it into a throwaway home and read it back.
+    want="$(compose exec -T -e TIER_PASSPHRASE="$pass" "$n" sh -c \
+      'd="$(mktemp -d)"; TIER_HOME="$d" "$@"; rc=$?; rm -rf "$d"; exit "$rc"' sh \
+      tier "${scope[@]}" id import probe "$seed" 2>/dev/null | tail -n 1)" || want=""
+    if [ -n "$want" ] && [ "$have" != "$want" ]; then
+      echo "$n: ${2:-messenger} identity '$label' is $have," >&2
+      echo "      not the playground key $want" >&2
+      stale_ids=1
+    fi
     return 0
   fi
   if ! compose exec -T -e TIER_PASSPHRASE="$pass" "$n" \
@@ -82,6 +94,10 @@ provision() {
     ensure_id "$n" wallet "$n" "/etc/tier/keys/$n.seed"
     ensure_id "$n" "" "$n" "/etc/tier/keys/$n.seed"
   done
+  if [ "$stale_ids" = 1 ]; then
+    echo "identities above are left from an older playground (not in genesis):" >&2
+    echo "make playground-reset, then make playground-up" >&2
+  fi
 }
 
 # Connect every identity once, so the network can find it before anyone pays

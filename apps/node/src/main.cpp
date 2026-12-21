@@ -670,6 +670,13 @@ void register_payment_hooks(const tier::node::Config& config,
             /*fee_asset_id=*/0, network_id, identity.signer(), state.committee0,
             module_authority);
         if (!outcome.vote) {
+          // The submitter only learns "no quorum"; the reason is here. One
+          // line per refused submit, with a static reason string.
+          const auto tx = tier::ledger::transfer_hash(*transfer);
+          std::printf("payments: vote refused tx=%02x%02x%02x%02x%02x%02x%02x%02x: %s\n",
+                      tx[0], tx[1], tx[2], tx[3], tx[4], tx[5], tx[6], tx[7],
+                      outcome.reason);
+          std::fflush(stdout);
           return std::nullopt;
         }
         return tier::ledger::encode_transfer_vote(*outcome.vote);

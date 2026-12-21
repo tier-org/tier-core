@@ -83,6 +83,8 @@ int usage() {
       "  wallet multisig ls         multisigs this wallet tracks, with addresses\n"
       "  wallet multisig show <multisig>\n"
       "                             live signers, threshold, open proposals, balance\n"
+      "  wallet multisig balance <multisig> [--coins]\n"
+      "                             what it holds, as this wallet has seen it\n"
       "  wallet multisig send <signer> <multisig> <address> <amount> [--fee <n>]\n"
       "                             propose a spend (a coin is picked), approve it;\n"
       "                             it is submitted once enough signers approved\n"
@@ -1226,18 +1228,23 @@ bool confirm(const char* question) {
   return yes;
 }
 
-// Hand a committed parcel to each key in `to` (except `self`), queueing it in
-// the wallet DB so `tier wallet resend` can retry. Returns how many went out.
-std::size_t deliver_to_all(Session& session, tier::client::Wallet& w,
-                           const std::vector<tier::crypto::Ed25519PublicKey>& to,
-                           const tier::crypto::Ed25519PublicKey& self,
-                           const std::vector<std::uint8_t>& parcel) {
-  std::size_t sent = 0;
+// Hand a committed parcel to each distinct key in `to` (except `self`),
+// queueing it in the wallet DB so `tier wallet resend` can retry.
+struct Delivery {
+  std::size_t sent = 0;    // handed to tierd
+  std::size_t wanted = 0;  // distinct keys other than self
+};
+Delivery deliver_to_all(Session& session, tier::client::Wallet& w,
+                        const std::vector<tier::crypto::Ed25519PublicKey>& to,
+                        const tier::crypto::Ed25519PublicKey& self,
+                        const std::vector<std::uint8_t>& parcel) {
+  Delivery d;
   std::set<tier::crypto::Ed25519PublicKey> done;
   for (const auto& k : to) {
     if (k == self || !done.insert(k).second) {
       continue;
     }
+    ++d.wanted;
     const auto msg_id = tier::client::new_msg_id();
     tier::cli::OutgoingParcel op;
     op.msg_id = tier::client::to_hex(msg_id);
@@ -1247,10 +1254,10 @@ std::size_t deliver_to_all(Session& session, tier::client::Wallet& w,
     w.store.add_outgoing(op);
     if (deliver_parcel(session, k, msg_id, parcel)) {
       w.store.mark_delivered(op.msg_id);
-      ++sent;
+      ++d.sent;
     }
   }
-  return sent;
+  return d;
 }
 
 // Who must learn of a committed transfer: the named key recipients, the
@@ -1318,10 +1325,10 @@ int submit_module_spend(Session& session, tier::client::Wallet& w,
   (void)tier::client::ingest_parcel(w, outcome->detail);
   std::printf("committed tx %s\n", tier::client::to_hex(tx_hash).c_str());
   const auto to = parcel_recipients(session, v.body, v.hints, ref.mda, members);
-  const std::size_t sent = deliver_to_all(session, w, to, self, outcome->detail);
-  std::printf("  parcel handed to tierd for %zu recipient(s)%s\n", sent,
-              sent + 1 < to.size() ? "; run `tier wallet resend` for the rest"
-                                   : "");
+  const Delivery d = deliver_to_all(session, w, to, self, outcome->detail);
+  std::printf("  parcel handed to tierd for %zu of %zu recipient(s)%s\n", d.sent,
+              d.wanted,
+              d.sent < d.wanted ? "; run `tier wallet resend` for the rest" : "");
   return 0;
 }
 
@@ -1444,6 +1451,59 @@ int cmd_multisig_add(const std::vector<std::string>& args) {
   return 0;
 }
 
+// wallet multisig balance <multisig> [--coins]
+// What the multisig holds as this wallet has seen it: genesis coins plus the
+// parcels it took in. The network has no balance query (coins are named by
+// parcels, not looked up by owner), so `wallet receive` keeps it current.
+int cmd_multisig_balance(const std::vector<std::string>& args) {
+  const bool with_coins = args.size() == 5 && args[4] == "--coins";
+  if (args.size() != 4 && !with_coins) {
+    return usage();
+  }
+  const auto ref = resolve_multisig(args[3]);
+  if (!ref) {
+    return 1;
+  }
+  auto w = wallet_any();
+  if (!w) {
+    return 1;
+  }
+  const std::string owner = tier::client::to_hex(ref->mda);
+  struct Sum {
+    std::uint64_t amount = 0;
+    std::size_t coins = 0;
+  };
+  std::map<std::uint32_t, Sum> by_asset;
+  for (const auto& c : w->store.spendable(owner)) {
+    Sum& s = by_asset[c.asset_id];
+    s.amount += c.amount;
+    ++s.coins;
+  }
+  std::printf("multisig %s  %s\n", display_name(*ref).c_str(),
+              tier::client::module_address_of(ref->mda).c_str());
+  if (by_asset.empty()) {
+    std::printf("no spendable coins\n");
+  }
+  for (const auto& [asset, s] : by_asset) {
+    std::printf("asset %u: %llu in %zu coin(s)\n", asset,
+                static_cast<unsigned long long>(s.amount), s.coins);
+  }
+  if (with_coins) {
+    for (const auto& c : w->store.coins()) {
+      if (c.owner_id != owner) {
+        continue;
+      }
+      std::printf("%s  asset=%u amount=%llu %s %s\n", c.coin_id.c_str(),
+                  c.asset_id, static_cast<unsigned long long>(c.amount),
+                  c.source == 0 ? "genesis" : "tx",
+                  c.status == 0 ? "spendable" : (c.status == 2 ? "spent" : "?"));
+    }
+  }
+  std::printf("(as seen by this wallet; a signer's `tier wallet receive <signer>` "
+              "takes in new payments)\n");
+  return 0;
+}
+
 int cmd_multisig_show(const Keyring& ring, const std::vector<std::string>& args) {
   // wallet multisig show <multisig>
   if (args.size() != 4) {
@@ -1465,7 +1525,7 @@ int cmd_multisig_show(const Keyring& ring, const std::vector<std::string>& args)
         ++n;
       }
     }
-    std::printf("  balance known to this wallet: %llu (asset 0) in %zu coin(s)\n",
+    std::printf("  balance: %llu (asset 0) in %zu coin(s), as seen by this wallet\n",
                 static_cast<unsigned long long>(total), n);
   }
   const auto st = live_state(ref->mda);
@@ -1887,6 +1947,9 @@ int cmd_wallet_multisig(const Keyring& ring, const std::vector<std::string>& arg
   }
   if (sub == "show") {
     return cmd_multisig_show(ring, args);
+  }
+  if (sub == "balance") {
+    return cmd_multisig_balance(args);
   }
   if (sub == "send") {
     return cmd_multisig_send(ring, args);

@@ -19,7 +19,11 @@ COPY bin/ /usr/local/bin/
 # (backbone), so role-aware autodial forms the full mesh the gate asserts; a
 # plain-client (edge) node would only dial out to seeds and never mesh with
 # peers it learned by gossip (docs/network.md).
-ENV TIER_ADMIN_SOCK=/run/tierd/tierd.sock \
+# LANG/LC_ALL: UTF-8 in shells and the messenger (glibc 2.35 has C.UTF-8 built
+# in, no locales package needed); without it non-ASCII text turns into garbage.
+ENV LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    TIER_ADMIN_SOCK=/run/tierd/tierd.sock \
     TIER_ID_FILE=/var/lib/tier/node_key \
     TIER_NETWORK=localnet \
     TIER_ROLES=transmitter

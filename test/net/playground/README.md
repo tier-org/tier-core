@@ -47,8 +47,14 @@ no passphrase needed:
 
 ```sh
 tier wallet multisig ls
-tier wallet multisig show foundation   # live signers, threshold, proposals, balance
+tier wallet multisig balance foundation          # what it holds (--coins: each coin)
+tier wallet multisig show foundation             # live signers, threshold, proposals
 ```
+
+The balance is what this wallet has seen: the genesis coins plus the parcels
+it took in. After a payout or a payment into the fund each signer runs
+`tier wallet receive signer --wait 5` to bring it up to date (the network has
+no "balance of an address" query: coins travel as parcels to their owners).
 
 ## 3. Pay out from the fund (2 of 4 approvals)
 
@@ -89,7 +95,7 @@ tier wallet pay alice <multisig-address> 5000
 ```
 
 Each signer: `tier wallet receive signer --wait 5`, then
-`tier wallet multisig show foundation` lists the new balance. A multisig
+`tier wallet multisig balance foundation` lists the new balance. A multisig
 address has the same length as a person's but its own checksum, so one is
 never taken for the other (`pay` says which it is paying), and `pay` refuses a
 multisig address no committee runs.
