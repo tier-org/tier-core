@@ -9,7 +9,9 @@
 #      carol and delivers it; carol ingests it, and bob keeps the change
 #      (MULTI-HOP spend of a non-genesis coin).
 #   3. a stale copy of bob's wallet (taken before hop 2) tries to spend the same
-#      received coin again; the validators reject it - the coin is already spent
+#      received coin again in a different transfer (another amount; the very
+#      same transfer would just replay hop 2's tx); the validators reject it -
+#      the coin is already spent
 #      (DOUBLE-SPEND of a received coin is refused, same guard as the safety
 #      gate, now reached through the wallet).
 #   4. bob pays carol again while carol is OFFLINE; the parcel is dropped on the
@@ -201,7 +203,19 @@ fi
 stop_receive bob
 sleep 1
 echo "-- snapshotting bob's wallet BEFORE he spends (for the stale double-spend) --"
-compose exec -T bob cp /tmp/bob.db /tmp/bob-stale.db
+# The wallet DB is SQLite in WAL mode and `receive` was killed, not closed, so
+# the received coin may still sit in bob.db-wal: copy it (and -shm) with the
+# DB, or the snapshot has no coin and step 3 fails locally for the wrong reason.
+compose exec -T bob sh -c 'cp /tmp/bob.db /tmp/bob-stale.db &&
+  for s in -wal -shm; do
+    if [ -f "/tmp/bob.db$s" ]; then cp "/tmp/bob.db$s" "/tmp/bob-stale.db$s"; fi
+  done'
+stale_balance="$(balance0 bob /boot/bob.seed /tmp/bob-stale.db)"
+if [ "${stale_balance:-0}" = "$hop1" ]; then
+  ok "stale snapshot holds the received coin ($hop1)"
+else
+  bad "stale snapshot lacks the received coin (balance ${stale_balance:-0}, want $hop1)"
+fi
 
 echo
 echo "== 2. bob spends the RECEIVED coin -> carol (multi-hop), delivered =="
@@ -230,13 +244,25 @@ fi
 
 echo
 echo "== 3. stale copy of bob's wallet re-spends the same received coin (expect REJECT) =="
-if compose exec -T bob tierctl wallet pay \
+# A DIFFERENT transfer of the same coin (another amount, so another tx hash):
+# re-sending the identical hop-2 transfer would only replay the already
+# committed tx, which validators re-vote idempotently - no new coins, and not a
+# double spend. The refusal must come from the validators, not from the wallet
+# itself (a snapshot without the coin fails locally with "no single spendable
+# coin").
+if stale_out="$(compose exec -T bob tierctl wallet pay \
      --key /boot/bob.seed --wallet /tmp/bob-stale.db \
      --from-user "$bob_user" --to "$carol_user" \
-     --amount "$hop2" --fee 0 "${validators[@]}"; then
+     --amount "$((hop2 + 1))" --fee 0 "${validators[@]}" 2>&1)"; then
+  echo "$stale_out"
   bad "stale wallet re-spent an already-spent coin"
 else
-  ok "stale double-spend of the received coin rejected"
+  echo "$stale_out"
+  if printf '%s\n' "$stale_out" | grep -q 'no single spendable coin'; then
+    bad "stale spend refused by the wallet itself, the validators were not asked"
+  else
+    ok "stale double-spend of the received coin rejected by the validators"
+  fi
 fi
 
 echo
