@@ -1,0 +1,21 @@
+{
+  "network": "localnet",
+  "committee": [
+    { "key": "ff5d5ecebcaada9b2d101538b8c607737e57c17575d40ffca3776a5b840cec3a", "weight": 1 },
+    { "key": "c14a0b52481d974c4f931c3a293a200517e255df9bda354c7f03bd3943cc660c", "weight": 1 },
+    { "key": "0e39d53e897025f978dbac3400d578f508c950fedebc6831eb8a50d0bd9b2168", "weight": 1 },
+    { "key": "e3d4a86450601d9b5a4f022325d32bc294dd067fc66d4e0f8726fb14b1ec6c0c", "weight": 1 }
+  ],
+  "modules": [
+    { "type": 1, "salt": "f217a2e877acfd94fc6040ca173988342a8f78f8c71edff91436dbf57e34c25a", "threshold": 2,
+      "members": [
+        "17a1099548a710d65ce87028f3d2b8525ed4a40700deb63d93039f9ea330f20a",
+        "e71b8dea36a6b74724306c219b3d0bb557cce04325dab9e1479e3d7571f641a9",
+        "170b90d09f6c7aa567cb003972d3bfeb7c403130013110002afb2d75b99fa6ad",
+        "8bfa0e0dc5fb89a59cb48b8c5f97ab3ae7fecbe25846383a47a4d145fbb50c8d"
+      ] }
+  ],
+  "coins": [
+    { "module": 0, "asset": 0, "amount": 1000000000000000000 }
+  ]
+}

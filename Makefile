@@ -58,7 +58,7 @@ E2E_BIN = $(abspath $(BUILD_CI)/e2e)
 .PHONY: help build unit ci-images ci-image-22 ci-image-24 \
         run-tests run-unit run-e2e run-e2e-bins run-fuzz run-tidy report docker-ipv6 \
         e2e e2e-agent localnet-up localnet-status localnet-down \
-        playground-up playground-tmux playground-status playground-down playground-reset
+        playground-up playground-tmux playground-addrs playground-status playground-down playground-reset
 
 help:
 	@sed -n '1,26p' Makefile | sed 's/^# \{0,1\}//'
@@ -167,6 +167,8 @@ playground-up:
 	$(PLAYGROUND) up
 playground-tmux:
 	$(PLAYGROUND) tmux
+playground-addrs:
+	$(PLAYGROUND) addrs
 playground-status:
 	$(PLAYGROUND) status
 playground-down:

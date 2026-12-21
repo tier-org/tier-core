@@ -3,91 +3,57 @@
 Four validators and two client nodes in Docker, set up the way mainnet is:
 packaged config (`/etc/tier/tierd.toml` with only `preset`, `network`, `seeds`),
 genesis at the packaged path (`/usr/share/tier/genesis/localnet.json`),
-payments and the foundation-multisig shard switched on by genesis alone, a
-2-of-4 multisig created by its signers, paid out from by approvals, funded
-and rotated. The
-network is an internal Docker bridge named `localnet`: it cannot reach mainnet.
+payments and the foundation-multisig shard switched on by genesis alone, the
+whole emission on a 2-of-4 multisig of the signers, paid out from by
+approvals, funded and rotated. The network is an internal Docker bridge named
+`localnet`: it cannot reach mainnet.
 
 Nodes: `val1`..`val4` (validators, committee of genesis) and `alice`, `bob`
-(plain clients). Keys and coins live on named volumes and survive `down`/`up`;
-`reset` deletes everything.
+(plain clients).
+
+Keys are fixed (`keys/`, committed test keys, see `keys/README.md`), so the
+committee, the multisig and genesis (`genesis/localnet.json`) are fixed too
+and every address is the same on every run:
+
+- val1..val4 have the wallet identity `signer` (the multisig members);
+- alice and bob have a wallet and a messenger identity named after them, one
+  key, one address;
+- the passphrase of all of them is `playground` (`export
+  TIER_PASSPHRASE=playground` in a pane to stop being asked).
+
+State (coins, history) lives on named volumes and survives `down`/`up`;
+`reset` deletes it and the next `up` starts from genesis again.
 
 ## 1. Start
 
-Binaries from the CI image (fast, incremental), then the playground:
-
 ```sh
-make run-e2e-bins
-export TIERD_BIN=$PWD/build-ci/e2e/apps/node/tierd \
-       TIERCTL_BIN=$PWD/build-ci/e2e/apps/cli/tierctl \
-       TIER_BIN=$PWD/build-ci/e2e/apps/tier/tier
-./test/net/playground/playground.sh up
-./test/net/playground/playground.sh tmux
+make run-e2e-bins playground-up playground-tmux
 ```
 
-The same with make: `make run-e2e-bins playground-up playground-tmux`.
+`run-e2e-bins` builds the binaries in the CI image (incremental). `up` starts
+the nodes, imports the identities, waits for `payments: validator active` and
+`shard: active` on all four validators and prints the addresses
+(`make playground-addrs` repeats them).
 
-`tmux` opens a session `tier-pg`: window `validators` with a shell on each of
-val1..val4, window `clients` with alice and bob, window `host` for
-`playground.sh` itself. (Without tmux: `playground.sh sh val1` and so on.)
+`tmux` opens the session `tier-pg`: window `validators` with a shell on each of
+val1..val4, window `clients` with alice and bob, window `host` with a shell on
+the host in the repo root (for `make playground-*`). Without tmux:
+`./test/net/playground/playground.sh sh val1` and so on.
 
-At this point there is no genesis: the nodes mesh, payments are off.
+## 2. Look at the fund
 
-## 2. Signers create their keys (each validator pane)
-
-Every signer does this on their own machine; here, in each of val1..val4:
-
-```sh
-tier wallet id new signer      # asks for a passphrase twice, prints the address
-```
-
-Collect the four printed addresses.
-
-## 3. One signer creates the multisig, genesis goes live
-
-In **val1** only (another `create` would make a different multisig - new salt,
-new address):
-
-```sh
-tier wallet multisig create foundation --threshold 2 \
-  --member <addr-val1> --member <addr-val2> --member <addr-val3> --member <addr-val4>
-```
-
-It prints the multisig address and a
-`{ "type": 1, "salt": ..., "members": [...] }` object. Copy the object. In the
-**host** window:
-
-```sh
-./test/net/playground/playground.sh genesis      # paste the object, then Ctrl-D
-```
-
-It reads the four validator keys (`tierctl id`), writes genesis (committee of 4,
-weight 1; the multisig; 1e18 to the multisig), checks it with
-`tierctl genesis show`, installs it on every node and restarts them, then waits
-for `payments: validator active` and `shard: active` on all four validators.
-`playground.sh status` shows the same at any time.
-
-The other signers need no `create`: every wallet tracks the genesis multisig as
-`foundation` on its own. Any wallet can look at it, no passphrase needed:
+Every wallet tracks the genesis multisig as `foundation` on its own. Any pane,
+no passphrase needed:
 
 ```sh
 tier wallet multisig ls
 tier wallet multisig show foundation   # live signers, threshold, proposals, balance
 ```
 
-## 4. Pay out from the fund (2 of 4 approvals)
+## 3. Pay out from the fund (2 of 4 approvals)
 
-**alice** creates a wallet and connects once, so the network can find her:
-
-```sh
-tier wallet id new alice
-tier wallet receive alice --wait 1
-```
-
-Her address is what `id new` printed (`tier wallet id show alice` repeats it).
-
-**val1** proposes the payment. The wallet picks a coin of the multisig, puts
-the transfer into the proposal, and approves it as val1 (1 of 2):
+**val1** proposes a payment to alice. The wallet picks a coin of the multisig,
+puts the transfer into the proposal, and approves it as val1 (1 of 2):
 
 ```sh
 tier wallet multisig send signer foundation <alice-addr> 1000000000000
@@ -113,7 +79,7 @@ tier wallet receive alice --wait 5 && tier wallet balance alice    # alice
 tier wallet receive signer --wait 5                                # each signer
 ```
 
-## 4a. Pay into the fund
+## 3a. Pay into the fund
 
 Anyone can pay to the multisig address; the parcel goes to every signer.
 **alice**:
@@ -128,7 +94,7 @@ address has the same length as a person's but its own checksum, so one is
 never taken for the other (`pay` says which it is paying), and `pay` refuses a
 multisig address no committee runs.
 
-## 4b. Rotate a signer (the address stays)
+## 3b. Rotate a signer (the address stays)
 
 Say val4's key is to be replaced. **val4** makes a new key:
 
@@ -141,7 +107,7 @@ tier wallet id new signer2
 
 ```sh
 tier wallet multisig set-config signer foundation --threshold 2 \
-  --member <addr-val1> --member <addr-val2> --member <addr-val3> --member <addr-val4-signer2>
+  --member <val1-addr> --member <val2-addr> --member <val3-addr> --member <val4-signer2-addr>
 ```
 
 **val2** approves it (`show` prints it as a set-config proposal with the new
@@ -154,24 +120,16 @@ tier wallet multisig approve signer foundation <hash>
 `tier wallet multisig show foundation` now reports config epoch 1 and the new
 signers under the same address. val4 signs with `signer2` from now on;
 the old key's approvals are refused. Proposals still open at the moment of a
-rotation are dropped and have to be proposed again.
+rotation are dropped and have to be proposed again. `reset` brings back the
+genesis signers.
 
-## 5. Client to client: money and messages
+## 4. Client to client: money and messages
 
-**bob**:
-
-```sh
-tier wallet id new bob
-tier wallet receive bob --wait 1
-tier id new bob                 # messenger identity (a separate keystore)
-```
-
-**alice** pays bob and writes to him:
+**alice** pays bob and writes to him (bob's address is the same for both):
 
 ```sh
-tier wallet pay alice <bob-wallet-addr> 250000000000
-tier id new alice
-tier msg send alice <bob-messenger-addr> hello bob
+tier wallet pay alice <bob-addr> 250000000000
+tier msg send alice <bob-addr> hello bob
 ```
 
 **bob**:
@@ -185,7 +143,7 @@ tier messenger bob              # the interactive UI (:profile shows the address
 alice and bob are on different nodes; delivery goes through the directory and
 node to node, as on mainnet.
 
-## 6. Quorum: lose one validator, then two
+## 5. Quorum: lose one validator, then two
 
 In the **host** window:
 
@@ -193,11 +151,12 @@ In the **host** window:
 docker compose -p tier-playground stop val4
 ```
 
-Repeat a payment from step 5: it still commits (3 of 4 votes). Stop a second
+Repeat a payment from step 4: it still commits (3 of 4 votes). Stop a second
 one (`stop val3`) and payments stall until it is back
-(`docker compose -p tier-playground start val3 val4`).
+(`docker compose -p tier-playground start val3 val4`). The panes of stopped
+nodes wait and reconnect by themselves.
 
-## 7. Backup and restore
+## 6. Backup and restore
 
 On **val1**:
 
@@ -212,12 +171,25 @@ tier wallet id ls                              # the signer key is back
 A restore that would replace the node key or state is refused while tierd runs
 (here tierd is the container's main process; on a host: `systemctl stop tierd`).
 
-## 8. Stop, reset
+## 7. Stop, start again, reset
+
+From the **host** window (it is a shell on the host, `down`/`up` do not touch
+it):
 
 ```sh
-./test/net/playground/playground.sh down     # keeps keys, coins, genesis
-./test/net/playground/playground.sh reset    # deletes everything
+make playground-down     # stop, keeps coins and history
+make run-e2e-bins playground-up     # again; the tmux panes reconnect on their own
+make playground-reset    # delete all state; the next up starts from genesis
 ```
+
+The tmux session survives all of these: node panes show "not running;
+waiting" and open a shell again once the node is back. `make playground-tmux`
+reattaches to it (also from inside tmux). `exit` in a node pane reopens the
+shell; `Ctrl-b x` closes the pane, `tmux kill-session -t tier-pg` the whole
+session.
+
+Volumes from a playground older than the fixed keys hold other keys and
+another genesis: `make playground-reset` once.
 
 ## Differences from mainnet
 
@@ -225,8 +197,8 @@ A restore that would replace the node key or state is refused while tierd runs
   because the `tier` client reads only that variable; on mainnet it is the
   default and nothing is set).
 - Seeds come from the config instead of the ones baked into the binary.
-- Validator keys for genesis are read with `tierctl id`; on mainnet they come
-  from each operator's signed `tierctl validator-register` entry, which needs a
-  public address.
+- Fixed, public test keys and a committed genesis; on mainnet the committee
+  keys come from each operator's signed `tierctl validator-register` entry and
+  the multisig from its signers' `tier wallet multisig create`.
 - One machine runs everything, so nodes reach each other directly (no NAT,
   hole punching or relays).

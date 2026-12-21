@@ -7,11 +7,14 @@
 #   - each node reads /etc/tier/tierd.toml (preset + network + seeds) - nothing
 #     about payments or the shard is configured; they switch on from genesis;
 #   - genesis is found at /usr/share/tier/genesis/localnet.json (the packaged
-#     path), empty until `playground.sh genesis` writes it;
-#   - node keys live in /var/lib/tier/node_key, user keys in /root/.tier, both
-#     on named volumes that survive restarts.
-# Unlike production: an internal Docker bridge (no internet) and a private
-# network name, so it can never touch mainnet.
+#     path); the emission goes to the 2-of-4 multisig of the signers;
+#   - node keys live in /var/lib/tier/node_key, user keys in /root/.tier, the
+#     state on named volumes that survive restarts.
+# Unlike production: an internal Docker bridge (no internet), a private
+# network name, so it can never touch mainnet, and fixed test keys (keys/,
+# committed, not secret) so the committee and genesis (genesis/) are fixed too.
+# The validators' node keys are mounted read-only; the signer and user seeds
+# are imported into the wallets by `playground.sh up`.
 
 name: tier-playground
 
@@ -43,54 +46,64 @@ services:
     hostname: val1
     volumes:
       - ./.work/validator.toml:/etc/tier/tierd.toml:ro
-      - ./.work/genesis:/usr/share/tier/genesis:ro
+      - ./genesis:/usr/share/tier/genesis:ro
       - val1-state:/var/lib/tier
       - val1-home:/root
+      - ./keys/val1.node.seed:/var/lib/tier/node_key:ro
+      - ./keys/val1.signer.seed:/etc/tier/keys/signer.seed:ro
     networks: { pg: { ipv4_address: 10.81.0.11 } }
   val2:
     <<: *node
     hostname: val2
     volumes:
       - ./.work/validator.toml:/etc/tier/tierd.toml:ro
-      - ./.work/genesis:/usr/share/tier/genesis:ro
+      - ./genesis:/usr/share/tier/genesis:ro
       - val2-state:/var/lib/tier
       - val2-home:/root
+      - ./keys/val2.node.seed:/var/lib/tier/node_key:ro
+      - ./keys/val2.signer.seed:/etc/tier/keys/signer.seed:ro
     networks: { pg: { ipv4_address: 10.81.0.12 } }
   val3:
     <<: *node
     hostname: val3
     volumes:
       - ./.work/validator.toml:/etc/tier/tierd.toml:ro
-      - ./.work/genesis:/usr/share/tier/genesis:ro
+      - ./genesis:/usr/share/tier/genesis:ro
       - val3-state:/var/lib/tier
       - val3-home:/root
+      - ./keys/val3.node.seed:/var/lib/tier/node_key:ro
+      - ./keys/val3.signer.seed:/etc/tier/keys/signer.seed:ro
     networks: { pg: { ipv4_address: 10.81.0.13 } }
   val4:
     <<: *node
     hostname: val4
     volumes:
       - ./.work/validator.toml:/etc/tier/tierd.toml:ro
-      - ./.work/genesis:/usr/share/tier/genesis:ro
+      - ./genesis:/usr/share/tier/genesis:ro
       - val4-state:/var/lib/tier
       - val4-home:/root
+      - ./keys/val4.node.seed:/var/lib/tier/node_key:ro
+      - ./keys/val4.signer.seed:/etc/tier/keys/signer.seed:ro
     networks: { pg: { ipv4_address: 10.81.0.14 } }
   alice:
     <<: *node
     hostname: alice
     volumes:
       - ./.work/client.toml:/etc/tier/tierd.toml:ro
-      - ./.work/genesis:/usr/share/tier/genesis:ro
+      - ./genesis:/usr/share/tier/genesis:ro
       - alice-state:/var/lib/tier
       - alice-home:/root
+      - ./keys/alice.seed:/etc/tier/keys/alice.seed:ro
     networks: { pg: { ipv4_address: 10.81.0.31 } }
   bob:
     <<: *node
     hostname: bob
     volumes:
       - ./.work/client.toml:/etc/tier/tierd.toml:ro
-      - ./.work/genesis:/usr/share/tier/genesis:ro
+      - ./genesis:/usr/share/tier/genesis:ro
       - bob-state:/var/lib/tier
       - bob-home:/root
+      - ./keys/bob.seed:/etc/tier/keys/bob.seed:ro
     networks: { pg: { ipv4_address: 10.81.0.32 } }
 
 volumes:
