@@ -4,9 +4,9 @@
 network = "mainnet"
 node_id = "c004ac2dd72462ae366b8ff112c57520d8e13ab060d2d2c4659a119126ee930c"
 public_key = "c83d33775ea3fa15b46a9dbf4826d5779495074bb734d987660a0ea3508ce8f2"
-addresses = ["199.47.240.153:7777"]
-signed_at = 1796761586
-signature = "e5fa71ce77c9e245aa1719b8748604a95b67b49505ca62618f9d3cb7e6867b69dc5f426539f8b3c038680fef4dcd2e927cbb5f693776460dced1ea216b62d90e"
+addresses = ["199.47.240.153:7777", "[2a0f:6280:1f:27::1]:7777"]
+signed_at = 1797857333
+signature = "8251514990509910a773867cd11be5231558a48d53b2f350921346d05abdfb45c4d92c763a5bcf4938e53a186d62ca6ec752673dc86cc323d1bd9c92388c0e09"
 
 # Optional: who runs this node (e.g. your GitHub handle) and how to
 # reach you. Public.

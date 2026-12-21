@@ -31,6 +31,13 @@ install(FILES "${CMAKE_SOURCE_DIR}/packaging/tierd.client.toml"
               "${CMAKE_SOURCE_DIR}/packaging/tierd.validator.toml"
         DESTINATION "share/doc/tierd")
 
+# Per-network genesis (committee 0, foundation multisig, emission), resolved by
+# tierd and `tier wallet` as /usr/share/tier/genesis/<network>.json (see
+# tier/core/genesis_path.hpp). Shipping it switches the payment layer on for
+# mainnet validators; tests/test_ledger_genesis.cpp pins its content.
+install(FILES "${CMAKE_SOURCE_DIR}/genesis/mainnet.json"
+        DESTINATION "share/tier/genesis")
+
 set(CPACK_GENERATOR "DEB")
 set(CPACK_STRIP_FILES TRUE)  # strip symbols from the packaged binary for size
 set(CPACK_PACKAGE_NAME "tierd")

@@ -7,6 +7,8 @@
 // non-canonical documents are rejected. The spend path over these coins is
 // covered by test_ledger_integration.
 #include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -308,6 +310,50 @@ void test_rejections() {
 
 }  // namespace
 
+std::string hex_of(const tier::crypto::Digest256& d) {
+  static const char* const k = "0123456789abcdef";
+  std::string out;
+  for (const auto b : d) {
+    out.push_back(k[b >> 4]);
+    out.push_back(k[b & 0x0f]);
+  }
+  return out;
+}
+
+// The committed mainnet genesis (genesis/mainnet.json, shipped in the .deb).
+// Pinned: any edit changes network_id and with it every coin id - a new
+// network. If this fails after a deliberate change, the change IS a relaunch.
+void test_mainnet_pinned() {
+  std::ifstream in(TIER_SOURCE_DIR "/genesis/mainnet.json");
+  check(in.good(), "mainnet: genesis/mainnet.json readable");
+  std::stringstream ss;
+  ss << in.rdbuf();
+  std::string err;
+  const auto g = tier::ledger::load_genesis_json(ss.str(), "mainnet", &err);
+  check(g.has_value(), "mainnet: genesis parses");
+  if (!g) {
+    std::fprintf(stderr, "  %s\n", err.c_str());
+    return;
+  }
+  check(g->committee.members.size() == 4, "mainnet: 4 committee members");
+  check(hex_of(tier::codec::committee_version_hash(g->committee)) ==
+            "29ce6ee7166b841bd72a9f346d52c1805c66e4bab9f3e0d6cfe44838545f1593",
+        "mainnet: committee_hash pinned");
+  check(hex_of(g->committee.network_id) ==
+            "ff587f4ea5a63ef450810135e70107e1f2617db3b7a00035268c18f525ec9a79",
+        "mainnet: network_id pinned");
+  check(g->modules.size() == 1 && g->modules[0].threshold == 2 &&
+            g->modules[0].members.size() == 4 &&
+            hex_of(g->modules[0].mda) ==
+                "886e876798b3105b0f0879442929182d9b696f608fba437fad69e42fa5e42ae1",
+        "mainnet: foundation multisig 2-of-4, MDA pinned");
+  check(g->outputs.size() == 1 &&
+            g->outputs[0].amount == 1000000000000000000ULL &&
+            g->outputs[0].asset_id == 0 &&
+            g->outputs[0].owner.id == g->modules[0].mda,
+        "mainnet: single 1e18 emission coin owned by the multisig");
+}
+
 int main() {
   test_valid();
   test_identity_binds_content();
@@ -315,6 +361,7 @@ int main() {
   test_module_coin();
   test_module_instance();
   test_rejections();
+  test_mainnet_pinned();
   if (g_failures == 0) {
     std::puts("ledger_genesis: all checks passed");
   }
