@@ -1,5 +1,6 @@
 #include "tier/ledger/payment_wire.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -50,6 +51,41 @@ std::optional<tier::codec::Vote> decode_transfer_vote(ByteSpan in) {
     return std::nullopt;
   }
   return tier::codec::decode_vote(in.subspan(1));
+}
+
+std::vector<Byte> encode_transfer_refusal(const TransferRefusal& r) {
+  std::vector<Byte> out;
+  out.reserve(2 + 32 + 32 + 1 + 32);
+  out.push_back(kVote);
+  out.push_back(kRefusalFormat);
+  out.insert(out.end(), r.tx_hash.begin(), r.tx_hash.end());
+  out.insert(out.end(), r.member_key.begin(), r.member_key.end());
+  out.push_back(static_cast<Byte>(r.reason));
+  out.insert(out.end(), r.conflict_tx.begin(), r.conflict_tx.end());
+  return out;
+}
+
+std::optional<TransferRefusal> decode_transfer_refusal(ByteSpan in) {
+  constexpr std::size_t kLen = 2 + 32 + 32 + 1 + 32;
+  if (in.size() != kLen || in[0] != kVote || in[1] != kRefusalFormat) {
+    return std::nullopt;
+  }
+  TransferRefusal r;
+  std::size_t pos = 2;
+  std::copy_n(in.begin() + static_cast<std::ptrdiff_t>(pos), 32, r.tx_hash.begin());
+  pos += 32;
+  std::copy_n(in.begin() + static_cast<std::ptrdiff_t>(pos), 32,
+              r.member_key.begin());
+  pos += 32;
+  const Byte reason = in[pos++];
+  if (reason < static_cast<Byte>(VoteRefusal::invalid) ||
+      reason > static_cast<Byte>(VoteRefusal::wrong_committee)) {
+    return std::nullopt;
+  }
+  r.reason = static_cast<VoteRefusal>(reason);
+  std::copy_n(in.begin() + static_cast<std::ptrdiff_t>(pos), 32,
+              r.conflict_tx.begin());
+  return r;
 }
 
 std::vector<Byte> encode_transfer_commit(const Transfer& t,

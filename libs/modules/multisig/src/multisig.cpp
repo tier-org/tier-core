@@ -2,7 +2,9 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <utility>
+#include <vector>
 
 #include "tier/codec/decoder.hpp"
 #include "tier/codec/transfer.hpp"
@@ -52,7 +54,29 @@ std::vector<Byte> encode_state(const MultisigState& st) {
       e.u16(idx);
     }
   }
+  if (!st.consumed.empty()) {  // absent in states from before it existed
+    e.u32(static_cast<std::uint32_t>(st.consumed.size()));
+    for (const auto& c : st.consumed) {
+      put_fixed(e, ByteSpan(c.data(), c.size()));
+    }
+  }
   return e.bytes();
+}
+
+// Upper bound of `consumed`: every authorized spend with a full set of inputs.
+constexpr std::size_t kMaxConsumed =
+    kMaxAuthorized * tier::codec::kMaxTransferInputs;
+
+bool shares_input(const std::vector<Digest256>& a,
+                  const std::vector<Digest256>& b) {
+  for (const auto& x : a) {
+    for (const auto& y : b) {
+      if (x == y) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -193,11 +217,42 @@ std::optional<MultisigState> decode_state(ByteSpan state) {
       }
       st.pending.push_back(std::move(p));
     }
+    if (d.remaining() > 0) {
+      const std::size_t nc = d.count_u32(kMaxConsumed);
+      if (nc == 0) {
+        return std::nullopt;  // the section is written only when non-empty
+      }
+      st.consumed.reserve(nc);
+      for (std::size_t i = 0; i < nc; ++i) {
+        st.consumed.push_back(d.fixed<kHashLen>());
+      }
+    }
     d.expect_end();
     return st;
   } catch (const CodecError&) {
     return std::nullopt;
   }
+}
+
+std::optional<std::vector<Digest256>> spend_payload_inputs(
+    ByteSpan spend_payload) {
+  if (spend_payload.empty()) {
+    return std::nullopt;
+  }
+  const auto sp = decode_spend_payload(spend_payload);
+  if (!sp) {
+    return std::nullopt;
+  }
+  const auto body = tier::codec::decode_transfer_body(sp->body);
+  if (!body) {
+    return std::nullopt;
+  }
+  std::vector<Digest256> ids;
+  ids.reserve(body->inputs.size());
+  for (const auto& in : body->inputs) {
+    ids.push_back(in.coin_id);
+  }
+  return ids;
 }
 
 std::optional<Digest256> decode_authorize_spend(ByteSpan payload) {
@@ -337,6 +392,13 @@ tier::state::ApplyResult MultisigModule::apply(ByteSpan state,
           return r;  // already authorized: idempotent no-op / replay guard
         }
       }
+      // A spend of a coin an authorized spend already consumes can never
+      // commit next to it; refuse it before it gathers approvals.
+      if (const auto ins = spend_payload_inputs(
+              ByteSpan(payload.data(), payload.size()));
+          ins && shares_input(*ins, st.consumed)) {
+        return r;
+      }
     } else {  // kOpSetConfig
       if (payload.size() > kMaxSetConfigPayload) {
         return r;
@@ -391,6 +453,15 @@ tier::state::ApplyResult MultisigModule::apply(ByteSpan state,
         if (st.authorized.size() >= kMaxAuthorized) {
           return r;  // retention bound reached
         }
+        // With a known body: its inputs must still be free, become consumed,
+        // and every other open spend of any of them is dropped - only one
+        // spend of a coin is ever authorized.
+        const std::vector<Byte> body_payload = st.pending[pidx].payload;
+        const auto ins = spend_payload_inputs(
+            ByteSpan(body_payload.data(), body_payload.size()));
+        if (ins && shares_input(*ins, st.consumed)) {
+          return r;
+        }
         tier::state::Output out;
         out.type = kOutputAuthorizeSpend;
         out.payload.assign(digest.begin(), digest.end());
@@ -398,6 +469,17 @@ tier::state::ApplyResult MultisigModule::apply(ByteSpan state,
         st.authorized.push_back(digest);
         st.pending.erase(st.pending.begin() +
                          static_cast<std::ptrdiff_t>(pidx));
+        if (ins) {
+          st.consumed.insert(st.consumed.end(), ins->begin(), ins->end());
+          std::erase_if(st.pending, [&ins](const Proposal& p) {
+            if (p.op != kOpSpend) {
+              return false;
+            }
+            const auto other =
+                spend_payload_inputs(ByteSpan(p.payload.data(), p.payload.size()));
+            return other && shares_input(*other, *ins);
+          });
+        }
       } else {  // kOpSetConfig reached threshold: rotate the signer set.
         const SetConfig cfg = decode_set_config(
             ByteSpan(st.pending[pidx].payload.data(),

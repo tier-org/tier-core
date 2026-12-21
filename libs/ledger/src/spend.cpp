@@ -243,18 +243,32 @@ VoteOutcome handle_vote(const Transfer& transfer, CoinStore& store,
   // The transfer must anchor to the committee this validator votes under.
   if (transfer.body.committee_hash !=
       tier::codec::committee_version_hash(our_committee)) {
-    return VoteOutcome{std::nullopt, "wrong committee anchor"};
+    return VoteOutcome{std::nullopt, "wrong committee anchor",
+                       VoteRefusal::wrong_committee, {}};
   }
   const auto v = validate_transfer(transfer, committees, genesis, fee_asset_id,
                                    expected_network_id, module_authority);
   if (!v.ok) {
-    return VoteOutcome{std::nullopt, v.reason};
+    return VoteOutcome{std::nullopt, v.reason, VoteRefusal::invalid, {}};
   }
   const Digest256 tx = tier::codec::transfer_tx_hash(transfer.body);
-  if (!store.try_lock(transfer_input_ids(transfer), tx)) {
-    return VoteOutcome{std::nullopt, "input locked by a conflicting spend"};
+  const auto inputs = transfer_input_ids(transfer);
+  if (!store.try_lock(inputs, tx)) {
+    // Name the tx holding the coin, so the owner can finish that one (the
+    // same transfer again) instead of making a third.
+    Digest256 other{};
+    for (const auto& id : inputs) {
+      const LockState st = store.lock_state(id);
+      if (st.kind != CoinLock::free && st.tx_hash != tx) {
+        other = st.tx_hash;
+        break;
+      }
+    }
+    return VoteOutcome{std::nullopt, "input locked by a conflicting spend",
+                       VoteRefusal::conflict, other};
   }
-  return VoteOutcome{make_vote(our_signer, our_committee, tx), "ok"};
+  return VoteOutcome{make_vote(our_signer, our_committee, tx), "ok",
+                     VoteRefusal::none, {}};
 }
 
 CommitOutcome handle_commit(const Transfer& transfer,

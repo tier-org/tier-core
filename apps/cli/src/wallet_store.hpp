@@ -23,8 +23,23 @@ struct WalletCoin {
   std::optional<std::uint16_t> genesis_index;  // when source == genesis
   std::optional<std::uint16_t> output_index;   // when source == transaction
   std::vector<std::uint8_t> proof;  // commit bundle for a tx coin; empty for genesis
-  std::uint8_t status = 0;          // 0 spendable, 2 spent
-  std::string spent_tx;             // 64 hex when spent, else empty
+  std::uint8_t status = 0;          // 0 spendable, 1 in a spend not yet
+                                    // committed, 2 spent
+  std::string spent_tx;             // 64 hex when spent or in a spend, else empty
+};
+
+// A spend of our coins submitted (or about to be) but not known committed. Kept
+// with its coins marked "in spend" (status 1) until it commits: a spend that
+// missed quorum may still hold locks on some validators, and a DIFFERENT spend
+// of the same coin could then split the committee and freeze the coin for
+// good. So the wallet only ever sends this same transfer again.
+struct PendingSpend {
+  std::string tx_hash;                // 64 hex
+  std::string owner_id;               // 64 hex: our key's owner id, or a
+                                      // multisig's MDA for its spends
+  std::vector<std::uint8_t> transfer; // encode_transfer_submit bytes
+  std::vector<std::string> recipients;  // 64-hex pubkeys to hand the parcel to
+  std::int64_t ts = 0;                // unix seconds created
 };
 
 // A payment parcel awaiting delivery to its recipient. Persisted so delivery can
@@ -94,6 +109,23 @@ class WalletStore {
   // Spendable coins owned by owner_id, smallest amount first (simple selection).
   [[nodiscard]] std::vector<WalletCoin> spendable(const std::string& owner_id) const;
   void mark_spent(const std::string& coin_id, const std::string& tx_hex);
+
+  // Record `p` and mark `coin_ids` as in this spend (status 1), atomically.
+  // Coins already in this same spend are fine (a resubmit); false (and nothing
+  // changed) if a coin is spent or in another spend.
+  [[nodiscard]] bool reserve_spend(const PendingSpend& p,
+                                   const std::vector<std::string>& coin_ids);
+  // Pending spends of `owner_id`, oldest first.
+  [[nodiscard]] std::vector<PendingSpend> pending_spends(
+      const std::string& owner_id) const;
+  [[nodiscard]] std::optional<PendingSpend> pending_spend(
+      const std::string& tx_hash) const;
+  // The spend committed: forget it (its coins are marked spent separately).
+  void drop_pending(const std::string& tx_hash);
+  // Give up on a spend: its coins still in it become spendable again. Unsafe
+  // if any validator holds a lock for it (see PendingSpend); callers warn.
+  // Returns whether it existed.
+  [[nodiscard]] bool abandon_pending(const std::string& tx_hash);
 
   void add_outgoing(const OutgoingParcel& p);
   [[nodiscard]] std::vector<OutgoingParcel> pending_outgoing() const;

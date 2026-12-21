@@ -239,6 +239,7 @@ void apply_own_spend(Wallet& w, const PlannedSpend& spend,
                      const std::vector<std::uint8_t>& parcel) {
   const auto tx_hash = tier::ledger::transfer_hash(spend.transfer);
   w.store.mark_spent(spend.coin.coin_id, hex_of(tx_hash));
+  w.store.drop_pending(hex_of(tx_hash));
   for (const auto& owned :
        tier::ledger::scan_owned_outputs(spend.transfer.body, w.owner_id)) {
     w.store.add_coin(owned_coin(w, owned, parcel));
@@ -291,13 +292,21 @@ std::vector<tier::cli::WalletCoin> ingest_parcel(
   }
   // Coins of ours this transfer consumed (a multisig spend another member
   // submitted, or our own spend from another device) are spent now.
+  // A coin in one of our pending spends is spent now too: in that spend (it
+  // committed), or in another one (that pending spend can never commit; its
+  // other coins are free again).
   const std::string tx_hex = hex_of(tx_hash);
   for (const auto& in : body.inputs) {
     const auto c = w.store.coin(hex_of(in.coin_id));
-    if (c && c->status == 0) {
-      w.store.mark_spent(c->coin_id, tx_hex);
+    if (!c || c->status == 2) {
+      continue;
     }
+    if (c->status == 1 && c->spent_tx != tx_hex) {
+      (void)w.store.abandon_pending(c->spent_tx);
+    }
+    w.store.mark_spent(c->coin_id, tx_hex);
   }
+  w.store.drop_pending(tx_hex);
   return added;
 }
 

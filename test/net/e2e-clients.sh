@@ -150,7 +150,7 @@ pay() {  # $1 svc, $2 label, $3 to-pubkey, $4 amount
     printf '%s\n' "$out"; return 1
   fi
   printf '%s\n' "$out"
-  if printf '%s\n' "$out" | grep -q "parcel pending"; then
+  if printf '%s\n' "$out" | grep -q "run \`tier wallet resend\` for the rest"; then
     echo "  parcel pending at pay time; resending"
     retry_until "^resent " "$delivery_timeout" "$1" wallet resend "$2" || return 1
   fi

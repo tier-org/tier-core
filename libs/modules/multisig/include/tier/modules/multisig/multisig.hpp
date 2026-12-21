@@ -79,7 +79,19 @@ struct MultisigState {
   std::vector<Ed25519PublicKey> members;
   std::vector<Digest256> authorized;  // tx_hashes already authorized (once each)
   std::vector<Proposal> pending;
+  // Coin ids spent by authorized spends whose body the module knew. A spend
+  // naming any of them is refused, and authorizing a spend drops the open
+  // proposals that share an input: two different authorized spends of one
+  // coin could split the committee and freeze the coin for good. Encoded as a
+  // trailing section only when non-empty, so earlier states decode unchanged.
+  std::vector<Digest256> consumed;
 };
+
+// The coin ids a spend payload's transfer body consumes; nullopt if the
+// payload is empty or its body does not decode as a transfer body (a legacy
+// proposal: no input conflict check applies to it).
+[[nodiscard]] std::optional<std::vector<Digest256>> spend_payload_inputs(
+    ByteSpan spend_payload);
 
 // --- Codec helpers (also used by M3 and tests) ----------------------------
 

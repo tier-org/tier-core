@@ -122,9 +122,21 @@ struct ValidateResult {
 
 // ---- Spend handler (slice 3b): validate + double-spend guard + quorum ----
 
+// Why a member refused to vote (none when it voted).
+enum class VoteRefusal : std::uint8_t {
+  none = 0,
+  invalid = 1,          // the transfer does not validate
+  conflict = 2,         // an input is locked to, or spent in, another tx
+  wrong_committee = 3,  // anchored to a committee this member does not vote in
+};
+
 struct VoteOutcome {
   std::optional<tier::codec::Vote> vote;  // present only if the member voted
   const char* reason = "unchecked";       // why it refused, or "ok"
+  VoteRefusal refusal = VoteRefusal::none;
+  // For a conflict: the tx an input is locked to or spent in (the first such
+  // input); zero otherwise.
+  Digest256 conflict_tx{};
 };
 
 struct CommitOutcome {

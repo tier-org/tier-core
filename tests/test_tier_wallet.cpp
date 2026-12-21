@@ -377,6 +377,86 @@ void run_multisig_coins(const fs::path& dir) {
 
 }  // namespace
 
+// A spend is kept as pending, its coin reserved, until it commits: the coin
+// is not offered to another spend, a commit of the same spend settles it, a
+// commit of a different spend of the coin frees the pending one's other
+// coins, and abandoning frees the coin.
+void run_pending(const fs::path& dir) {
+  const auto c = make_committee(0x41);
+  const auto alice = NodeIdentity::generate();
+  const auto bob = NodeIdentity::generate();
+  tier::ledger::GenesisFile gen;
+  gen.committee = c.version;
+  for (int i = 0; i < 2; ++i) {
+    gen.outputs.push_back(tier::codec::Output{
+        tier::ledger::Owner{1, tier::client::owner_id_of(alice.public_key())}, 0,
+        500});
+  }
+  std::string err;
+  auto aw = tier::client::open_wallet((dir / "pending.db").string(), kNetwork,
+                                      gen, alice.public_key(), err);
+  check(aw.has_value(), "wallet opens");
+  if (!aw) {
+    return;
+  }
+  const auto to_bob = tier::client::owner_id_of(bob.public_key());
+  const auto s1 = tier::client::plan_payment(*aw, alice, to_bob, 300, 0, err);
+  check(s1.has_value(), "plan 300");
+  if (!s1) {
+    return;
+  }
+  const auto tx1 = tier::client::to_hex(tier::ledger::transfer_hash(s1->transfer));
+  tier::cli::PendingSpend p1;
+  p1.tx_hash = tx1;
+  p1.owner_id = aw->owner_hex;
+  p1.transfer = tier::ledger::encode_transfer_submit(s1->transfer);
+  p1.recipients = {tier::client::to_hex(bob.public_key())};
+  check(aw->store.reserve_spend(p1, {s1->coin.coin_id}), "spend 1 reserved");
+  check(aw->store.reserve_spend(p1, {s1->coin.coin_id}),
+        "reserving the same spend again is fine (a resubmit)");
+  check(balance(*aw) == 500, "the reserved coin is not spendable");
+  const auto c1 = aw->store.coin(s1->coin.coin_id);
+  check(c1 && c1->status == 1 && c1->spent_tx == tx1, "coin marked in spend 1");
+  const auto pend = aw->store.pending_spends(aw->owner_hex);
+  check(pend.size() == 1 && pend[0].tx_hash == tx1 &&
+            pend[0].recipients == p1.recipients && pend[0].transfer == p1.transfer,
+        "pending spend recorded with its transfer and recipients");
+
+  // Another spend may not take the reserved coin.
+  tier::cli::PendingSpend other = p1;
+  other.tx_hash = std::string(64, 'e');
+  check(!aw->store.reserve_spend(other, {s1->coin.coin_id}),
+        "a different spend of the reserved coin is refused");
+
+  // The planner offers only the other coin.
+  const auto s2 = tier::client::plan_payment(*aw, alice, to_bob, 200, 0, err);
+  check(s2 && s2->coin.coin_id != s1->coin.coin_id,
+        "next spend uses the free coin");
+
+  // Spend 1 commits (its parcel comes in): coin spent, pending gone, change in.
+  const auto parcel1 = certify(c, s1->transfer);
+  (void)tier::client::ingest_parcel(*aw, parcel1);
+  const auto c1b = aw->store.coin(s1->coin.coin_id);
+  check(c1b && c1b->status == 2 && c1b->spent_tx == tx1, "coin spent in spend 1");
+  check(aw->store.pending_spends(aw->owner_hex).empty(), "pending spend settled");
+  check(balance(*aw) == 500 + 200, "free coin + 200 change");
+
+  // A pending spend superseded by a different committed spend of its coin is
+  // dropped and its other coin freed.
+  if (s2) {
+    const auto tx2 = tier::client::to_hex(tier::ledger::transfer_hash(s2->transfer));
+    tier::cli::PendingSpend p2 = p1;
+    p2.tx_hash = tx2;
+    p2.transfer = tier::ledger::encode_transfer_submit(s2->transfer);
+    check(aw->store.reserve_spend(p2, {s2->coin.coin_id}), "spend 2 reserved");
+    check(aw->store.abandon_pending(tx2), "abandon spend 2");
+    const auto c2 = aw->store.coin(s2->coin.coin_id);
+    check(c2 && c2->status == 0 && c2->spent_tx.empty(),
+          "abandoned spend's coin is spendable again");
+    check(!aw->store.abandon_pending(tx2), "abandoning twice reports nothing");
+  }
+}
+
 int main() {
   const auto dir = fs::temp_directory_path() / "tier_wallet_test";
   fs::remove_all(dir);
@@ -384,6 +464,7 @@ int main() {
   run(dir);
   run_multisig();
   run_multisig_coins(dir);
+  run_pending(dir);
   fs::remove_all(dir);
   if (g_failures == 0) {
     std::puts("tier_wallet: all checks passed");

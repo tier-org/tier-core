@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <iterator>
+#include <set>
 #include <string>
 
 #include "tier/core/control.hpp"
@@ -26,6 +27,17 @@ constexpr auto kQueryWindow = std::chrono::seconds(6);
 
 std::vector<std::uint8_t> reason(const std::string& s) {
   return {s.begin(), s.end()};
+}
+
+std::string hex_of(const crypto::Digest256& d) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string s;
+  s.reserve(d.size() * 2);
+  for (const auto b : d) {
+    s.push_back(kHex[b >> 4]);
+    s.push_back(kHex[b & 0x0F]);
+  }
+  return s;
 }
 
 }  // namespace
@@ -93,7 +105,7 @@ void TransferProxy::submit(std::span<const Byte> submit_msg, Done done) {
   jobs_.push_back(std::move(job));
   if (local_vote_) {
     if (const auto v = local_vote_(submit_msg)) {
-      on_vote(*v);
+      on_vote(*v, node_.peer_id());
     }
   }
   tick();  // reach the members we already hold connections to right away
@@ -116,6 +128,84 @@ void TransferProxy::on_vote(std::span<const Byte> payload) {
       job.votes.push_back(*vote);
     }
   }
+}
+
+void TransferProxy::on_vote(std::span<const Byte> payload,
+                            const core::PeerId& from) {
+  if (ledger::decode_transfer_vote(payload)) {
+    on_vote(payload);
+    return;
+  }
+  const auto refusal = ledger::decode_transfer_refusal(payload);
+  if (!refusal) {
+    return;
+  }
+  const auto idx = ledger::committee_member_index(committee_, refusal->member_key);
+  if (!idx || *idx >= members_.size() || members_[*idx] != from) {
+    return;  // unsigned: only the member itself may refuse in its name
+  }
+  for (auto& job : jobs_) {
+    if (job.tx_hash == refusal->tx_hash) {
+      job.refusals[*idx] = *refusal;
+    }
+  }
+}
+
+bool TransferProxy::refused_beyond_quorum(const Job& job) const {
+  if (job.refusals.empty()) {
+    return false;
+  }
+  std::uint64_t refused = 0;
+  for (const auto& [idx, r] : job.refusals) {
+    const bool voted = std::any_of(
+        job.votes.begin(), job.votes.end(), [&](const codec::Vote& v) {
+          return v.member_key == committee_.members[idx].node_key;
+        });
+    if (!voted) {
+      refused += committee_.members[idx].weight;
+    }
+  }
+  return !ledger::is_quorum(total_weight_ - refused, total_weight_);
+}
+
+std::string TransferProxy::refusal_summary(const Job& job) {
+  if (job.refusals.empty()) {
+    return {};
+  }
+  std::size_t invalid = 0;
+  std::size_t wrong_committee = 0;
+  std::set<crypto::Digest256> holders;
+  std::size_t conflicts = 0;
+  for (const auto& [idx, r] : job.refusals) {
+    switch (r.reason) {
+      case ledger::VoteRefusal::conflict:
+        ++conflicts;
+        if (r.conflict_tx != crypto::Digest256{}) {
+          holders.insert(r.conflict_tx);
+        }
+        break;
+      case ledger::VoteRefusal::wrong_committee:
+        ++wrong_committee;
+        break;
+      default:
+        ++invalid;
+        break;
+    }
+  }
+  std::string s = "; refused by " + std::to_string(job.refusals.size()) + ":";
+  if (conflicts > 0) {
+    s += " " + std::to_string(conflicts) + " conflict";
+    for (const auto& h : holders) {
+      s += " (coin held by tx " + hex_of(h) + ")";
+    }
+  }
+  if (invalid > 0) {
+    s += " " + std::to_string(invalid) + " invalid";
+  }
+  if (wrong_committee > 0) {
+    s += " " + std::to_string(wrong_committee) + " wrong committee";
+  }
+  return s;
 }
 
 void TransferProxy::dial_missing(Clock::time_point now,
@@ -333,12 +423,14 @@ void TransferProxy::tick() {
       done(true, std::move(commit));
       continue;
     }
-    if (now >= job.deadline) {
+    const bool hopeless = refused_beyond_quorum(job);
+    if (now >= job.deadline || hopeless) {
       const std::string why = "no quorum: " + std::to_string(job.votes.size()) +
                               " vote(s) from " +
                               std::to_string(job.sent.size()) + " of " +
                               std::to_string(members_.size()) +
-                              " committee member(s) reached";
+                              " committee member(s) reached" +
+                              refusal_summary(job);
       Done done = std::move(job.done);
       it = jobs_.erase(it);
       done(false, reason(why));

@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 #include "tier/codec/defs.hpp"
@@ -294,6 +295,93 @@ void test_spend_with_body() {
         "body attached by a later approval");
 }
 
+// An encoded transfer body spending `coins` (genesis inputs), `amount` to a
+// fixed key owner.
+std::vector<Byte> body_spending(const std::vector<Digest256>& coins,
+                                std::uint64_t amount) {
+  tier::codec::TransferBody b;
+  for (std::size_t i = 0; i < coins.size(); ++i) {
+    tier::codec::InputRef in;
+    in.coin_id = coins[i];
+    in.source = tier::codec::InputSource::genesis;
+    in.genesis_index = static_cast<std::uint16_t>(i);
+    b.inputs.push_back(in);
+  }
+  tier::codec::Output o;
+  o.owner = tier::codec::Owner{1, tx_filled(0x11)};
+  o.amount = amount;
+  b.outputs.push_back(o);
+  return tier::codec::encode_transfer_body(b);
+}
+
+// One authorized spend per coin: two proposals naming the same coin may both
+// open, but authorizing one drops the other and refuses any later spend of
+// that coin, so two different spends of one coin never reach the committee.
+void test_one_spend_per_coin() {
+  Signers s = make_signers(3);
+  ms::MultisigModule mod;
+  Instance inst = Instance::create(mod, cfg(2, s.pubs));
+  const Digest256 coin_a = tx_filled(0xA1);
+  const Digest256 coin_b = tx_filled(0xB2);
+
+  auto spend = [&](const std::vector<Digest256>& coins, std::uint64_t amount) {
+    const auto body = body_spending(coins, amount);
+    const Digest256 tx = tier::codec::tagged_hash(
+        tier::codec::kTransferDomain, ByteSpan(body.data(), body.size()));
+    return std::make_pair(
+        tx, ms::encode_spend_payload(ByteSpan(body.data(), body.size()), {}));
+  };
+  auto approve = [&](std::uint16_t idx, const Digest256& tx,
+                     const std::vector<Byte>& payload) {
+    const std::vector<Byte> sig =
+        s.ids[idx].signer().sign(ByteSpan(tx.data(), tx.size()));
+    return ms::encode_spend_approve_with_body(
+        tx, idx, ByteSpan(sig.data(), sig.size()),
+        ByteSpan(payload.data(), payload.size()));
+  };
+
+  const auto [tx1, p1] = spend({coin_a}, 100);
+  const auto [tx2, p2] = spend({coin_a}, 200);          // same coin, other spend
+  const auto [tx3, p3] = spend({coin_b}, 300);          // unrelated coin
+  const auto [tx4, p4] = spend({coin_b, coin_a}, 400);  // shares coin_a
+
+  const auto ins = ms::spend_payload_inputs(ByteSpan(p4.data(), p4.size()));
+  check(ins && ins->size() == 2 && (*ins)[0] == coin_b && (*ins)[1] == coin_a,
+        "spend_payload_inputs lists the body's coins");
+  check(!ms::spend_payload_inputs(ByteSpan()), "empty payload has no inputs");
+
+  check(inst.submit(approve(0, tx1, p1)).ok, "spend 1 of coin A opens");
+  check(inst.submit(approve(1, tx2, p2)).ok, "competing spend 2 of coin A opens");
+  check(inst.submit(approve(0, tx3, p3)).ok, "spend 3 of coin B opens");
+  check(inst.submit(approve(2, tx4, p4)).ok, "spend 4 of coins B+A opens");
+
+  const ApplyResult fin = inst.submit(approve(1, tx1, p1));
+  check(fin.ok && fin.outputs.size() == 1, "spend 1 reaches threshold");
+  {
+    auto st = ms::decode_state(inst.state());
+    check(st && st->authorized.size() == 1 && st->authorized[0] == tx1,
+          "spend 1 authorized");
+    check(st && st->consumed.size() == 1 && st->consumed[0] == coin_a,
+          "coin A recorded as consumed");
+    check(st && st->pending.size() == 1 && st->pending[0].digest == tx3,
+          "spends 2 and 4 (coin A) dropped, spend 3 (coin B) kept");
+  }
+  check(!inst.submit(approve(0, tx2, p2)).ok, "a new spend of coin A is refused");
+  check(!inst.submit(approve(2, tx2, p2)).ok, "also from another signer");
+
+  check(inst.submit(approve(1, tx3, p3)).ok, "spend 3 of coin B completes");
+  auto st = ms::decode_state(inst.state());
+  check(st && st->authorized.size() == 2 && st->consumed.size() == 2 &&
+            st->pending.empty(),
+        "coin B consumed too, nothing pending");
+
+  // The consumed section round-trips through the state encoding, and a state
+  // without it (all earlier states) still decodes.
+  Instance fresh = Instance::create(mod, cfg(2, s.pubs));
+  auto empty = ms::decode_state(fresh.state());
+  check(empty && empty->consumed.empty(), "state without the section decodes");
+}
+
 }  // namespace
 
 int main() {
@@ -304,6 +392,7 @@ int main() {
   test_bad_config();
   test_set_config_rotation();
   test_spend_with_body();
+  test_one_spend_per_coin();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);
     return 1;

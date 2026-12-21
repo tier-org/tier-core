@@ -135,6 +135,36 @@ void test_vote_round_trip() {
         "submit decoder rejects vote bytes");
 }
 
+void test_refusal_round_trip() {
+  const auto ids = make_ids();
+  tier::ledger::TransferRefusal r;
+  r.tx_hash = filled(0x42);
+  r.member_key = ids[0].public_key();
+  r.reason = tier::ledger::VoteRefusal::conflict;
+  r.conflict_tx = filled(0x17);
+  const auto wire = tier::ledger::encode_transfer_refusal(r);
+  check(peek_is(wire, tier::core::ControlType::transfer_vote),
+        "refusal travels as transfer_vote");
+  check(!tier::ledger::decode_transfer_vote(wire).has_value(),
+        "a vote decoder (older node) does not take a refusal for a vote");
+  const auto back = tier::ledger::decode_transfer_refusal(wire);
+  check(back && back->tx_hash == r.tx_hash && back->member_key == r.member_key &&
+            back->reason == r.reason && back->conflict_tx == r.conflict_tx,
+        "refusal round-trips");
+  const auto vote = tier::ledger::encode_transfer_vote(
+      tier::ledger::make_vote(ids[0].signer(), make_version(ids), r.tx_hash));
+  check(!tier::ledger::decode_transfer_refusal(vote).has_value(),
+        "a vote is not a refusal");
+  auto bad = wire;
+  bad[2 + 32 + 32] = 9;  // unknown reason
+  check(!tier::ledger::decode_transfer_refusal(bad).has_value(),
+        "unknown reason rejected");
+  check(!tier::ledger::decode_transfer_refusal(
+             tier::crypto::ByteSpan(wire).subspan(0, wire.size() - 1))
+             .has_value(),
+        "short refusal rejected");
+}
+
 void test_commit_round_trip() {
   const auto ids = make_ids();
   const auto ver = make_version(ids);
@@ -181,6 +211,7 @@ void test_commit_round_trip() {
 int main() {
   test_submit_round_trip();
   test_vote_round_trip();
+  test_refusal_round_trip();
   test_commit_round_trip();
   if (g_failures == 0) {
     std::puts("ledger_payment_wire: all checks passed");
