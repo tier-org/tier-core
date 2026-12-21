@@ -1428,13 +1428,16 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
         });
     // Clients that registered before a restart (their records survive in the
     // mailbox) are still relayed for here: restore the routing for each.
-    for (const auto& pk : gateway->local_clients()) {
+    // Bind once: clang-tidy's optional-access analysis loses the emplace above
+    // across the node calls in these loops.
+    tier::node::GatewayServer& gw = *gateway;
+    for (const auto& pk : gw.local_clients()) {
       const auto d = routing_id(pk);
       (*client_routing)[d] = pk;
       node.add_local_client(d);
     }
     // ... and still enrolled in the directory with us as their home.
-    for (const auto& del : gateway->delegations()) {
+    for (const auto& del : gw.delegations()) {
       if (!node.add_client_delegation(del.pubkey, del.credential)) {
         std::fprintf(stderr, "client gateway: stored delegation no longer "
                              "verifies; the client re-delegates on connect\n");
