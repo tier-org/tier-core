@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <string>
 #include <utility>
 
 #include "session.hpp"
@@ -483,6 +484,29 @@ std::optional<std::vector<std::uint8_t>> multisig_approve_frame(
   return shard_submit_frame(tier::modules::multisig::encode_spend_approve_with_body(
       tx_hash, *idx, tier::crypto::ByteSpan(sig.data(), sig.size()),
       tier::crypto::ByteSpan(body.data(), body.size())));
+}
+
+std::optional<std::vector<std::uint8_t>> multisig_settle_frame(
+    const std::vector<tier::crypto::Ed25519PublicKey>& members,
+    const tier::crypto::NodeIdentity& signer, std::uint64_t epoch,
+    const std::vector<tier::crypto::Digest256>& txs, std::string& err) {
+  namespace ms = tier::modules::multisig;
+  if (txs.empty() || txs.size() > ms::kMaxSettleBatch) {
+    err = "settle batch must hold 1.." + std::to_string(ms::kMaxSettleBatch) +
+          " spends";
+    return std::nullopt;
+  }
+  const auto idx = member_index(members, signer, err);
+  if (!idx) {
+    return std::nullopt;
+  }
+  const auto payload = ms::encode_settle_payload(epoch, txs);
+  const tier::crypto::ByteSpan p(payload.data(), payload.size());
+  const auto digest = ms::settle_digest(p);
+  const auto sig =
+      signer.signer().sign(tier::crypto::ByteSpan(digest.data(), digest.size()));
+  return shard_submit_frame(
+      ms::encode_settle(p, *idx, tier::crypto::ByteSpan(sig.data(), sig.size())));
 }
 
 std::optional<std::vector<std::uint8_t>> multisig_set_config_payload_frame(

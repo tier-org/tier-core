@@ -100,6 +100,10 @@ int usage() {
       "  wallet multisig submit <signer> <multisig> <tx-hash>\n"
       "                             submit an authorized spend (if the auto submit\n"
       "                             did not get through)\n"
+      "  wallet multisig settle <signer> <multisig>\n"
+      "                             report committed spends to the shard so it\n"
+      "                             drops them (multisig commands and `receive`\n"
+      "                             do this on their own)\n"
       "  wallet multisig set-config <signer> <multisig> --threshold <n>\n"
       "                    --member <label|address>...\n"
       "                             propose a new signer set (address unchanged)\n"
@@ -841,6 +845,11 @@ int cmd_wallet_pay(const Keyring& ring, const std::vector<std::string>& args) {
              : 1;
 }
 
+// Defined with the multisig commands below.
+void settle_committed(Session& session, tier::client::Wallet& w,
+                      const tier::crypto::Digest256& mda,
+                      const tier::crypto::NodeIdentity& id);
+
 int cmd_wallet_receive(const Keyring& ring,
                        const std::vector<std::string>& args) {
   // wallet receive <label> [--follow] [--wait <seconds>]
@@ -913,6 +922,18 @@ int cmd_wallet_receive(const Keyring& ring,
                     addr(in->sender).c_str());
       } else {
         (void)sess.send_receipt(*in);
+      }
+      // A multisig spend we sign may have committed: report it to the shard.
+      std::set<std::string> mdas;
+      for (const auto& c : coins) {
+        if (c.owner_id != wallet.owner_hex) {
+          mdas.insert(c.owner_id);
+        }
+      }
+      for (const auto& m : mdas) {
+        if (const auto mda = digest_from_hex(m)) {
+          settle_committed(sess, wallet, *mda, *id);
+        }
       }
     } else if (in->frame.type == tier::app::AppType::delivery_receipt) {
       const std::string acked = tier::client::to_hex(in->frame.payload);
@@ -1376,6 +1397,80 @@ int submit_module_spend(Session& session, tier::client::Wallet& w,
              : 1;
 }
 
+// Report to the multisig shard the authorized spends this wallet knows
+// committed (their input coins are spent here, by them), that `id` has not
+// reported yet. Once signers at the threshold reported a spend, the shard
+// drops it: the multisig state holds only spends in flight, whatever the
+// number of transactions. Best effort; quiet when there is nothing to do.
+void settle_committed(Session& session, tier::client::Wallet& w,
+                      const tier::crypto::Digest256& mda,
+                      const tier::crypto::NodeIdentity& id) {
+  const auto st_opt = decode_live(session.query_module(mda));
+  if (!st_opt) {
+    return;
+  }
+  const ms::MultisigState& st = *st_opt;
+  const auto me_opt = index_in(st.members, id.public_key());
+  if (!me_opt) {
+    return;  // not a signer: not ours to report
+  }
+  const std::uint16_t me = *me_opt;
+  std::vector<tier::crypto::Digest256> done;
+  for (const auto& h : st.authorized) {
+    bool reported = false;
+    for (const auto& s : st.spends) {
+      if (s.tx == h) {
+        reported = std::find(s.settled_by.begin(), s.settled_by.end(), me) !=
+                   s.settled_by.end();
+        break;
+      }
+    }
+    if (reported) {
+      continue;
+    }
+    const std::string hx = tier::client::to_hex(h);
+    const auto payload = w.store.module_tx(hx);
+    const auto ins =
+        payload ? ms::spend_payload_inputs(
+                      tier::crypto::ByteSpan(payload->data(), payload->size()))
+                : std::nullopt;
+    if (!ins || ins->empty()) {
+      continue;  // body unknown here: cannot tell it committed
+    }
+    const bool committed =
+        std::all_of(ins->begin(), ins->end(), [&](const tier::crypto::Digest256& c) {
+          const auto coin = w.store.coin(tier::client::to_hex(c));
+          return coin && coin->status == 2 && coin->spent_tx == hx;
+        });
+    if (committed) {
+      done.push_back(h);
+    }
+  }
+  for (std::size_t at = 0; at < done.size(); at += ms::kMaxSettleBatch) {
+    const std::size_t end = std::min(done.size(), at + ms::kMaxSettleBatch);
+    const std::vector<tier::crypto::Digest256> batch(
+        done.begin() + static_cast<std::ptrdiff_t>(at),
+        done.begin() + static_cast<std::ptrdiff_t>(end));
+    std::string err;
+    const auto frame = tier::client::multisig_settle_frame(
+        st.members, id, st.config_epoch, batch, err);
+    if (!frame) {
+      std::fprintf(stderr, "tier: settle report not built: %s\n", err.c_str());
+      return;
+    }
+    const auto r = session.submit_shard(*frame);
+    if (!r || !r->ok) {
+      std::fprintf(stderr,
+                   "tier: settle report for %zu committed multisig spend(s) not "
+                   "accepted; it is sent again with the next multisig command\n",
+                   batch.size());
+      return;
+    }
+    std::printf("reported %zu committed multisig spend(s) to the shard\n",
+                batch.size());
+  }
+}
+
 // After our approval: wait until the shard shows it. If the spend is now
 // authorized, submit it; otherwise report how many approvals it has.
 int after_spend_approval(Session& session, tier::client::Wallet& w,
@@ -1630,7 +1725,7 @@ std::map<std::string, std::string> module_coins_in_use(
   }
   // Inputs of authorized spends: from the state (multisig modules that record
   // them) and from the bodies this wallet kept.
-  add(st.consumed, "an authorized spend");
+  add(ms::consumed_coins(st), "an authorized spend");
   for (const auto& h : st.authorized) {
     const std::string hx = tier::client::to_hex(h);
     if (const auto payload = w.store.module_tx(hx)) {
@@ -1745,7 +1840,9 @@ int cmd_multisig_send(const Keyring& ring, const std::vector<std::string>& args)
     std::fprintf(stderr, "tier: proposal not submitted: %s\n", why.c_str());
     return 1;
   }
-  return after_spend_approval(*session, w, ref, tx, *view, entry->pubkey);
+  const int rc = after_spend_approval(*session, w, ref, tx, *view, entry->pubkey);
+  settle_committed(*session, w, ref.mda, *id);
+  return rc;
 }
 
 int cmd_multisig_approve(const Keyring& ring, const std::vector<std::string>& args) {
@@ -1896,7 +1993,9 @@ int cmd_multisig_approve(const Keyring& ring, const std::vector<std::string>& ar
     std::fprintf(stderr, "tier: approval not submitted: %s\n", why.c_str());
     return 1;
   }
-  return after_spend_approval(*session, w, ref, digest, sv, entry->pubkey);
+  const int rc = after_spend_approval(*session, w, ref, digest, sv, entry->pubkey);
+  settle_committed(*session, w, ref.mda, *id);
+  return rc;
 }
 
 int cmd_multisig_submit(const Keyring& ring, const std::vector<std::string>& args) {
@@ -1928,8 +2027,8 @@ int cmd_multisig_submit(const Keyring& ring, const std::vector<std::string>& arg
   if (std::find(st.authorized.begin(), st.authorized.end(), tx) ==
       st.authorized.end()) {
     std::fprintf(stderr,
-                 "tier: %s is not authorized by the multisig (yet); see `tier "
-                 "wallet multisig show %s`\n",
+                 "tier: %s is not authorized by the multisig (not yet, or it "
+                 "committed and was settled); see `tier wallet multisig show %s`\n",
                  tx_hex.c_str(), display_name(ref).c_str());
     return 1;
   }
@@ -1949,7 +2048,32 @@ int cmd_multisig_submit(const Keyring& ring, const std::vector<std::string>& arg
   if (!session) {
     return 1;
   }
-  return submit_module_spend(*session, w, ref, *view, entry->pubkey, st.members);
+  const int rc =
+      submit_module_spend(*session, w, ref, *view, entry->pubkey, st.members);
+  settle_committed(*session, w, ref.mda, *id);
+  return rc;
+}
+
+int cmd_multisig_settle(const Keyring& ring, const std::vector<std::string>& args) {
+  // wallet multisig settle <signer> <multisig>
+  if (args.size() != 5) {
+    return usage();
+  }
+  const auto ref_opt = resolve_multisig(args[4]);
+  auto w_opt = wallet_for(ring, args[3]);
+  if (!ref_opt || !w_opt) {
+    return 1;
+  }
+  const auto id = unlock(ring, args[3]);
+  if (!id) {
+    return 1;
+  }
+  auto session = open_session(*id);
+  if (!session) {
+    return 1;
+  }
+  settle_committed(*session, *w_opt, ref_opt->mda, *id);
+  return 0;
 }
 
 int cmd_multisig_set_config(const Keyring& ring,
@@ -2057,6 +2181,9 @@ int cmd_wallet_multisig(const Keyring& ring, const std::vector<std::string>& arg
   }
   if (sub == "submit") {
     return cmd_multisig_submit(ring, args);
+  }
+  if (sub == "settle") {
+    return cmd_multisig_settle(ring, args);
   }
   if (sub == "set-config") {
     return cmd_multisig_set_config(ring, args);

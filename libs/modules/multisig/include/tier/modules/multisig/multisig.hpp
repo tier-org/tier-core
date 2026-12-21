@@ -46,6 +46,12 @@ inline constexpr std::uint16_t kOutputAuthorizeSpend = 0x0001;
 // transfer by its tx_hash; a set-config rotates the member set / threshold.
 inline constexpr std::uint8_t kOpSpend = 0x00;
 inline constexpr std::uint8_t kOpSetConfig = 0x01;
+// A member reports authorized spends as committed on the ledger; once members
+// at the threshold reported a spend, it leaves the state (see MultisigState).
+inline constexpr std::uint8_t kOpSettle = 0x02;
+inline constexpr char kSettleDomain[] = "tier-ms-settle-v1";
+// Tx hashes in one settle request (bounded by the request payload size).
+inline constexpr std::size_t kMaxSettleBatch = 120;
 
 // Creation salt length (the random MDA seed) and the set-config signing domain.
 inline constexpr std::size_t kSaltLen = 32;
@@ -54,7 +60,9 @@ inline constexpr char kSetConfigDomain[] = "tier-ms-setcfg-v1";
 // Hard limits (strict-codec discipline; bounds apply() cost and state growth).
 inline constexpr std::size_t kMaxMembers = 64;
 inline constexpr std::size_t kMaxPending = 1024;     // open proposals
-inline constexpr std::size_t kMaxAuthorized = 65535;  // retained authorizations
+// Authorized spends not yet settled (in flight), not a lifetime total:
+// settled spends leave the state.
+inline constexpr std::size_t kMaxAuthorized = 65535;
 // A spend proposal may carry the transfer body it approves (so every signer can
 // read it from the state); bounded to keep the state small.
 inline constexpr std::size_t kMaxSpendPayload = 4096;
@@ -77,15 +85,38 @@ struct MultisigState {
   std::uint64_t config_epoch = 0;     // bumped on every applied set-config
   std::uint16_t threshold = 0;
   std::vector<Ed25519PublicKey> members;
-  std::vector<Digest256> authorized;  // tx_hashes already authorized (once each)
+  std::vector<Digest256> authorized;  // authorized, not yet settled
   std::vector<Proposal> pending;
-  // Coin ids spent by authorized spends whose body the module knew. A spend
-  // naming any of them is refused, and authorizing a spend drops the open
-  // proposals that share an input: two different authorized spends of one
-  // coin could split the committee and freeze the coin for good. Encoded as a
+  // Per authorized spend: the coins it spends (when the module knew its body)
+  // and the members that reported it committed. A spend naming a coin of an
+  // authorized spend is refused, and authorizing a spend drops the open
+  // proposals that share an input - two different authorized spends of one
+  // coin could split the committee and freeze the coin for good. When members
+  // at the threshold have reported a spend committed (kOpSettle), it leaves
+  // `authorized` and `spends`: the state holds only work in flight, never the
+  // history, so it does not grow with the number of transactions. Encoded as a
   // trailing section only when non-empty, so earlier states decode unchanged.
-  std::vector<Digest256> consumed;
+  struct AuthorizedSpend {
+    Digest256 tx{};
+    std::vector<Digest256> inputs;          // empty: body unknown
+    std::vector<std::uint16_t> settled_by;  // member indices, report order
+  };
+  std::vector<AuthorizedSpend> spends;
 };
+
+// Coins spent by authorized spends (every input of `spends`).
+[[nodiscard]] std::vector<Digest256> consumed_coins(const MultisigState& st);
+
+// A settle request: member `member_index` reports `txs` (authorized spends of
+// this instance) as committed on the ledger. It signs settle_digest(payload);
+// the payload binds the current config epoch (member indices change on a
+// rotation), so a report cannot be replayed into another signer set.
+[[nodiscard]] std::vector<Byte> encode_settle_payload(
+    std::uint64_t epoch, const std::vector<Digest256>& txs);
+[[nodiscard]] Digest256 settle_digest(ByteSpan payload);
+[[nodiscard]] std::vector<Byte> encode_settle(ByteSpan payload,
+                                              std::uint16_t member_index,
+                                              ByteSpan signature);
 
 // The coin ids a spend payload's transfer body consumes; nullopt if the
 // payload is empty or its body does not decode as a transfer body (a legacy

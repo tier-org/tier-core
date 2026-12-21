@@ -145,6 +145,13 @@ std::optional<std::vector<std::uint8_t>> multisig_approve_frame(
     const tier::crypto::Digest256& tx_hash, std::string& err,
     const std::vector<std::uint8_t>& body = {});
 
+// A settle report by `signer`: authorized spends `txs` (1..kMaxSettleBatch)
+// committed on the ledger, at config epoch `epoch`, as a ready shard frame.
+std::optional<std::vector<std::uint8_t>> multisig_settle_frame(
+    const std::vector<tier::crypto::Ed25519PublicKey>& members,
+    const tier::crypto::NodeIdentity& signer, std::uint64_t epoch,
+    const std::vector<tier::crypto::Digest256>& txs, std::string& err);
+
 // An approval of an already proposed set-config `payload` (as the state holds
 // it).
 std::optional<std::vector<std::uint8_t>> multisig_set_config_payload_frame(
