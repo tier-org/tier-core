@@ -522,6 +522,11 @@ int run_networks() {
 // the run: the durable coin store, committee 0 (and the set it resolves), and
 // the genesis coins. The Node vote/commit hooks capture a reference to this, so
 // it must outlive the poll loop.
+// Packaged state paths used when a validator's config has no [payments] /
+// [shard] table (inside the systemd StateDirectory, /var/lib/tier).
+constexpr const char* kDefaultCoinStore = "/var/lib/tier/coins";
+constexpr const char* kDefaultShardLog = "/var/lib/tier/shard.db";
+
 struct PaymentState {
   std::unique_ptr<tier::ledger::LmdbCoinStore> store;
   std::optional<tier::ledger::VectorCommitteeSet> committees;
@@ -585,7 +590,7 @@ std::optional<tier::ledger::GenesisFile> load_network_genesis(
 int load_payments(const tier::node::Config& config,
                   const tier::core::RoleSet& roles, const std::string& network,
                   const tier::crypto::NodeIdentity& identity,
-                  PaymentState& state) {
+                  PaymentState& state, bool implicit) {
   if (!config.payments) {
     return 0;
   }
@@ -606,6 +611,14 @@ int load_payments(const tier::node::Config& config,
   } catch (const std::exception& e) {
     std::fprintf(stderr, "payments: cannot open coin store %s (%s)\n",
                  config.payments->store.c_str(), e.what());
+    if (implicit) {
+      // The default path, not the operator's choice: run without payments
+      // rather than refuse to start (e.g. a non-root dev run).
+      std::fprintf(stderr,
+                   "payments: off - set [payments] store in the config to a "
+                   "writable path\n");
+      return 0;
+    }
     return 2;
   }
   {
@@ -708,7 +721,7 @@ int wire_shard(const tier::node::Config& config,
                const tier::core::RoleSet& roles,
                const tier::crypto::NodeIdentity& identity,
                tier::net::Node& node, const PaymentState& payments,
-               ShardState& shard) {
+               ShardState& shard, bool implicit) {
   if (!config.shard) {
     return 0;
   }
@@ -759,6 +772,12 @@ int wire_shard(const tier::node::Config& config,
       instance->salt, config.shard->log, std::move(send), &err);
   if (!shard.service) {
     std::fprintf(stderr, "shard: %s\n", err.c_str());
+    if (implicit) {
+      std::fprintf(stderr,
+                   "shard: off - set [shard] log in the config to a writable "
+                   "path\n");
+      return 0;
+    }
     return 2;
   }
   // The address the node derived must equal the one genesis committed the coin
@@ -1011,18 +1030,43 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   // payment vote path; the hooks are registered last. All three states must
   // outlive the poll loop below (the hooks and tick capture them). See
   // load_payments / wire_shard / register_payment_hooks and the design docs.
+  //
+  // A validator needs no [payments]/[shard] tables: when this network has a
+  // genesis (the package ships mainnet's), the validator role implies the
+  // payment layer at the packaged state path, and a committee-0 member also
+  // runs the shard when genesis declares the multisig. Membership in committee
+  // 0 (genesis), not this config, decides who votes. Explicit tables still
+  // override the paths.
+  tier::node::Config node_cfg = *config;
+  const bool validator = tier::core::has_role(roles, tier::core::Role::validator);
+  const bool implicit_payments = validator && !node_cfg.payments &&
+                                 tier::core::genesis_path_for(network).has_value();
+  if (implicit_payments) {
+    node_cfg.payments = tier::node::PaymentsConfig{kDefaultCoinStore};
+  }
   PaymentState payments;
-  if (const int rc = load_payments(*config, roles, network, identity, payments);
+  if (const int rc = load_payments(node_cfg, roles, network, identity, payments,
+                                   implicit_payments);
       rc != 0) {
     return rc;
   }
+  const bool implicit_shard =
+      validator && !node_cfg.shard && payments.voting &&
+      std::any_of(payments.modules.begin(), payments.modules.end(),
+                  [](const tier::ledger::GenesisModule& m) {
+                    return m.type == tier::modules::multisig::kType;
+                  });
+  if (implicit_shard) {
+    node_cfg.shard = tier::node::ShardConfig{kDefaultShardLog};
+  }
   ShardState shard;
-  if (const int rc = wire_shard(*config, roles, identity, node, payments, shard);
+  if (const int rc = wire_shard(node_cfg, roles, identity, node, payments, shard,
+                                implicit_shard);
       rc != 0) {
     return rc;
   }
   register_payment_hooks(
-      *config, node, identity, payments,
+      node_cfg, node, identity, payments,
       shard.service ? &shard.service->authority() : nullptr);
 
   print_hex("node id:  ", node.peer_id());

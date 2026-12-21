@@ -23,3 +23,14 @@ preset = "validator"
 # Network (cluster) to join; unset means mainnet (production). Set only for a
 # test or private cluster. Nodes on different networks cannot even handshake.
 #network = "testnet"
+
+# Payments and the foundation-multisig shard need no setting here. The package
+# ships the mainnet genesis (/usr/share/tier/genesis/mainnet.json); with it the
+# validator role turns the payment layer on with its coin store at
+# /var/lib/tier/coins, and a node whose key is in genesis committee 0 votes and
+# also runs the shard (log /var/lib/tier/shard.db). Override the paths only if
+# you must:
+#[payments]
+#store = "/var/lib/tier/coins"
+#[shard]
+#log = "/var/lib/tier/shard.db"

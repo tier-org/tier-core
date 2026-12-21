@@ -113,6 +113,7 @@ add_test(NAME ledger_payment_wire COMMAND test_ledger_payment_wire)
 
 add_executable(test_ledger_genesis test_ledger_genesis.cpp)
 target_link_libraries(test_ledger_genesis PRIVATE tier::ledger tier::codec tier::crypto tier::options)
+target_compile_definitions(test_ledger_genesis PRIVATE TIER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME ledger_genesis COMMAND test_ledger_genesis)
 
 add_executable(test_ledger_payment_client test_ledger_payment_client.cpp)

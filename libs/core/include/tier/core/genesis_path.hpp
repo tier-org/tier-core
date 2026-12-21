@@ -20,12 +20,9 @@ namespace tier::core {
 //      and test networks (and the Docker e2e). A node runs one network, so one
 //      variable suffices.
 //   2. An installed per-network file at /usr/share/tier/genesis/<network>.json
-//      (shipped by the package), used only if it exists. No public-network file
-//      exists yet: this arrives with the committee bootstrap, the same way
-//      mainnet seeds are baked and testnet has none. Until then public networks
-//      resolve to nothing (payments stay off on that network), which is correct
-//      - there is no mainnet emission to point at while pools/multisig are
-//      undesigned.
+//      (shipped by the package), used only if it exists. The package ships
+//      mainnet.json (repository genesis/mainnet.json); testnet has none, so it
+//      resolves to nothing and payments stay off there.
 //
 // Returns the resolved filesystem path, or std::nullopt when this network has no
 // genesis. Parsing the file (and thus the ledger dependency) stays out of core:

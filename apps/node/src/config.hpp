@@ -63,7 +63,10 @@ struct WitnessConfig {
 };
 
 // The [payments] table. Present = this node runs the owned-object payment layer
-// (it still needs the validator role and to be a member of committee 0). `store`
+// (it still needs the validator role and to be a member of committee 0). A
+// validator without the table gets it implicitly at /var/lib/tier/coins when
+// its network has a genesis, and a committee-0 member likewise gets [shard] at
+// /var/lib/tier/shard.db when genesis declares the multisig (main.cpp). `store`
 // is the durable coin store path (LMDB) - a per-node operational path. The
 // bootstrap file (committee 0 + genesis coins) is NOT configured here: it is a
 // per-network artifact resolved by network name (tier::core::genesis_path_for,
