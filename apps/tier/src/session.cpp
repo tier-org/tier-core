@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -10,6 +11,7 @@
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/primitives.hpp"
 #include "tier/crypto/random.hpp"
+#include "tier/msg/user.hpp"
 
 namespace tier::client {
 namespace {
@@ -26,6 +28,16 @@ gateway::Pubkey as_gateway_key(const Ed25519PublicKey& pub) {
   std::copy(pub.begin(), pub.end(), k.begin());
   return k;
 }
+
+// How long the delegation to our home node stays valid. Renewed on every
+// connect, so it only has to outlive the time a client stays away.
+constexpr std::uint64_t kDelegationTtlSeconds = 365ULL * 24 * 3600;
+// How long tierd may take to answer NodeInfo after AuthOk (it sends it at once;
+// an older tierd never does, and then we skip delegating).
+constexpr int kNodeInfoWaitMs = 1000;
+// A Lookup for a client of another node goes through the network directory to
+// that node and back; tierd gives up after ~8s, so wait a little longer.
+constexpr int kLookupWaitMs = 10000;
 
 int remaining_ms(std::chrono::steady_clock::time_point deadline) {
   const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -66,6 +78,21 @@ Session::Session(const std::string& socket_path,
   if (!client_.connect(socket_path, err) ||
       !client_.authenticate(self_, timeout_ms_, err)) {
     throw std::runtime_error(err);
+  }
+  // Delegate to this node: our key signs an expiring authorization of the
+  // node's device id, which lets the node enroll us in the network user
+  // directory so senders on any node find our home node. The node still never
+  // holds our key.
+  if (auto info = await<gateway::NodeInfo>(kNodeInfoWaitMs)) {
+    tier::core::PeerId node_id{};
+    std::copy(info->node_id.begin(), info->node_id.end(), node_id.begin());
+    gateway::Delegate del;
+    del.credential = tier::msg::make_device_credential(
+        self_, network_, node_id,
+        static_cast<std::uint64_t>(std::time(nullptr)) + kDelegationTtlSeconds);
+    if (!client_.send(del)) {
+      throw std::runtime_error("gateway connection closed");
+    }
   }
   gateway::Register reg;
   reg.record = tier::msg::make_enc_keys_announce(self_, network_);
@@ -119,7 +146,9 @@ std::optional<tier::msg::PeerEncKeys> Session::lookup(
   if (!client_.send(gateway::Lookup{want})) {
     return std::nullopt;
   }
-  while (auto r = await<gateway::LookupResult>(timeout_ms_)) {
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(std::max(timeout_ms_, kLookupWaitMs));
+  while (auto r = await<gateway::LookupResult>(remaining_ms(deadline))) {
     if (r->pubkey != want) {
       continue;  // a late answer to an earlier lookup
     }

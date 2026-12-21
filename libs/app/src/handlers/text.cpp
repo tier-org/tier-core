@@ -12,7 +12,7 @@ namespace {
 // SSH session, a bridged socket) still accepts a buffered write, which would
 // produce a checkmark for a message the human never saw. The receipt is instead
 // an end-to-end acknowledgment originated by the recipient's own client once it
-// actually holds the message (see tier-messenger and `tierctl stream`), so the
+// actually holds the message (see `tierctl stream`), so the
 // sender's checkmark means "the recipient received it", not "the node buffered
 // it".
 class TextHandler final : public AppMessageHandler {

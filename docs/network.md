@@ -1,6 +1,6 @@
 # The Tier network
 
-Tier is a peer-to-peer network used by applications such as `tier-messenger`
+Tier is a peer-to-peer network used by applications such as `tier messenger`
 and `tier-agent`. This document describes the network that is implemented
 today; it is not a specification for planned payment or storage services.
 

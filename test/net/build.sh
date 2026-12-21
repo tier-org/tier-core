@@ -9,7 +9,8 @@
 #
 # Set TIERD_BIN and TIERCTL_BIN to reuse binaries already built on a 22.04 host
 # (e.g. the release workflow's build/ on the ubuntu-22.04 runner); the clean-room
-# build is then skipped.
+# build is then skipped. TIER_BIN adds the `tier` client (needed by the gates
+# that drive thin clients, e.g. e2e-clients.sh); without it the image has none.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,13 +18,18 @@ root="$(cd "$here/../.." && pwd)"
 
 : "${TIERD_BIN:=}"
 : "${TIERCTL_BIN:=}"
+: "${TIER_BIN:=}"
 
 mkdir -p "$here/bin"
+rm -f "$here/bin/tier"  # never ship a stale client from an earlier run
 
 if [ -n "$TIERD_BIN" ] && [ -n "$TIERCTL_BIN" ]; then
   echo "== staging prebuilt binaries =="
   cp "$TIERD_BIN" "$here/bin/tierd"
   cp "$TIERCTL_BIN" "$here/bin/tierctl"
+  if [ -n "$TIER_BIN" ]; then
+    cp "$TIER_BIN" "$here/bin/tier"
+  fi
 else
   echo "== clean-room build (Ubuntu 22.04 glibc floor) =="
   # Version 0.0.0 unless TIER_VERSION_OVERRIDE is set (as for a release).
@@ -34,6 +40,7 @@ else
   trap 'docker rm "$cid" >/dev/null 2>&1 || true' EXIT
   docker cp "$cid:/src/build/apps/node/tierd" "$here/bin/tierd"
   docker cp "$cid:/src/build/apps/cli/tierctl" "$here/bin/tierctl"
+  docker cp "$cid:/src/build/apps/tier/tier" "$here/bin/tier"
 fi
 
 echo "== building image tier-localnet:latest =="

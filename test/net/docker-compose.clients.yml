@@ -1,0 +1,120 @@
+# Thin-client mesh for the cross-node `tier` gate (e2e-clients.sh). Four
+# validators hold committee version 0 and a durable coin store and also carry
+# the communicator role, so they hold the user directory. Three plain client
+# nodes - alice, bob, carol - each run tierd with its gateway socket; the `tier`
+# client on each talks only to its own node. Every client node seeds a
+# DIFFERENT validator and client nodes never dial each other by config, so a
+# message or parcel that arrives proves the directory path (lookup of the
+# recipient's home node, then node-to-node delivery), not a shared connection.
+#
+# The committed genesis (genesis/localnet.json) gives the payer key four coins;
+# alice imports that key into her `tier wallet`. Same isolation as the other
+# harness composes: an internal bridge and a private TIER_NETWORK=localnet (must
+# match the genesis "network" field). IPv4-only: no Docker IPv6 setup needed.
+
+name: tier-localnet-clients
+
+networks:
+  tiernet:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.79.2.0/24
+
+x-validator: &validator
+  image: tier-localnet:latest
+  volumes:
+    - ./.work-clients:/boot:ro
+
+x-client: &client
+  image: tier-localnet:latest
+  volumes:
+    - ./.work-clients:/boot:ro
+
+services:
+  val1:
+    <<: *validator
+    container_name: tier-clients-val1
+    environment:
+      TIER_ROLES: "validator transmitter communicator"
+      TIER_ID_FILE: /boot/v1.seed
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
+      TIER_CONFIG: /boot/tierd.toml
+      TIER_SEEDS: "10.79.2.12:7777 10.79.2.13:7777 10.79.2.14:7777"
+    networks:
+      tiernet:
+        ipv4_address: 10.79.2.11
+  val2:
+    <<: *validator
+    container_name: tier-clients-val2
+    environment:
+      TIER_ROLES: "validator transmitter communicator"
+      TIER_ID_FILE: /boot/v2.seed
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
+      TIER_CONFIG: /boot/tierd.toml
+      TIER_SEEDS: "10.79.2.11:7777 10.79.2.13:7777 10.79.2.14:7777"
+    networks:
+      tiernet:
+        ipv4_address: 10.79.2.12
+  val3:
+    <<: *validator
+    container_name: tier-clients-val3
+    environment:
+      TIER_ROLES: "validator transmitter communicator"
+      TIER_ID_FILE: /boot/v3.seed
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
+      TIER_CONFIG: /boot/tierd.toml
+      TIER_SEEDS: "10.79.2.11:7777 10.79.2.12:7777 10.79.2.14:7777"
+    networks:
+      tiernet:
+        ipv4_address: 10.79.2.13
+  val4:
+    <<: *validator
+    container_name: tier-clients-val4
+    environment:
+      TIER_ROLES: "validator transmitter communicator"
+      TIER_ID_FILE: /boot/v4.seed
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
+      TIER_CONFIG: /boot/tierd.toml
+      TIER_SEEDS: "10.79.2.11:7777 10.79.2.12:7777 10.79.2.13:7777"
+    networks:
+      tiernet:
+        ipv4_address: 10.79.2.14
+  alice:
+    <<: *client
+    container_name: tier-clients-alice
+    environment:
+      TIER_ROLES: client
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
+      TIER_SEEDS: "10.79.2.11:7777"
+    networks:
+      tiernet:
+        ipv4_address: 10.79.2.31
+  bob:
+    <<: *client
+    container_name: tier-clients-bob
+    environment:
+      TIER_ROLES: client
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
+      TIER_SEEDS: "10.79.2.12:7777"
+    networks:
+      tiernet:
+        ipv4_address: 10.79.2.32
+  carol:
+    <<: *client
+    container_name: tier-clients-carol
+    environment:
+      TIER_ROLES: client
+      TIER_GENESIS: /boot/genesis.json
+      TIER_NETWORK: localnet
+      TIER_SEEDS: "10.79.2.13:7777"
+    networks:
+      tiernet:
+        ipv4_address: 10.79.2.33

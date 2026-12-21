@@ -65,6 +65,18 @@ class MailboxStore {
   // Every pubkey that has a published record.
   [[nodiscard]] std::vector<std::array<std::uint8_t, 32>> record_pubkeys() const;
 
+  // Delegations: the device credential a client signed to let this node enroll
+  // it in the network user directory (gateway Delegate). Kept so the node keeps
+  // enrolling its clients - and stays their reachable home - across a restart,
+  // also while they are offline. put_delegation replaces an earlier one.
+  struct Delegation {
+    std::array<std::uint8_t, 32> pubkey{};
+    std::vector<std::uint8_t> credential;
+  };
+  bool put_delegation(std::span<const std::uint8_t> pubkey,
+                      std::span<const std::uint8_t> credential);
+  [[nodiscard]] std::vector<Delegation> delegations() const;
+
  private:
   explicit MailboxStore(sqlite3* db) : db_(db) {}
   sqlite3* db_ = nullptr;

@@ -77,6 +77,23 @@ std::string Keyring::path_for(const std::string& label) const {
 std::optional<tier::crypto::Ed25519PublicKey> Keyring::create(
     const std::string& label, const std::string& passphrase,
     std::string& err) const {
+  return store(label, tier::crypto::NodeIdentity::generate(), passphrase, err);
+}
+
+std::optional<tier::crypto::Ed25519PublicKey> Keyring::import_seed(
+    const std::string& label, tier::crypto::ByteSpan seed,
+    const std::string& passphrase, std::string& err) const {
+  if (seed.size() != 32) {
+    err = "a seed is exactly 32 bytes";
+    return std::nullopt;
+  }
+  return store(label, tier::crypto::NodeIdentity::from_seed(seed), passphrase,
+               err);
+}
+
+std::optional<tier::crypto::Ed25519PublicKey> Keyring::store(
+    const std::string& label, const tier::crypto::NodeIdentity& id,
+    const std::string& passphrase, std::string& err) const {
   if (!valid_label(label)) {
     err = "label must be 1-32 chars of a-z, 0-9, '_' or '-'";
     return std::nullopt;
@@ -91,7 +108,6 @@ std::optional<tier::crypto::Ed25519PublicKey> Keyring::create(
     err = "identity '" + label + "' already exists";
     return std::nullopt;
   }
-  const auto id = tier::crypto::NodeIdentity::generate();
   const auto& seed = id.seed();
   const auto doc = tier::keystore::encrypt(
       label, tier::crypto::ByteSpan(seed.data(), seed.size()), passphrase);

@@ -71,6 +71,12 @@ std::vector<Byte> encode(const Message& m) {
           e.fixed(msg.pubkey);
           e.boolean(msg.found);
           e.bytes_u32(msg.record);
+        } else if constexpr (std::is_same_v<T, NodeInfo>) {
+          put_type(e, MsgType::kNodeInfo);
+          e.fixed(msg.node_id);
+        } else if constexpr (std::is_same_v<T, Delegate>) {
+          put_type(e, MsgType::kDelegate);
+          e.bytes_u32(msg.credential);
         }
       },
       m);
@@ -172,6 +178,18 @@ std::optional<Message> decode(ByteSpan input) {
         r.found = d.boolean();
         r.record = d.bytes_u32(kMaxBlob);
         out = r;
+        break;
+      }
+      case MsgType::kNodeInfo: {
+        NodeInfo n;
+        n.node_id = d.fixed<32>();
+        out = n;
+        break;
+      }
+      case MsgType::kDelegate: {
+        Delegate g;
+        g.credential = d.bytes_u32(kMaxBlob);
+        out = g;
         break;
       }
       default:

@@ -343,6 +343,130 @@ void run_submit(const std::string& sock, const std::string& mbox) {
   for (int i = 0; i < 5; ++i) gw.poll();
 }
 
+// Delegation and remote lookup: with a node id set, AuthOk is followed by
+// NodeInfo; a Delegate reaches the callback and, when accepted, is stored (and
+// restored by a new server on the same mailbox); a refused one answers Error.
+// A Lookup for a client not registered here goes to the async resolver, and the
+// answer reaches the asker when the resolver calls back.
+void run_delegate(const std::string& sock, const std::string& mbox) {
+  Pubkey node_id{};
+  node_id.fill(0x5A);
+  const auto alice = tier::crypto::NodeIdentity::generate();
+  Pubkey alice_pk{};
+  std::copy(alice.public_key().begin(), alice.public_key().end(),
+            alice_pk.begin());
+  Pubkey remote{};
+  remote.fill(0x33);
+  {
+    std::vector<tier::node::GatewayServer::LookupDone> lookups;
+    tier::node::GatewayServer gw(
+        sock, mbox, {}, {}, {},
+        [&](const Pubkey& pk, tier::node::GatewayServer::LookupDone done) {
+          check(pk == remote, "resolver asked for the remote client");
+          lookups.push_back(std::move(done));
+        });
+    gw.set_node_id(node_id);
+    int calls = 0;
+    gw.on_delegate([&](const Pubkey& pk, std::span<const Byte> cred) {
+      ++calls;
+      check(pk == alice_pk, "delegate callback gets the session pubkey");
+      return !cred.empty() && cred[0] == 0x01;  // accept only "good" blobs
+    });
+
+    const int a = dial(sock);
+    check(handshake(gw, a, alice, false), "alice authenticated (delegate)");
+    const auto info = recv_msg(gw, a);
+    check(info && std::holds_alternative<NodeInfo>(*info) &&
+              std::get<NodeInfo>(*info).node_id == node_id,
+          "NodeInfo with the node id follows AuthOk");
+
+    send_msg(a, Delegate{{0x02, 0x02}});
+    const auto refused = recv_msg(gw, a);
+    check(refused && std::holds_alternative<Error>(*refused),
+          "refused delegation answered with Error");
+    send_msg(a, Delegate{{0x01, 0x07}});
+    for (int i = 0; i < 20; ++i) gw.poll();
+    check(calls == 2, "both delegations reached the callback");
+    const auto stored = gw.delegations();
+    check(stored.size() == 1 && stored[0].pubkey == alice_pk &&
+              stored[0].credential == std::vector<Byte>({0x01, 0x07}),
+          "only the accepted delegation is stored");
+
+    send_msg(a, Lookup{remote});
+    const auto early = recv_msg(gw, a);
+    check(!early.has_value(), "no lookup answer before the resolver");
+    check(lookups.size() == 1, "lookup handed to the resolver");
+    if (lookups.size() == 1) {
+      lookups[0](std::vector<Byte>{9, 8, 7});
+    }
+    const auto ans = recv_msg(gw, a);
+    check(ans && std::holds_alternative<LookupResult>(*ans) &&
+              std::get<LookupResult>(*ans).pubkey == remote &&
+              std::get<LookupResult>(*ans).found &&
+              std::get<LookupResult>(*ans).record == std::vector<Byte>({9, 8, 7}),
+          "resolver answer delivered to the asker");
+    ::close(a);
+    for (int i = 0; i < 5; ++i) gw.poll();
+  }
+  {
+    tier::node::GatewayServer gw(sock, mbox);
+    const auto stored = gw.delegations();
+    check(stored.size() == 1 && stored[0].pubkey == alice_pk,
+          "delegation survives a restart");
+  }
+}
+
+// One identity, two sessions: a subscribed receiver and a short-lived second
+// session (e.g. `tier msg send` while `tier msg recv --follow` runs). Mail must
+// keep reaching the receiver while the second session is open and after it
+// closes.
+void run_two_sessions(const std::string& sock, const std::string& mbox) {
+  tier::node::GatewayServer gw(sock, mbox);
+  const auto alice = tier::crypto::NodeIdentity::generate();
+  const auto bob = tier::crypto::NodeIdentity::generate();
+  Pubkey alice_pk{};
+  std::copy(alice.public_key().begin(), alice.public_key().end(),
+            alice_pk.begin());
+
+  const int recv_fd = dial(sock);
+  check(handshake(gw, recv_fd, alice, false), "alice receiver authenticated");
+  send_msg(recv_fd, Subscribe{});
+  for (int i = 0; i < 10; ++i) gw.poll();
+
+  const int extra_fd = dial(sock);
+  check(handshake(gw, extra_fd, alice, false), "alice second session authenticated");
+
+  const int bob_fd = dial(sock);
+  check(handshake(gw, bob_fd, bob, false), "bob authenticated (two sessions)");
+
+  SendSealed m1;
+  m1.recipient = alice_pk;
+  m1.sealed = {0xA1};
+  send_msg(bob_fd, m1);
+  const auto d1 = recv_msg(gw, recv_fd);
+  check(d1 && std::holds_alternative<Deliver>(*d1) &&
+            std::get<Deliver>(*d1).sealed == m1.sealed,
+        "receiver gets mail while a second session is open");
+  if (d1 && std::holds_alternative<Deliver>(*d1)) {
+    send_msg(recv_fd, Ack{std::get<Deliver>(*d1).id});
+  }
+
+  ::close(extra_fd);
+  for (int i = 0; i < 10; ++i) gw.poll();
+
+  SendSealed m2;
+  m2.recipient = alice_pk;
+  m2.sealed = {0xA2};
+  send_msg(bob_fd, m2);
+  const auto d2 = recv_msg(gw, recv_fd);
+  check(d2 && std::holds_alternative<Deliver>(*d2) &&
+            std::get<Deliver>(*d2).sealed == m2.sealed,
+        "receiver still gets mail after the second session closed");
+  ::close(recv_fd);
+  ::close(bob_fd);
+  for (int i = 0; i < 5; ++i) gw.poll();
+}
+
 void cleanup(const std::string& sock, const std::string& mbox) {
   std::filesystem::remove(sock);
   std::filesystem::remove(mbox);
@@ -362,6 +486,10 @@ int main() {
   run_restart(sock, mbox);
   cleanup(sock, mbox);
   run_submit(sock, mbox);
+  cleanup(sock, mbox);
+  run_delegate(sock, mbox);
+  cleanup(sock, mbox);
+  run_two_sessions(sock, mbox);
   cleanup(sock, mbox);
   if (g_failures == 0) {
     std::puts("gateway_server: all checks passed");

@@ -28,7 +28,7 @@ target_link_libraries(test_gateway_listener PRIVATE tier::net tier::options)
 add_test(NAME gateway_listener COMMAND test_gateway_listener)
 
 add_executable(test_thin_relay test_thin_relay.cpp)
-target_link_libraries(test_thin_relay PRIVATE tier::net tier::crypto tier::options)
+target_link_libraries(test_thin_relay PRIVATE tier::net tier::msg tier::crypto tier::options)
 add_test(NAME thin_relay COMMAND test_thin_relay)
 
 add_executable(test_gateway_server test_gateway_server.cpp
@@ -365,7 +365,7 @@ target_link_libraries(test_admin_listener PRIVATE tier::net tier::core tier::opt
 add_test(NAME admin_listener COMMAND test_admin_listener)
 set_tests_properties(admin_listener PROPERTIES TIMEOUT 30)
 
-# tier-messenger core (store + stream parser), only when the client is built.
+# Messenger store (tier messenger), only when the TUI is built.
 if(TIER_MESSENGER)
   add_executable(test_messenger_store test_messenger_store.cpp)
   target_link_libraries(test_messenger_store
@@ -375,7 +375,7 @@ endif()
 
 # Every Tier application binary reports the version baked at configure time.
 foreach(_version_target IN ITEMS
-    tierd tierctl tier-agent tier-messenger tier-vanity tier)
+    tierd tierctl tier-agent tier-vanity tier)
   if(TARGET ${_version_target})
     add_test(NAME "${_version_target}_version"
       COMMAND "${CMAKE_COMMAND}"

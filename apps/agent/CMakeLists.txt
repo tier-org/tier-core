@@ -5,7 +5,7 @@
 # The reusable core (envelope codec, config, store) is a static library so tests
 # and a future keeper can link it without the binary. Shipped with the node
 # package (see the install() rules at the end of this file), like tierctl and
-# tier-messenger.
+# tier.
 find_package(Threads REQUIRED)
 
 add_library(tier_agent_core STATIC

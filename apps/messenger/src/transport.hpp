@@ -26,9 +26,9 @@ struct InboundEvent {
   std::uint64_t token = 0;      // transport-private, for ack()
 };
 
-// What the terminal UI needs from a network path. Two implementations: the
-// legacy admin socket (AdminTransport, node-hosted users) and the tierd
-// gateway (tier messenger: the client holds the key). All calls except
+// What the terminal UI needs from a network path. Implemented by the tierd
+// gateway session (tier::client::SessionTransport, apps/tier: the client holds
+// the key); presence is optional (has_presence). All calls except
 // presence() are made from the UI thread; presence() runs on a poller thread.
 class Transport {
  public:
