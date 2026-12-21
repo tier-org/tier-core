@@ -5,8 +5,16 @@ add_library(tier::wallet_store ALIAS tier_wallet_store)
 target_include_directories(tier_wallet_store PUBLIC src)
 target_link_libraries(tier_wallet_store PUBLIC tier::sqlite tier::options)
 
+# tierctl backup / restore: archive format, collection and restore planning.
+add_library(tier_backup STATIC src/backup.cpp)
+add_library(tier::backup ALIAS tier_backup)
+target_include_directories(tier_backup PUBLIC src
+                           PRIVATE "${PROJECT_SOURCE_DIR}/apps/node/src")
+target_link_libraries(tier_backup PUBLIC tier::crypto
+                      PRIVATE tier::sqlite tier::lmdb tier::options)
+
 add_executable(tierctl src/main.cpp)
-target_link_libraries(tierctl PRIVATE tier::wallet_store tier::net tier::core tier::app tier::msg tier::ledger tier::codec tier::module_multisig tier::sqlite tier::options)
+target_link_libraries(tierctl PRIVATE tier::backup tier::wallet_store tier::net tier::core tier::app tier::msg tier::ledger tier::codec tier::module_multisig tier::sqlite tier::options)
 
 include(GNUInstallDirs)
 install(TARGETS tierctl RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

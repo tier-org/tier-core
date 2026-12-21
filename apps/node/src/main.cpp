@@ -1167,6 +1167,10 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
       case tier::core::AdminOp::id: {
         tier::core::AdminId id;
         id.device_id = node.peer_id();
+        tier::core::PeerId pub{};
+        std::copy(identity.public_key().begin(), identity.public_key().end(),
+                  pub.begin());
+        id.public_key = pub;
         return tier::core::encode_admin_id_reply(id);
       }
       case tier::core::AdminOp::validator_register: {

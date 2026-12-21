@@ -55,8 +55,8 @@ int usage() {
       "  id import <label> <seed-file>\n"
       "                             store an existing 32-byte seed as an identity\n"
       "  id ls                      list identities\n"
-      "  id show <label>            print an identity's public key (your address)\n"
-      "  msg send <label> <pubkey> [--suite classical|hybrid|pq] <text...>\n"
+      "  id show <label>            print an identity's tier address (share it)\n"
+      "  msg send <label> <address> [--suite classical|hybrid|pq] <text...>\n"
       "                             send an end-to-end encrypted text message\n"
       "  messenger <label> [--db <path>]\n"
       "                             interactive messenger (TUI; ? for help)\n"
@@ -66,23 +66,23 @@ int usage() {
       "                             wallet identities (a separate keystore)\n"
       "  wallet balance <label>     spendable coins by asset\n"
       "  wallet list <label>        every coin the wallet knows, with status\n"
-      "  wallet pay <label> <pubkey> <amount> [--fee <n>]\n"
+      "  wallet pay <label> <address> <amount> [--fee <n>]\n"
       "                             spend a coin through tierd, deliver the parcel\n"
       "  wallet receive <label> [--follow] [--wait <seconds>]\n"
       "                             take in payments addressed to this identity\n"
       "  wallet resend <label>      re-deliver parcels that did not reach tierd\n"
-      "  wallet multisig create <label> --threshold <n> --member <id|pubkey>...\n"
+      "  wallet multisig create <label> --threshold <n> --member <label|address>...\n"
       "                             define a multisig (offline; no genesis needed)\n"
       "                             and print its genesis modules[] entry\n"
       "  wallet multisig ls         list known multisig instances\n"
-      "  wallet multisig send <label> --coin <i> --to <pubkey> --amount <n>\n"
+      "  wallet multisig send <label> --coin <i> --to <address> --amount <n>\n"
       "                    [--fee <n>] [--submit]\n"
       "                             build the spend of module-owned genesis coin i,\n"
       "                             print its tx hash; --submit commits it (after\n"
       "                             >= threshold approvals) and delivers the parcel\n"
       "  wallet multisig approve <signer> <tx-hash> [--multisig <name>]\n"
       "                             approve a spend as a member of the multisig\n"
-      "  wallet multisig set-config <signer> --threshold <n> --member <id|pubkey>...\n"
+      "  wallet multisig set-config <signer> --threshold <n> --member <label|address>...\n"
       "                    [--epoch <n>] [--multisig <name>]\n"
       "                             approve a new member set / threshold\n"
       "  (approve/set-config use the genesis multisig unless --multisig names a\n"
@@ -190,11 +190,16 @@ std::string hex(const tier::crypto::Ed25519PublicKey& k) {
   return tier::client::to_hex(tier::crypto::ByteSpan(k.data(), k.size()));
 }
 
+// The tier address of a key: what the user sees and shares.
+std::string addr(const tier::crypto::Ed25519PublicKey& k) {
+  return tier::client::address_of(k);
+}
+
 int cmd_id(const Keyring& ring, const std::vector<std::string>& args) {
   if (args.size() == 2 && args[1] == "ls") {
     const auto entries = ring.list();
     for (const auto& e : entries) {
-      std::printf("%-20s %s\n", e.label.c_str(), hex(e.pubkey).c_str());
+      std::printf("%-20s %s\n", e.label.c_str(), addr(e.pubkey).c_str());
     }
     if (entries.empty()) {
       std::fputs("no identities yet; create one with `tier id new <label>`\n",
@@ -214,7 +219,7 @@ int cmd_id(const Keyring& ring, const std::vector<std::string>& args) {
       std::fprintf(stderr, "tier: %s\n", err.c_str());
       return 1;
     }
-    std::printf("%s\n", hex(*pub).c_str());
+    std::printf("%s\n", addr(*pub).c_str());
     return 0;
   }
   if (args.size() == 4 && args[1] == "import") {
@@ -241,7 +246,7 @@ int cmd_id(const Keyring& ring, const std::vector<std::string>& args) {
       std::fprintf(stderr, "tier: %s\n", err.c_str());
       return 1;
     }
-    std::printf("%s\n", hex(*pub).c_str());
+    std::printf("%s\n", addr(*pub).c_str());
     return 0;
   }
   if (args.size() == 3 && args[1] == "show") {
@@ -250,7 +255,7 @@ int cmd_id(const Keyring& ring, const std::vector<std::string>& args) {
       std::fprintf(stderr, "tier: no identity '%s'\n", args[2].c_str());
       return 1;
     }
-    std::printf("%s\n", hex(e->pubkey).c_str());
+    std::printf("%s\n", addr(e->pubkey).c_str());
     return 0;
   }
   return usage();
@@ -286,14 +291,14 @@ std::optional<Session> open_session(const tier::crypto::NodeIdentity& id) {
 }
 
 int cmd_msg_send(const Keyring& ring, const std::vector<std::string>& args) {
-  // msg send <label> <pubkey> [--suite s] <text...>
+  // msg send <label> <address> [--suite s] <text...>
   if (args.size() < 5) {
     return usage();
   }
   const std::string& label = args[2];
-  const auto peer = tier::client::parse_pubkey_hex(args[3]);
+  const auto peer = tier::client::parse_pubkey(args[3]);
   if (!peer) {
-    std::fputs("tier: <pubkey> must be 64 hex characters\n", stderr);
+    std::fputs("tier: <address> is not a valid tier address\n", stderr);
     return 2;
   }
   auto suite = tier::msg::Suite::hybrid;
@@ -339,7 +344,7 @@ int cmd_msg_send(const Keyring& ring, const std::vector<std::string>& args) {
     case Session::SendStatus::sent:
       std::printf("sent %s to %s\n",
                   tier::client::to_hex(frame.msg_id).c_str(),
-                  hex(*peer).c_str());
+                  addr(*peer).c_str());
       return 0;
     case Session::SendStatus::unknown_recipient:
       std::fputs("tier: recipient unknown to tierd (it has not connected to "
@@ -406,7 +411,7 @@ int cmd_msg_recv(const Keyring& ring, const std::vector<std::string>& args) {
       break;
     }
     const Session::Incoming* const in = &*next;
-    const std::string from = hex(in->sender);
+    const std::string from = addr(in->sender);
     if (in->frame.type == tier::app::AppType::text) {
       const std::string text(in->frame.payload.begin(), in->frame.payload.end());
       std::printf("msg %s from %s (%s): %s\n",
@@ -553,11 +558,11 @@ int cmd_wallet_view(const Keyring& ring, const std::vector<std::string>& args) {
 }
 
 int cmd_wallet_pay(const Keyring& ring, const std::vector<std::string>& args) {
-  // wallet pay <label> <pubkey> <amount> [--fee <n>]
+  // wallet pay <label> <address> <amount> [--fee <n>]
   if (args.size() != 5 && args.size() != 7) {
     return usage();
   }
-  const auto to = tier::client::parse_pubkey_hex(args[3]);
+  const auto to = tier::client::parse_pubkey(args[3]);
   const auto amount = parse_u64(args[4]);
   std::uint64_t fee = 0;
   if (args.size() == 7) {
@@ -568,7 +573,7 @@ int cmd_wallet_pay(const Keyring& ring, const std::vector<std::string>& args) {
     fee = *f;
   }
   if (!to || !amount) {
-    std::fputs("tier: <pubkey> must be 64 hex characters and <amount> a "
+    std::fputs("tier: <address> must be a valid tier address and <amount> a "
                "whole number\n",
                stderr);
     return 2;
@@ -618,7 +623,7 @@ int cmd_wallet_pay(const Keyring& ring, const std::vector<std::string>& args) {
   tier::cli::OutgoingParcel op;
   const auto msg_id = tier::client::new_msg_id();
   op.msg_id = tier::client::to_hex(msg_id);
-  op.to_user = args[3];
+  op.to_user = hex(*to);  // canonical form, whatever the user typed
   op.parcel = outcome->detail;
   op.ts = static_cast<std::int64_t>(std::time(nullptr));
   w->store.add_outgoing(op);
@@ -688,22 +693,22 @@ int cmd_wallet_receive(const Keyring& ring,
       for (const auto& c : coins) {
         std::printf("received coin %s amount=%llu from %s\n", c.coin_id.c_str(),
                     static_cast<unsigned long long>(c.amount),
-                    hex(in->sender).c_str());
+                    addr(in->sender).c_str());
       }
       if (coins.empty()) {
         std::printf("ignored a payment parcel from %s (invalid or not for us)\n",
-                    hex(in->sender).c_str());
+                    addr(in->sender).c_str());
       } else {
         (void)sess.send_receipt(*in);
       }
     } else if (in->frame.type == tier::app::AppType::delivery_receipt) {
       const std::string acked = tier::client::to_hex(in->frame.payload);
       wallet.store.mark_delivered(acked);
-      std::printf("receipt from %s for %s\n", hex(in->sender).c_str(),
+      std::printf("receipt from %s for %s\n", addr(in->sender).c_str(),
                   acked.c_str());
     } else {
       std::printf("ignored frame type %u from %s\n",
-                  static_cast<unsigned>(in->frame.type), hex(in->sender).c_str());
+                  static_cast<unsigned>(in->frame.type), addr(in->sender).c_str());
     }
     std::fflush(stdout);
     (void)sess.ack(in->mail_id);
@@ -744,7 +749,7 @@ int cmd_wallet_resend(const Keyring& ring, const std::vector<std::string>& args)
     }
     if (deliver_parcel(*session, *to, *msg_id, p.parcel)) {
       w->store.mark_delivered(p.msg_id);
-      std::printf("resent %s to %s\n", p.msg_id.c_str(), p.to_user.c_str());
+      std::printf("resent %s to %s\n", p.msg_id.c_str(), addr(*to).c_str());
     } else {
       std::printf("still pending %s (recipient unknown to tierd)\n",
                   p.msg_id.c_str());
@@ -828,7 +833,7 @@ int cmd_wallet_multisig(const Keyring& ring, const std::vector<std::string>& arg
       threshold = *t;
     } else if (args[i] == "--member") {
       std::optional<tier::crypto::Ed25519PublicKey> pk =
-          tier::client::parse_pubkey_hex(v);
+          tier::client::parse_pubkey(v);
       if (!pk) {
         if (const auto e = ring.find(v)) {
           pk = e->pubkey;
@@ -836,7 +841,7 @@ int cmd_wallet_multisig(const Keyring& ring, const std::vector<std::string>& arg
       }
       if (!pk) {
         std::fprintf(stderr,
-                     "tier: member '%s' is neither a 64-hex public key nor a "
+                     "tier: member '%s' is neither a tier address nor a "
                      "wallet identity\n",
                      v.c_str());
         return 2;
@@ -1023,7 +1028,7 @@ int cmd_multisig_set_config(const Keyring& ring,
       ms_name = v;
     } else if (args[i] == "--member") {
       std::optional<tier::crypto::Ed25519PublicKey> pk =
-          tier::client::parse_pubkey_hex(v);
+          tier::client::parse_pubkey(v);
       if (!pk) {
         if (const auto e = ring.find(v)) {
           pk = e->pubkey;
@@ -1031,7 +1036,7 @@ int cmd_multisig_set_config(const Keyring& ring,
       }
       if (!pk) {
         std::fprintf(stderr,
-                     "tier: member '%s' is neither a 64-hex public key nor a "
+                     "tier: member '%s' is neither a tier address nor a "
                      "wallet identity\n",
                      v.c_str());
         return 2;
@@ -1068,7 +1073,7 @@ int cmd_multisig_set_config(const Keyring& ring,
 }
 
 int cmd_multisig_send(const Keyring& ring, const std::vector<std::string>& args) {
-  // wallet multisig send <label> --coin <i> --to <pubkey> --amount <n>
+  // wallet multisig send <label> --coin <i> --to <address> --amount <n>
   //     [--fee <n>] [--submit]
   if (args.size() < 10) {
     return usage();
@@ -1098,13 +1103,13 @@ int cmd_multisig_send(const Keyring& ring, const std::vector<std::string>& args)
       }
       fee = *f;
     } else if (args[i - 1] == "--to") {
-      to = tier::client::parse_pubkey_hex(v);
+      to = tier::client::parse_pubkey(v);
     } else {
       return usage();
     }
   }
   if (!coin || !amount || !to) {
-    std::fputs("tier: need --coin <index>, --to <64-hex pubkey> and --amount <n>\n",
+    std::fputs("tier: need --coin <index>, --to <address> and --amount <n>\n",
                stderr);
     return 2;
   }

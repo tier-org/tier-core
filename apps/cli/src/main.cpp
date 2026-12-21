@@ -2,6 +2,8 @@
 // admin socket (one request, one response) and renders the result. Read-only
 // for now: `tierctl peers` summarizes the node's view and lists infrastructure.
 #include <sys/socket.h>
+#include <pwd.h>
+#include <termios.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -50,6 +52,7 @@
 #include "tier/modules/multisig/multisig.hpp"
 #include "tier/msg/registration.hpp"
 #include "tier/net/node.hpp"
+#include "backup.hpp"
 #include "wallet_store.hpp"
 
 namespace {
@@ -199,6 +202,10 @@ int cmd_id(const std::string& path) {
   // The full 64-hex device id (what `tierctl send <peer-id>` expects). User
   // identities hosted on this node are listed separately by `tierctl user ls`.
   std::printf("device %s\n", full_id(id->device_id).c_str());
+  if (id->public_key) {
+    // The key a genesis committee lists (and validator-register signs).
+    std::printf("public_key %s\n", full_id(*id->public_key).c_str());
+  }
   return 0;
 }
 
@@ -2566,6 +2573,287 @@ int cmd_wallet(const std::string& sock,
   return usage();
 }
 
+// --- backup / restore ---------------------------------------------------------
+
+// A passphrase from TIER_BACKUP_PASSPHRASE or the terminal (echo off).
+std::optional<std::string> backup_passphrase(bool confirm) {
+  if (const char* const env = std::getenv("TIER_BACKUP_PASSPHRASE");
+      env != nullptr) {
+    return std::string(env);
+  }
+  const auto ask = [](const char* prompt) -> std::optional<std::string> {
+    std::FILE* tty = std::fopen("/dev/tty", "r+");
+    if (tty == nullptr) {
+      return std::nullopt;
+    }
+    const int fd = ::fileno(tty);
+    termios old{};
+    const bool have = ::tcgetattr(fd, &old) == 0;
+    if (have) {
+      termios quiet = old;
+      quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+      (void)::tcsetattr(fd, TCSAFLUSH, &quiet);
+    }
+    std::fputs(prompt, tty);
+    std::fflush(tty);
+    std::string line;
+    int c = 0;
+    while ((c = std::fgetc(tty)) != EOF && c != '\n') {
+      line.push_back(static_cast<char>(c));
+    }
+    if (have) {
+      (void)::tcsetattr(fd, TCSAFLUSH, &old);
+    }
+    std::fputs("\n", tty);
+    std::fclose(tty);
+    return line;
+  };
+  auto first = ask("Backup passphrase: ");
+  if (!first) {
+    std::fputs("tierctl: no terminal for the passphrase (set "
+               "TIER_BACKUP_PASSPHRASE, or --no-encrypt)\n",
+               stderr);
+    return std::nullopt;
+  }
+  if (confirm) {
+    if (first->size() < 8) {
+      std::fputs("tierctl: use a passphrase of at least 8 characters\n", stderr);
+      return std::nullopt;
+    }
+    const auto again = ask("Repeat passphrase: ");
+    if (!again || *again != *first) {
+      std::fputs("tierctl: passphrases do not match\n", stderr);
+      return std::nullopt;
+    }
+  }
+  return first;
+}
+
+std::string this_host() {
+  std::array<char, 256> name{};
+  if (::gethostname(name.data(), name.size() - 1) != 0) {
+    return "unknown";
+  }
+  return name.data();
+}
+
+// tierd answers on its admin socket = it is running.
+bool node_running(const std::string& sock_path) {
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return false;
+  }
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  if (sock_path.size() >= sizeof(addr.sun_path)) {
+    ::close(fd);
+    return false;
+  }
+  std::memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
+  const bool up =
+      ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0;
+  ::close(fd);
+  return up;
+}
+
+// Shared flag parsing: --full, --include=, --exclude=, --state-dir=.
+struct BackupFlags {
+  bool full = false;
+  std::optional<std::set<tier::backup::Category>> include;
+  std::set<tier::backup::Category> exclude;
+  std::string state_dir = "/var/lib/tier";
+};
+
+bool parse_backup_flag(std::string_view a, BackupFlags& f, bool& matched) {
+  matched = true;
+  std::string err;
+  const auto value = [&](std::string_view key) {
+    return std::string(a.substr(key.size()));
+  };
+  if (a == "--full") {
+    f.full = true;
+  } else if (a.rfind("--include=", 0) == 0) {
+    f.include = tier::backup::parse_categories(value("--include="), err);
+  } else if (a.rfind("--exclude=", 0) == 0) {
+    auto ex = tier::backup::parse_categories(value("--exclude="), err);
+    if (ex) {
+      f.exclude = *ex;
+    }
+  } else if (a.rfind("--state-dir=", 0) == 0) {
+    f.state_dir = value("--state-dir=");
+  } else {
+    matched = false;
+  }
+  if (!err.empty()) {
+    std::fprintf(stderr, "tierctl: %s\n", err.c_str());
+    return false;
+  }
+  return true;
+}
+
+std::set<tier::backup::Category> chosen_categories(const BackupFlags& f) {
+  auto cats = f.include ? *f.include
+                        : (f.full ? tier::backup::full_categories()
+                                  : tier::backup::default_categories());
+  for (const auto c : f.exclude) {
+    cats.erase(c);
+  }
+  return cats;
+}
+
+bool needs_root(const std::set<tier::backup::Category>& cats) {
+  using tier::backup::Category;
+  return std::any_of(cats.begin(), cats.end(), [](Category c) {
+    return c == Category::node || c == Category::agent || c == Category::config ||
+           c == Category::state;
+  });
+}
+
+// tierctl backup [-o <file>] [--full] [--include=..] [--exclude=..] [--no-encrypt]
+int cmd_backup(const std::vector<std::string_view>& args) {
+  BackupFlags flags;
+  std::string out;
+  bool encrypt = true;
+  for (std::size_t i = 1; i < args.size(); ++i) {
+    bool matched = false;
+    if (!parse_backup_flag(args[i], flags, matched)) {
+      return 2;
+    }
+    if (matched) {
+      continue;
+    }
+    if ((args[i] == "-o" || args[i] == "--output") && i + 1 < args.size()) {
+      out = std::string(args[++i]);
+    } else if (args[i] == "--no-encrypt") {
+      encrypt = false;
+    } else {
+      return usage();
+    }
+  }
+  tier::backup::BackupOptions opt;
+  opt.categories = chosen_categories(flags);
+  if (opt.categories.empty()) {
+    std::fputs("tierctl: nothing selected\n", stderr);
+    return 2;
+  }
+  const bool root = ::geteuid() == 0;
+  if (!root && needs_root(opt.categories)) {
+    std::fputs("tierctl: node, agent, config and state need root - run with "
+               "sudo, or back up only your own files with "
+               "--include=wallet,messenger,history\n",
+               stderr);
+    return 2;
+  }
+  opt.layout.state_dir = flags.state_dir;
+  tier::backup::resolve_state_paths(opt.layout);
+  if (root) {
+    opt.users = tier::backup::users_with_tier_home();
+  } else if (const passwd* pw = ::getpwuid(::geteuid());
+             pw != nullptr && pw->pw_name != nullptr) {
+    if (auto me = tier::backup::find_user(pw->pw_name)) {
+      opt.users.push_back(*me);
+    }
+  }
+  opt.host = this_host();
+  opt.tier_version = std::string(tier::core::version());
+  if (encrypt) {
+    opt.passphrase = backup_passphrase(/*confirm=*/true);
+    if (!opt.passphrase) {
+      return 1;
+    }
+  }
+  if (out.empty()) {
+    std::array<char, 32> stamp{};
+    const std::time_t now = std::time(nullptr);
+    std::tm tm{};
+    ::localtime_r(&now, &tm);
+    std::strftime(stamp.data(), stamp.size(), "%Y%m%d-%H%M%S", &tm);
+    out = "tier-backup-" + opt.host + "-" + stamp.data() + ".tbk";
+  }
+  std::string err;
+  if (!tier::backup::create_backup(opt, out, stdout, err)) {
+    std::fprintf(stderr, "tierctl: backup failed: %s\n", err.c_str());
+    return 1;
+  }
+  if (!encrypt) {
+    std::fputs("WARNING: the archive is not encrypted and holds private keys\n",
+               stderr);
+  }
+  return 0;
+}
+
+// tierctl restore <file> [--full] [--include=..] [--exclude=..] [--override]
+//                        [--dry-run]
+int cmd_restore(const std::vector<std::string_view>& args,
+                const std::string& admin_sock) {
+  BackupFlags flags;
+  std::string file;
+  tier::backup::RestoreOptions opt;
+  for (std::size_t i = 1; i < args.size(); ++i) {
+    bool matched = false;
+    if (!parse_backup_flag(args[i], flags, matched)) {
+      return 2;
+    }
+    if (matched) {
+      continue;
+    }
+    if (args[i] == "--override") {
+      opt.override_existing = true;
+    } else if (args[i] == "--dry-run") {
+      opt.dry_run = true;
+    } else if (file.empty() && !args[i].empty() && args[i][0] != '-') {
+      file = std::string(args[i]);
+    } else {
+      return usage();
+    }
+  }
+  if (file.empty()) {
+    return usage();
+  }
+  opt.categories = chosen_categories(flags);
+  if (::geteuid() != 0 && needs_root(opt.categories) && !opt.dry_run) {
+    std::fputs("tierctl: restoring node, agent, config or state needs root "
+               "(sudo), or limit it with --include=wallet,messenger,history\n",
+               stderr);
+    return 2;
+  }
+  opt.layout.state_dir = flags.state_dir;
+  tier::backup::resolve_state_paths(opt.layout);
+  {
+    using tier::backup::Category;
+    std::error_code ec;
+    if ((opt.categories.count(Category::node) != 0 ||
+         opt.categories.count(Category::state) != 0) &&
+        !std::filesystem::exists(opt.layout.state_dir, ec)) {
+      // The packaged unit uses DynamicUser: systemd owns the state directory
+      // (/var/lib/tier -> /var/lib/private/tier) and must create it itself.
+      std::fprintf(stderr,
+                   "tierctl: %s does not exist - start and stop tierd once so "
+                   "systemd creates it (systemctl start tierd && systemctl "
+                   "stop tierd), then restore\n",
+                   opt.layout.state_dir.c_str());
+      return 2;
+    }
+  }
+  opt.find_user = [](const std::string& name) {
+    return tier::backup::find_user(name);
+  };
+  opt.passphrase = [] { return backup_passphrase(/*confirm=*/false); };
+  opt.node_running = node_running(admin_sock);
+  opt.set_owner = ::geteuid() == 0;
+  opt.host = this_host();
+  tier::backup::RestoreReport rep;
+  std::string err;
+  if (!tier::backup::restore_backup(file, opt, stdout, rep, err)) {
+    std::fprintf(stderr, "tierctl: restore failed: %s\n", err.c_str());
+    return 1;
+  }
+  std::printf("%s: %d created, %d replaced, %d unchanged, %d skipped\n",
+              opt.dry_run ? "dry run (nothing written)" : "restored", rep.created,
+              rep.replaced, rep.unchanged, rep.skipped);
+  return 0;
+}
+
 int usage() {
   std::fputs(
       "usage: tierctl [--sock <path>] <command>\n"
@@ -2591,6 +2879,17 @@ int usage() {
       "  validator-register         sign this validator's registry entry and "
       "print\n"
       "                             a GitHub link to propose it\n"
+      "  backup [-o <file>] [--full] [--include=<c,..>] [--exclude=<c,..>] [--no-encrypt]\n"
+      "                             archive keys, configs and wallets (encrypted;\n"
+      "                             passphrase from TIER_BACKUP_PASSPHRASE or tty).\n"
+      "                             Default: node,agent,config,wallet,messenger;\n"
+      "                             --full adds state (mailbox, coins, shard) and\n"
+      "                             history (messenger DBs)\n"
+      "  restore <file> [--full] [--include=..] [--exclude=..] [--override] [--dry-run]\n"
+      "                             restore what the target lacks; users missing\n"
+      "                             here are skipped; --override replaces differing\n"
+      "                             files (old kept as .bak-<time>); node/state need\n"
+      "                             tierd stopped\n"
       "  validator-verify <path>... check registry files (or directories of "
       "them);\n"
       "                             works offline, no tierd needed\n"
@@ -2692,6 +2991,12 @@ int main(int argc, char** argv) {
 
   if (command == "id") {
     return cmd_id(path);
+  }
+  if (command == "backup") {
+    return cmd_backup(positional);
+  }
+  if (command == "restore") {
+    return cmd_restore(positional, path);
   }
   if (command == "validator-register") {
     if (positional.size() != 1) {

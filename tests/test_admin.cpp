@@ -127,6 +127,20 @@ int main() {
     truncated.pop_back();
     check(!tier::core::decode_admin_id_reply(truncated).has_value(),
           "truncated id reply rejected");
+
+    // With the public key (tierd 0.8.4+).
+    tier::core::PeerId pk{};
+    pk.fill(0xAB);
+    id.public_key = pk;
+    const auto reply2 = tier::core::encode_admin_id_reply(id);
+    const auto got2 = tier::core::decode_admin_id_reply(reply2);
+    check(got2 && got2->device_id == dev && got2->public_key == pk,
+          "id reply with public key round-trips");
+    check(got && !got->public_key, "old id reply has no public key");
+    auto half = reply2;
+    half.pop_back();
+    check(!tier::core::decode_admin_id_reply(half).has_value(),
+          "id reply with a partial public key rejected");
   }
 
   // send request round-trip and bounds.

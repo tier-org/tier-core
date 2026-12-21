@@ -49,6 +49,18 @@ void test_hex_and_envelope() {
   check(!tier::client::parse_pubkey_hex(std::string(64, 'z')).has_value(),
         "non-hex rejected");
 
+  // Tier address = bech32m of the pubkey (as `tier messenger` shows it).
+  const std::string address = tier::client::address_of(pub);
+  check(address.size() == 58, "tier address is 58 chars (elided)");
+  const auto from_addr = tier::client::parse_pubkey(address);
+  check(from_addr && *from_addr == pub, "address round-trips to the pubkey");
+  const auto from_hex = tier::client::parse_pubkey(hex);
+  check(from_hex && *from_hex == pub, "parse_pubkey still takes 64 hex");
+  std::string typo = address;
+  typo[10] = typo[10] == 'q' ? 'p' : 'q';
+  check(!tier::client::parse_pubkey(typo).has_value(),
+        "address with a typo rejected (checksum)");
+
   const std::vector<std::uint8_t> sealed = {9, 8, 7};
   const auto blob = tier::client::wrap_envelope(
       pub, tier::crypto::ByteSpan(sealed.data(), sealed.size()));

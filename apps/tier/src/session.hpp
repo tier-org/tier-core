@@ -142,6 +142,13 @@ class Session {
 [[nodiscard]] std::optional<Ed25519PublicKey> parse_pubkey_hex(
     const std::string& hex);
 
+// A tier address is the bech32m text form (tier/core/address.hpp) of an
+// identity's public key - the same form `tier messenger` shows in :profile.
+// address_of prints it; parse_pubkey accepts an address (elided or tier1-) or,
+// for compatibility, 64 hex characters.
+[[nodiscard]] std::string address_of(const Ed25519PublicKey& pub);
+[[nodiscard]] std::optional<Ed25519PublicKey> parse_pubkey(const std::string& s);
+
 // A fresh random app-level message id.
 [[nodiscard]] std::array<std::uint8_t, tier::app::kMsgIdLen> new_msg_id();
 

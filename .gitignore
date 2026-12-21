@@ -30,3 +30,7 @@ compile_commands.json
 
 # Other
 *.log
+
+# Docker harness work dirs (generated keys, genesis)
+/test/net/.work*/
+/test/net/playground/.work/

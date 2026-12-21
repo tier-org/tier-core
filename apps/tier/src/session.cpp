@@ -11,6 +11,7 @@
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/primitives.hpp"
 #include "tier/crypto/random.hpp"
+#include "tier/core/address.hpp"
 #include "tier/msg/user.hpp"
 
 namespace tier::client {
@@ -309,6 +310,25 @@ std::string to_hex(tier::crypto::ByteSpan bytes) {
     out.push_back(kDigits[(b >> 4) & 0x0F]);
     out.push_back(kDigits[b & 0x0F]);
   }
+  return out;
+}
+
+std::string address_of(const Ed25519PublicKey& pub) {
+  tier::core::PeerId id{};
+  std::copy(pub.begin(), pub.end(), id.begin());
+  return tier::core::address_from_id(id);
+}
+
+std::optional<Ed25519PublicKey> parse_pubkey(const std::string& s) {
+  if (auto pk = parse_pubkey_hex(s)) {
+    return pk;
+  }
+  const auto id = tier::core::id_from_address(s);
+  if (!id) {
+    return std::nullopt;
+  }
+  Ed25519PublicKey out{};
+  std::copy(id->begin(), id->end(), out.begin());
   return out;
 }
 

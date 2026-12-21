@@ -403,6 +403,9 @@ std::vector<std::uint8_t> encode_admin_id_reply(const AdminId& id) {
   out.push_back(kAdminVersion);
   out.push_back(static_cast<std::uint8_t>(AdminOp::id));
   out.insert(out.end(), id.device_id.begin(), id.device_id.end());
+  if (id.public_key) {
+    out.insert(out.end(), id.public_key->begin(), id.public_key->end());
+  }
   return out;
 }
 
@@ -412,12 +415,21 @@ std::optional<AdminId> decode_admin_id_reply(std::span<const std::uint8_t> in) {
   std::uint8_t op = 0;
   std::span<const std::uint8_t> dev;
   if (!r.u8(ver) || ver != kAdminVersion || !r.u8(op) ||
-      op != static_cast<std::uint8_t>(AdminOp::id) || !r.bytes(kIdLen, dev) ||
-      !r.at_end()) {
+      op != static_cast<std::uint8_t>(AdminOp::id) || !r.bytes(kIdLen, dev)) {
     return std::nullopt;
   }
   AdminId out;
   std::copy(dev.begin(), dev.end(), out.device_id.begin());
+  if (r.at_end()) {
+    return out;  // an older tierd: device id only
+  }
+  std::span<const std::uint8_t> pub;
+  if (!r.bytes(kIdLen, pub) || !r.at_end()) {
+    return std::nullopt;
+  }
+  PeerId pk{};
+  std::copy(pub.begin(), pub.end(), pk.begin());
+  out.public_key = pk;
   return out;
 }
 
