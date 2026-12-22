@@ -66,6 +66,14 @@ constexpr const char* kSchema =
     "  mda     TEXT NOT NULL,"
     "  body    BLOB NOT NULL,"
     "  ts      INTEGER NOT NULL"
+    ");"
+    // Spends submitted but not known committed (see PendingSpend).
+    "CREATE TABLE IF NOT EXISTS pending_spends("
+    "  tx_hash    TEXT PRIMARY KEY,"
+    "  owner_id   TEXT NOT NULL,"
+    "  transfer   BLOB NOT NULL,"
+    "  recipients TEXT NOT NULL,"  // space-separated 64-hex pubkeys
+    "  ts         INTEGER NOT NULL"
     ");";
 
 void bind_text(sqlite3_stmt* st, int idx, const std::string& s) {
@@ -309,6 +317,162 @@ void WalletStore::mark_spent(const std::string& coin_id,
   bind_text(st, 2, tx_hex);
   sqlite3_step(st);
   sqlite3_finalize(st);
+}
+
+namespace {
+
+std::string join_space(const std::vector<std::string>& v) {
+  std::string s;
+  for (const auto& x : v) {
+    if (!s.empty()) {
+      s.push_back(' ');
+    }
+    s += x;
+  }
+  return s;
+}
+
+std::vector<std::string> split_space(const std::string& s) {
+  std::vector<std::string> out;
+  std::size_t i = 0;
+  while (i < s.size()) {
+    const std::size_t j = s.find(' ', i);
+    const std::size_t end = j == std::string::npos ? s.size() : j;
+    if (end > i) {
+      out.push_back(s.substr(i, end - i));
+    }
+    i = end + 1;
+  }
+  return out;
+}
+
+bool exec_sql(sqlite3* db, const char* sql) {
+  return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+}
+
+PendingSpend read_pending(sqlite3_stmt* st) {
+  PendingSpend p;
+  p.tx_hash = column_text(st, 0);
+  p.owner_id = column_text(st, 1);
+  p.transfer = column_blob(st, 2);
+  p.recipients = split_space(column_text(st, 3));
+  p.ts = sqlite3_column_int64(st, 4);
+  return p;
+}
+
+}  // namespace
+
+bool WalletStore::reserve_spend(const PendingSpend& p,
+                                const std::vector<std::string>& coin_ids) {
+  if (!exec_sql(db_, "BEGIN IMMEDIATE")) {
+    return false;
+  }
+  bool ok = true;
+  for (const auto& id : coin_ids) {
+    const auto c = coin(id);
+    if (!c || c->status == 2 || (c->status == 1 && c->spent_tx != p.tx_hash)) {
+      ok = false;
+      break;
+    }
+  }
+  if (ok) {
+    sqlite3_stmt* st = nullptr;
+    ok = sqlite3_prepare_v2(db_,
+                            "INSERT OR IGNORE INTO pending_spends(tx_hash, "
+                            "owner_id, transfer, recipients, ts) "
+                            "VALUES(?1,?2,?3,?4,?5)",
+                            -1, &st, nullptr) == SQLITE_OK;
+    if (ok) {
+      bind_text(st, 1, p.tx_hash);
+      bind_text(st, 2, p.owner_id);
+      sqlite3_bind_blob(st, 3, p.transfer.data(),
+                        static_cast<int>(p.transfer.size()), kTransient);
+      bind_text(st, 4, join_space(p.recipients));
+      sqlite3_bind_int64(st, 5, p.ts);
+      ok = sqlite3_step(st) == SQLITE_DONE;
+    }
+    sqlite3_finalize(st);
+  }
+  for (std::size_t i = 0; ok && i < coin_ids.size(); ++i) {
+    sqlite3_stmt* st = nullptr;
+    ok = sqlite3_prepare_v2(db_,
+                            "UPDATE coins SET status=1, spent_tx=?2 "
+                            "WHERE coin_id=?1 AND status IN (0,1)",
+                            -1, &st, nullptr) == SQLITE_OK;
+    if (ok) {
+      bind_text(st, 1, coin_ids[i]);
+      bind_text(st, 2, p.tx_hash);
+      ok = sqlite3_step(st) == SQLITE_DONE;
+    }
+    sqlite3_finalize(st);
+  }
+  if (!exec_sql(db_, ok ? "COMMIT" : "ROLLBACK")) {
+    (void)exec_sql(db_, "ROLLBACK");
+    return false;
+  }
+  return ok;
+}
+
+std::vector<PendingSpend> WalletStore::pending_spends(
+    const std::string& owner_id) const {
+  std::vector<PendingSpend> out;
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "SELECT tx_hash, owner_id, transfer, recipients, ts "
+                         "FROM pending_spends WHERE owner_id=?1 ORDER BY ts",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return out;
+  }
+  bind_text(st, 1, owner_id);
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    out.push_back(read_pending(st));
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
+std::optional<PendingSpend> WalletStore::pending_spend(
+    const std::string& tx_hash) const {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "SELECT tx_hash, owner_id, transfer, recipients, ts "
+                         "FROM pending_spends WHERE tx_hash=?1",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return std::nullopt;
+  }
+  bind_text(st, 1, tx_hash);
+  std::optional<PendingSpend> out;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    out = read_pending(st);
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
+void WalletStore::drop_pending(const std::string& tx_hash) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_, "DELETE FROM pending_spends WHERE tx_hash=?1", -1,
+                         &st, nullptr) != SQLITE_OK) {
+    return;
+  }
+  bind_text(st, 1, tx_hash);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+bool WalletStore::abandon_pending(const std::string& tx_hash) {
+  const bool existed = pending_spend(tx_hash).has_value();
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "UPDATE coins SET status=0, spent_tx='' "
+                         "WHERE status=1 AND spent_tx=?1",
+                         -1, &st, nullptr) == SQLITE_OK) {
+    bind_text(st, 1, tx_hash);
+    sqlite3_step(st);
+  }
+  sqlite3_finalize(st);
+  drop_pending(tx_hash);
+  return existed;
 }
 
 void WalletStore::add_outgoing(const OutgoingParcel& p) {

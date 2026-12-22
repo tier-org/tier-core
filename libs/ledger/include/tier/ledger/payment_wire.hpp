@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -28,6 +29,23 @@ struct CommitMessage {
 [[nodiscard]] std::vector<tier::crypto::Byte> encode_transfer_vote(
     const tier::codec::Vote& v);
 [[nodiscard]] std::optional<tier::codec::Vote> decode_transfer_vote(
+    tier::crypto::ByteSpan in);
+
+// A member's refusal to vote, sent back where a vote would go: the same
+// transfer_vote tag with an inner format byte no vote uses, so a node that does
+// not know it fails to decode it as a vote and drops it. Unsigned and only
+// informational - it tells the submitter why (and, for a conflict, which tx
+// holds the coin); it proves nothing and nothing is decided on it.
+inline constexpr std::uint8_t kRefusalFormat = 0xF0;
+struct TransferRefusal {
+  tier::crypto::Digest256 tx_hash{};
+  tier::crypto::Ed25519PublicKey member_key{};
+  VoteRefusal reason = VoteRefusal::invalid;
+  tier::crypto::Digest256 conflict_tx{};  // zero unless reason == conflict
+};
+[[nodiscard]] std::vector<tier::crypto::Byte> encode_transfer_refusal(
+    const TransferRefusal& r);
+[[nodiscard]] std::optional<TransferRefusal> decode_transfer_refusal(
     tier::crypto::ByteSpan in);
 
 [[nodiscard]] std::vector<tier::crypto::Byte> encode_transfer_commit(

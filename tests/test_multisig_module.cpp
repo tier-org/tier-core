@@ -6,12 +6,14 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 #include "tier/codec/defs.hpp"
 #include "tier/codec/hash.hpp"
 #include "tier/codec/transfer.hpp"
 #include "tier/crypto/ed25519.hpp"
+#include "tier/crypto/hash.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/crypto/primitives.hpp"
 #include "tier/modules/multisig/multisig.hpp"
@@ -294,6 +296,185 @@ void test_spend_with_body() {
         "body attached by a later approval");
 }
 
+// An encoded transfer body spending `coins` (genesis inputs), `amount` to a
+// fixed key owner.
+std::vector<Byte> body_spending(const std::vector<Digest256>& coins,
+                                std::uint64_t amount) {
+  tier::codec::TransferBody b;
+  for (std::size_t i = 0; i < coins.size(); ++i) {
+    tier::codec::InputRef in;
+    in.coin_id = coins[i];
+    in.source = tier::codec::InputSource::genesis;
+    in.genesis_index = static_cast<std::uint16_t>(i);
+    b.inputs.push_back(in);
+  }
+  tier::codec::Output o;
+  o.owner = tier::codec::Owner{1, tx_filled(0x11)};
+  o.amount = amount;
+  b.outputs.push_back(o);
+  return tier::codec::encode_transfer_body(b);
+}
+
+// One authorized spend per coin: two proposals naming the same coin may both
+// open, but authorizing one drops the other and refuses any later spend of
+// that coin, so two different spends of one coin never reach the committee.
+void test_one_spend_per_coin() {
+  Signers s = make_signers(3);
+  ms::MultisigModule mod;
+  Instance inst = Instance::create(mod, cfg(2, s.pubs));
+  const Digest256 coin_a = tx_filled(0xA1);
+  const Digest256 coin_b = tx_filled(0xB2);
+
+  auto spend = [&](const std::vector<Digest256>& coins, std::uint64_t amount) {
+    const auto body = body_spending(coins, amount);
+    const Digest256 tx = tier::codec::tagged_hash(
+        tier::codec::kTransferDomain, ByteSpan(body.data(), body.size()));
+    return std::make_pair(
+        tx, ms::encode_spend_payload(ByteSpan(body.data(), body.size()), {}));
+  };
+  auto approve = [&](std::uint16_t idx, const Digest256& tx,
+                     const std::vector<Byte>& payload) {
+    const std::vector<Byte> sig =
+        s.ids[idx].signer().sign(ByteSpan(tx.data(), tx.size()));
+    return ms::encode_spend_approve_with_body(
+        tx, idx, ByteSpan(sig.data(), sig.size()),
+        ByteSpan(payload.data(), payload.size()));
+  };
+
+  const auto [tx1, p1] = spend({coin_a}, 100);
+  const auto [tx2, p2] = spend({coin_a}, 200);          // same coin, other spend
+  const auto [tx3, p3] = spend({coin_b}, 300);          // unrelated coin
+  const auto [tx4, p4] = spend({coin_b, coin_a}, 400);  // shares coin_a
+
+  const auto ins = ms::spend_payload_inputs(ByteSpan(p4.data(), p4.size()));
+  check(ins && ins->size() == 2 && (*ins)[0] == coin_b && (*ins)[1] == coin_a,
+        "spend_payload_inputs lists the body's coins");
+  check(!ms::spend_payload_inputs(ByteSpan()), "empty payload has no inputs");
+
+  check(inst.submit(approve(0, tx1, p1)).ok, "spend 1 of coin A opens");
+  check(inst.submit(approve(1, tx2, p2)).ok, "competing spend 2 of coin A opens");
+  check(inst.submit(approve(0, tx3, p3)).ok, "spend 3 of coin B opens");
+  check(inst.submit(approve(2, tx4, p4)).ok, "spend 4 of coins B+A opens");
+
+  const ApplyResult fin = inst.submit(approve(1, tx1, p1));
+  check(fin.ok && fin.outputs.size() == 1, "spend 1 reaches threshold");
+  {
+    auto st = ms::decode_state(inst.state());
+    check(st && st->authorized.size() == 1 && st->authorized[0] == tx1,
+          "spend 1 authorized");
+    check(st && st->spends.size() == 1 && st->spends[0].tx == tx1 &&
+              ms::consumed_coins(*st) == std::vector<Digest256>{coin_a},
+          "coin A recorded as consumed by spend 1");
+    check(st && st->pending.size() == 1 && st->pending[0].digest == tx3,
+          "spends 2 and 4 (coin A) dropped, spend 3 (coin B) kept");
+  }
+  check(!inst.submit(approve(0, tx2, p2)).ok, "a new spend of coin A is refused");
+  check(!inst.submit(approve(2, tx2, p2)).ok, "also from another signer");
+
+  check(inst.submit(approve(1, tx3, p3)).ok, "spend 3 of coin B completes");
+  auto st = ms::decode_state(inst.state());
+  check(st && st->authorized.size() == 2 && ms::consumed_coins(*st).size() == 2 &&
+            st->pending.empty(),
+        "coin B consumed too, nothing pending");
+
+  // The spends section round-trips through the state encoding, and a state
+  // without it (all earlier states) still decodes.
+  Instance fresh = Instance::create(mod, cfg(2, s.pubs));
+  auto empty = ms::decode_state(fresh.state());
+  check(empty && empty->spends.empty(), "state without the section decodes");
+}
+
+std::vector<Byte> settle_req(const Signers& s, std::uint16_t idx,
+                             std::uint64_t epoch,
+                             const std::vector<Digest256>& txs) {
+  const auto payload = ms::encode_settle_payload(epoch, txs);
+  const auto d = ms::settle_digest(ByteSpan(payload.data(), payload.size()));
+  const std::vector<Byte> sig = s.ids[idx].signer().sign(ByteSpan(d.data(), d.size()));
+  return ms::encode_settle(ByteSpan(payload.data(), payload.size()), idx,
+                           ByteSpan(sig.data(), sig.size()));
+}
+
+// Settling: signers at the threshold reporting an authorized spend committed
+// take it out of the state, so the state - and every apply() on it - stays
+// the same size however many spends the multisig makes. Reports are member-
+// signed, bound to the config epoch, counted once per member, and only for
+// spends that are authorized.
+void test_settle() {
+  Signers s = make_signers(3);
+  ms::MultisigModule mod;
+  Instance inst = Instance::create(mod, cfg(2, s.pubs));
+  const std::size_t base = inst.state().size();
+
+  auto spend = [&](std::uint32_t n) {
+    std::vector<Byte> raw(4);
+    for (int i = 0; i < 4; ++i) {
+      raw[static_cast<std::size_t>(i)] = static_cast<Byte>(n >> (8 * i));
+    }
+    const Digest256 coin = tier::crypto::sha256(ByteSpan(raw.data(), raw.size()));
+    const auto body = body_spending({coin}, 1 + n);
+    const Digest256 tx = tier::codec::tagged_hash(
+        tier::codec::kTransferDomain, ByteSpan(body.data(), body.size()));
+    return std::make_pair(
+        tx, ms::encode_spend_payload(ByteSpan(body.data(), body.size()), {}));
+  };
+  auto approve = [&](std::uint16_t idx, const Digest256& tx,
+                     const std::vector<Byte>& payload) {
+    const std::vector<Byte> sig =
+        s.ids[idx].signer().sign(ByteSpan(tx.data(), tx.size()));
+    return ms::encode_spend_approve_with_body(
+        tx, idx, ByteSpan(sig.data(), sig.size()),
+        ByteSpan(payload.data(), payload.size()));
+  };
+
+  // Far past the old lifetime bounds (a few thousand spends at the 60 KiB
+  // state reply): authorize, settle, and the state is back to its base size.
+  constexpr std::uint32_t kRounds = 3000;
+  bool flat = true;
+  bool all_ok = true;
+  for (std::uint32_t n = 0; n < kRounds; ++n) {
+    const auto [tx, p] = spend(n);
+    all_ok = all_ok && inst.submit(approve(0, tx, p)).ok &&
+             inst.submit(approve(1, tx, p)).ok &&
+             inst.submit(settle_req(s, 2, 0, {tx})).ok &&
+             inst.submit(settle_req(s, 0, 0, {tx})).ok;
+    flat = flat && inst.state().size() == base;
+  }
+  check(all_ok, "every spend authorizes and settles");
+  check(flat, "state returns to its base size after each settled spend");
+
+  // Guards, on one authorized spend.
+  const auto [tx, p] = spend(kRounds);
+  check(inst.submit(approve(0, tx, p)).ok && inst.submit(approve(1, tx, p)).ok,
+        "spend authorized");
+  check(!inst.submit(settle_req(s, 0, 1, {tx})).ok, "settle at a wrong epoch refused");
+  check(!inst.submit(settle_req(s, 0, 0, {tx_filled(0x5E)})).ok,
+        "settle of a spend that is not authorized changes nothing: refused");
+  {
+    auto forged = settle_req(s, 0, 0, {tx});
+    forged[3 + 32] ^= 0x01;  // inside the signature
+    check(!inst.submit(forged).ok, "settle with a bad signature refused");
+  }
+  check(inst.submit(settle_req(s, 0, 0, {tx})).ok, "first report counted");
+  check(!inst.submit(settle_req(s, 0, 0, {tx})).ok,
+        "the same member reporting again is refused");
+  {
+    auto st = ms::decode_state(inst.state());
+    check(st && st->authorized.size() == 1 && st->spends.size() == 1 &&
+              st->spends[0].settled_by == std::vector<std::uint16_t>{0},
+          "one report below threshold keeps the spend");
+  }
+  check(inst.submit(settle_req(s, 1, 0, {tx})).ok, "second report settles");
+  check(inst.state().size() == base, "settled: state back to base size");
+  // A settled coin is no longer held by the module; another spend of it may
+  // be authorized (the ledger itself refuses it - the coin is spent).
+  const auto body2 = body_spending(
+      {ms::spend_payload_inputs(ByteSpan(p.data(), p.size()))->at(0)}, 9);
+  const Digest256 tx2 = tier::codec::tagged_hash(
+      tier::codec::kTransferDomain, ByteSpan(body2.data(), body2.size()));
+  const auto p2 = ms::encode_spend_payload(ByteSpan(body2.data(), body2.size()), {});
+  check(inst.submit(approve(0, tx2, p2)).ok, "settled coin no longer blocks proposals");
+}
+
 }  // namespace
 
 int main() {
@@ -304,6 +485,8 @@ int main() {
   test_bad_config();
   test_set_config_rotation();
   test_spend_with_body();
+  test_one_spend_per_coin();
+  test_settle();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);
     return 1;

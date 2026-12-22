@@ -16,6 +16,7 @@
 #include "tier/codec/vote.hpp"
 #include "tier/core/membership.hpp"
 #include "tier/crypto/hash.hpp"
+#include "tier/ledger/payment_wire.hpp"  // TransferRefusal
 #include "tier/ledger/spend.hpp"
 #include "tier/net/node.hpp"
 
@@ -90,7 +91,12 @@ class TransferProxy {
   // header bytes ([nonce:8][mda:32][seq:8][state]).
   void on_shard_state(const core::PeerId& from, std::span<const Byte> payload);
 
-  // A transfer_vote arrived (wire Node::on_transfer_vote to this).
+  // A transfer_vote arrived (wire Node::on_transfer_vote to this) from peer
+  // `from`: a vote, or a member's refusal (ledger::TransferRefusal). A refusal
+  // counts only if it comes from the member it names; once refusals leave too
+  // little weight for a quorum the submit fails at once, with their reasons.
+  void on_vote(std::span<const Byte> payload, const core::PeerId& from);
+  // The same for a vote whose sender does not matter (votes are signed).
   void on_vote(std::span<const Byte> payload);
 
   // Advance every job: reach more members, check for quorum, expire.
@@ -107,9 +113,16 @@ class TransferProxy {
     crypto::Digest256 tx_hash{};
     std::set<core::PeerId> sent;
     std::vector<codec::Vote> votes;
+    // committee member index -> its refusal
+    std::map<std::size_t, ledger::TransferRefusal> refusals;
     Clock::time_point deadline;
     Done done;
   };
+
+  // Members' refusals of `job`, for the failure message ("" if none).
+  [[nodiscard]] static std::string refusal_summary(const Job& job);
+  // True when the members that refused leave too little weight for a quorum.
+  [[nodiscard]] bool refused_beyond_quorum(const Job& job) const;
 
   struct ShardJob {
     std::vector<Byte> frame;

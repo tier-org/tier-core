@@ -92,6 +92,8 @@ struct Validator {
   tier::net::Node node;
   int commits = 0;
   std::vector<std::vector<Byte>> shard_frames;
+  // Set: refuse every submit as a conflict with this tx holding the coin.
+  std::optional<tier::crypto::Digest256> refuse_holding;
 
   Validator(const NodeIdentity& ident, const tier::codec::CommitteeVersion& v)
       : id(ident),
@@ -106,6 +108,14 @@ struct Validator {
           const auto t = tier::ledger::decode_transfer_submit(payload);
           if (!t) {
             return std::nullopt;
+          }
+          if (refuse_holding) {
+            tier::ledger::TransferRefusal r;
+            r.tx_hash = tier::ledger::transfer_hash(*t);
+            r.member_key = id.public_key();
+            r.reason = tier::ledger::VoteRefusal::conflict;
+            r.conflict_tx = *refuse_holding;
+            return tier::ledger::encode_transfer_refusal(r);
           }
           return tier::ledger::encode_transfer_vote(tier::ledger::make_vote(
               id.signer(), v, tier::ledger::transfer_hash(*t)));
@@ -251,6 +261,68 @@ void test_no_quorum() {
   check(bad.finished && !bad.ok, "malformed submit refused immediately");
 }
 
+// Members refuse (a conflict): once the refusals leave too little weight for a
+// quorum the submit fails at once - well before its timeout - and says which
+// tx holds the coin.
+void test_refusals() {
+  const auto c = make_committee();
+  tier::net::Node client(NodeIdentity::generate(),
+                         tier::core::role_bit(tier::core::Role::client),
+                         "127.0.0.1", 0, {}, kNetwork);
+  auto vals = start(c, {0, 1, 2, 3}, client);
+  tier::crypto::Digest256 holder{};
+  holder.fill(0xC4);
+  vals[0]->refuse_holding = holder;
+  vals[1]->refuse_holding = holder;
+  tier::node::TransferProxy proxy(client, c.version, {}, {},
+                                  std::chrono::seconds(60));
+  client.on_transfer_vote(
+      [&proxy](const tier::core::PeerId& from, std::span<const Byte> p) {
+        proxy.on_vote(p, from);
+      });
+  Result r;
+  const auto started = std::chrono::steady_clock::now();
+  proxy.submit(tier::ledger::encode_transfer_submit(make_transfer(c)),
+               [&r](bool ok, std::vector<Byte> detail) {
+                 r.finished = true;
+                 r.ok = ok;
+                 r.detail = std::move(detail);
+               });
+  run_until_done(client, vals, proxy, r, std::chrono::seconds(10));
+  const std::string why(r.detail.begin(), r.detail.end());
+  check(r.finished && !r.ok, "2 refusals of 4: no quorum possible, failed");
+  check(std::chrono::steady_clock::now() - started < std::chrono::seconds(30),
+        "failed early, not at the 60 s timeout");
+  check(why.find("refused by 2: 2 conflict") != std::string::npos,
+        "failure counts the refusals");
+  check(why.find("coin held by tx c4c4c4c4") != std::string::npos,
+        "failure names the tx holding the coin");
+
+  // A refusal is honoured only from the member it names.
+  const auto t2 = make_transfer(c);
+  Result r2;
+  tier::node::TransferProxy proxy2(client, c.version, {}, {},
+                                   std::chrono::milliseconds(800));
+  proxy2.submit(tier::ledger::encode_transfer_submit(t2),
+                [&r2](bool ok, std::vector<Byte> detail) {
+                  r2.finished = true;
+                  r2.ok = ok;
+                  r2.detail = std::move(detail);
+                });
+  for (std::size_t i = 0; i < 2; ++i) {
+    tier::ledger::TransferRefusal forged;
+    forged.tx_hash = tier::ledger::transfer_hash(t2);
+    forged.member_key = c.ids[i].public_key();
+    forged.reason = tier::ledger::VoteRefusal::invalid;
+    const auto bytes = tier::ledger::encode_transfer_refusal(forged);
+    tier::core::PeerId stranger{};
+    stranger.fill(0x99);
+    proxy2.on_vote(bytes, stranger);
+  }
+  proxy2.tick();
+  check(!r2.finished, "refusals from a non-member peer are ignored");
+}
+
 void test_local_vote() {
   const auto c = make_committee();
   // The proxy node holds seat 3; seats 0 and 1 are remote. 3 of 4 = quorum
@@ -373,6 +445,7 @@ int main() {
   test_split_host_port();
   test_quorum_commit();
   test_no_quorum();
+  test_refusals();
   test_local_vote();
   test_shard_submit();
   if (g_failures == 0) {

@@ -670,7 +670,19 @@ void register_payment_hooks(const tier::node::Config& config,
             /*fee_asset_id=*/0, network_id, identity.signer(), state.committee0,
             module_authority);
         if (!outcome.vote) {
-          return std::nullopt;
+          // One line per refused submit, with a static reason string; the
+          // submitter gets the refusal back in place of a vote.
+          const auto tx = tier::ledger::transfer_hash(*transfer);
+          std::printf("payments: vote refused tx=%02x%02x%02x%02x%02x%02x%02x%02x: %s\n",
+                      tx[0], tx[1], tx[2], tx[3], tx[4], tx[5], tx[6], tx[7],
+                      outcome.reason);
+          std::fflush(stdout);
+          tier::ledger::TransferRefusal refusal;
+          refusal.tx_hash = tx;
+          refusal.member_key = identity.public_key();
+          refusal.reason = outcome.refusal;
+          refusal.conflict_tx = outcome.conflict_tx;
+          return tier::ledger::encode_transfer_refusal(refusal);
         }
         return tier::ledger::encode_transfer_vote(*outcome.vote);
       };
@@ -1420,10 +1432,10 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
       transfer_proxy.emplace(node, std::move(*committee), payments.local_vote,
                              payments.local_commit);
       node.on_transfer_vote(
-          [&transfer_proxy](const tier::core::PeerId& /*from*/,
+          [&transfer_proxy](const tier::core::PeerId& from,
                             std::span<const std::uint8_t> payload) {
             if (transfer_proxy) {
-              transfer_proxy->on_vote(payload);
+              transfer_proxy->on_vote(payload, from);
             }
           });
       // A shard replica feeds client approvals to its own ShardService too.

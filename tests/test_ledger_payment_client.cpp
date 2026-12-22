@@ -2,7 +2,9 @@
 // produces a signed transfer that validate_transfer accepts, with correct change
 // and conservation, and refuses to build a non-conserving or unowned spend.
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <vector>
 
 #include "tier/codec/coin.hpp"
@@ -344,6 +346,118 @@ void test_module_spend() {
         "module path rejects a key-owned coin");
 }
 
+// Multi-input spends: a genesis coin and a transaction coin together pay
+// more than either holds, and validate; module coins likewise (keyless);
+// mixed owners or assets, the same coin twice, more than kMaxTransferInputs
+// coins, and an over-spend are refused.
+void test_multi_input() {
+  const auto committee = make_signed_committee(filled(0x6d));
+  const auto& cv = committee.cv;
+  const auto alice = NodeIdentity::generate();
+  const auto bob = NodeIdentity::generate();
+  const std::vector<Output> gen{Output{owner_of(alice), 0, 500},
+                                Output{owner_of(alice), 0, 500},
+                                Output{owner_of(bob), 0, 500}};
+
+  // Alice's genesis coin 1 pays 300 to herself: a transaction coin of 300.
+  const auto parent = tier::ledger::build_genesis_spend(
+      cv, alice.signer(), 1, gen[1], owner_of(alice), 300, 0);
+  const auto cert =
+      parent ? certify(committee, tier::ledger::transfer_hash(*parent)) : std::nullopt;
+  check(parent && cert, "parent built and certified");
+  if (!parent || !cert) {
+    return;
+  }
+  tier::ledger::SpendCoin g0;
+  g0.coin = gen[0];
+  g0.genesis_index = 0;
+  const auto t0 = tier::ledger::tx_spend_coin(parent->body, *cert, 0);
+  check(t0.has_value(), "tx coin view");
+  if (!t0) {
+    return;
+  }
+  const auto t = tier::ledger::build_spend(cv, &alice.signer(), {g0, *t0},
+                                           owner_of(bob), 750, 5);
+  check(t.has_value(), "two-input spend built");
+  if (t) {
+    check(t->body.inputs.size() == 2 && t->witnesses.size() == 2 &&
+              t->input_proofs.size() == 1,
+          "two inputs, two witnesses, one input proof (the tx coin)");
+    check(t->body.outputs.size() == 2 && t->body.outputs[0].amount == 750 &&
+              t->body.outputs[1].amount == 45 &&
+              t->body.outputs[1].owner.id == owner_of(alice).id,
+          "750 to bob, 45 change to alice");
+    check(validates_full(*t, cv, gen), "two-input spend validates");
+    const auto again = tier::ledger::build_spend(cv, &alice.signer(), {g0, *t0},
+                                                 owner_of(bob), 750, 5);
+    check(again && tier::ledger::transfer_hash(*again) ==
+                       tier::ledger::transfer_hash(*t),
+          "same coins, same order: same tx");
+  }
+  check(!tier::ledger::build_spend(cv, &alice.signer(), {g0, *t0}, owner_of(bob),
+                                   800, 1)
+             .has_value(),
+        "over-spend refused");
+  check(!tier::ledger::build_spend(cv, &alice.signer(), {g0, g0}, owner_of(bob), 10,
+                                   0)
+             .has_value(),
+        "the same coin twice refused");
+  tier::ledger::SpendCoin b2;
+  b2.coin = gen[2];
+  b2.genesis_index = 2;
+  check(!tier::ledger::build_spend(cv, &alice.signer(), {g0, b2}, owner_of(bob), 10,
+                                   0)
+             .has_value(),
+        "a coin of another owner refused");
+  tier::ledger::SpendCoin other_asset = g0;
+  other_asset.coin.asset_id = 7;
+  other_asset.genesis_index = 5;
+  check(!tier::ledger::build_spend(cv, &alice.signer(), {g0, other_asset},
+                                   owner_of(bob), 10, 0)
+             .has_value(),
+        "mixed assets refused");
+  std::vector<tier::ledger::SpendCoin> many;
+  for (std::uint16_t i = 0; i <= tier::codec::kMaxTransferInputs; ++i) {
+    tier::ledger::SpendCoin c = g0;
+    c.genesis_index = i;
+    many.push_back(c);
+  }
+  check(!tier::ledger::build_spend(cv, &alice.signer(), many, owner_of(bob), 10, 0)
+             .has_value(),
+        "more than kMaxTransferInputs coins refused");
+
+  // Module coins: keyless, the shard authorizes the tx_hash.
+  const Owner mda{tier::codec::kOwnerKindModule, filled(0xab)};
+  const std::vector<Output> mgen{Output{mda, 0, 400}, Output{mda, 0, 400}};
+  tier::ledger::SpendCoin m0;
+  m0.coin = mgen[0];
+  m0.genesis_index = 0;
+  tier::ledger::SpendCoin m1 = m0;
+  m1.coin = mgen[1];
+  m1.genesis_index = 1;
+  const auto mt =
+      tier::ledger::build_spend(cv, nullptr, {m0, m1}, owner_of(bob), 700, 0);
+  check(mt && mt->body.inputs.size() == 2 &&
+            mt->witnesses == std::vector<tier::codec::Signature>(2) &&
+            mt->body.outputs.size() == 2 && mt->body.outputs[1].owner.id == mda.id &&
+            mt->body.outputs[1].amount == 100,
+        "two-input module spend: keyless, change to the MDA");
+  if (mt) {
+    std::vector<CommitteeVersion> versions;
+    versions.push_back(cv);
+    tier::ledger::VectorCommitteeSet committees(std::move(versions));
+    tier::ledger::VectorGenesisCoins genesis(mgen);
+    StubAuthority right(mda, tier::ledger::transfer_hash(*mt));
+    check(tier::ledger::validate_transfer(*mt, committees, genesis, 0,
+                                          cv.network_id, &right)
+              .ok,
+          "two-input module spend validates with authority");
+  }
+  check(!tier::ledger::build_spend(cv, nullptr, {m0, g0}, owner_of(bob), 10, 0)
+             .has_value(),
+        "module and key coins together refused");
+}
+
 }  // namespace
 
 int main() {
@@ -353,6 +467,7 @@ int main() {
   test_tx_spend();
   test_scan_owned_outputs();
   test_module_spend();
+  test_multi_input();
   if (g_failures == 0) {
     std::puts("ledger_payment_client: all checks passed");
   }

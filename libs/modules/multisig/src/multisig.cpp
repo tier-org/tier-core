@@ -1,8 +1,11 @@
 #include "tier/modules/multisig/multisig.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <utility>
+#include <vector>
 
 #include "tier/codec/decoder.hpp"
 #include "tier/codec/transfer.hpp"
@@ -52,7 +55,42 @@ std::vector<Byte> encode_state(const MultisigState& st) {
       e.u16(idx);
     }
   }
+  if (!st.spends.empty()) {  // absent in states from before it existed
+    e.u32(static_cast<std::uint32_t>(st.spends.size()));
+    for (const auto& s : st.spends) {
+      put_fixed(e, ByteSpan(s.tx.data(), s.tx.size()));
+      e.u8(static_cast<std::uint8_t>(s.inputs.size()));
+      for (const auto& c : s.inputs) {
+        put_fixed(e, ByteSpan(c.data(), c.size()));
+      }
+      e.u16(static_cast<std::uint16_t>(s.settled_by.size()));
+      for (const auto idx : s.settled_by) {
+        e.u16(idx);
+      }
+    }
+  }
   return e.bytes();
+}
+
+std::size_t index_of(const std::vector<Digest256>& v, const Digest256& h) {
+  for (std::size_t i = 0; i < v.size(); ++i) {
+    if (v[i] == h) {
+      return i;
+    }
+  }
+  return v.size();
+}
+
+bool shares_input(const std::vector<Digest256>& a,
+                  const std::vector<Digest256>& b) {
+  for (const auto& x : a) {
+    for (const auto& y : b) {
+      if (x == y) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -152,6 +190,38 @@ Digest256 set_config_digest(ByteSpan payload) {
   return tier::codec::tagged_hash(kSetConfigDomain, payload);
 }
 
+std::vector<Byte> encode_settle_payload(std::uint64_t epoch,
+                                        const std::vector<Digest256>& txs) {
+  if (txs.empty() || txs.size() > kMaxSettleBatch) {
+    throw CodecError("multisig: settle batch must hold 1..kMaxSettleBatch txs");
+  }
+  Encoder e;
+  e.u64(epoch);
+  e.u16(static_cast<std::uint16_t>(txs.size()));
+  for (const auto& h : txs) {
+    put_fixed(e, ByteSpan(h.data(), h.size()));
+  }
+  return e.bytes();
+}
+
+Digest256 settle_digest(ByteSpan payload) {
+  return tier::codec::tagged_hash(kSettleDomain, payload);
+}
+
+std::vector<Byte> encode_settle(ByteSpan payload, std::uint16_t member_index,
+                                ByteSpan signature) {
+  return encode_request(kOpSettle, settle_digest(payload), member_index,
+                        signature, payload);
+}
+
+std::vector<Digest256> consumed_coins(const MultisigState& st) {
+  std::vector<Digest256> out;
+  for (const auto& s : st.spends) {
+    out.insert(out.end(), s.inputs.begin(), s.inputs.end());
+  }
+  return out;
+}
+
 std::vector<Byte> encode_set_config_approve(ByteSpan payload,
                                             std::uint16_t member_index,
                                             ByteSpan signature) {
@@ -193,11 +263,58 @@ std::optional<MultisigState> decode_state(ByteSpan state) {
       }
       st.pending.push_back(std::move(p));
     }
+    if (d.remaining() > 0) {
+      const std::size_t ns = d.count_u32(kMaxAuthorized);
+      if (ns == 0) {
+        return std::nullopt;  // the section is written only when non-empty
+      }
+      st.spends.reserve(ns);
+      for (std::size_t i = 0; i < ns; ++i) {
+        MultisigState::AuthorizedSpend s;
+        s.tx = d.fixed<kHashLen>();
+        const std::size_t ni = d.count_u8(tier::codec::kMaxTransferInputs);
+        s.inputs.reserve(ni);
+        for (std::size_t j = 0; j < ni; ++j) {
+          s.inputs.push_back(d.fixed<kHashLen>());
+        }
+        const std::size_t nset = d.count_u16(n);
+        s.settled_by.reserve(nset);
+        for (std::size_t j = 0; j < nset; ++j) {
+          const std::uint16_t idx = d.u16();
+          if (idx >= n) {
+            return std::nullopt;
+          }
+          s.settled_by.push_back(idx);
+        }
+        st.spends.push_back(std::move(s));
+      }
+    }
     d.expect_end();
     return st;
   } catch (const CodecError&) {
     return std::nullopt;
   }
+}
+
+std::optional<std::vector<Digest256>> spend_payload_inputs(
+    ByteSpan spend_payload) {
+  if (spend_payload.empty()) {
+    return std::nullopt;
+  }
+  const auto sp = decode_spend_payload(spend_payload);
+  if (!sp) {
+    return std::nullopt;
+  }
+  const auto body = tier::codec::decode_transfer_body(sp->body);
+  if (!body) {
+    return std::nullopt;
+  }
+  std::vector<Digest256> ids;
+  ids.reserve(body->inputs.size());
+  for (const auto& in : body->inputs) {
+    ids.push_back(in.coin_id);
+  }
+  return ids;
 }
 
 std::optional<Digest256> decode_authorize_spend(ByteSpan payload) {
@@ -297,7 +414,7 @@ tier::state::ApplyResult MultisigModule::apply(ByteSpan state,
     const std::vector<Byte> payload = dr.bytes_u16(kMaxPayload);
     dr.expect_end();
 
-    if (op != kOpSpend && op != kOpSetConfig) {
+    if (op != kOpSpend && op != kOpSetConfig && op != kOpSettle) {
       return r;  // unknown op
     }
 
@@ -309,6 +426,65 @@ tier::state::ApplyResult MultisigModule::apply(ByteSpan state,
 
     if (mi >= st.members.size()) {
       return r;  // unknown member index
+    }
+
+    // A settle report: this member says these authorized spends committed.
+    // Members at the threshold reporting a spend take it out of the state.
+    if (op == kOpSettle) {
+      if (settle_digest(ByteSpan(payload.data(), payload.size())) != digest) {
+        return r;
+      }
+      Decoder dp(ByteSpan(payload.data(), payload.size()));
+      const std::uint64_t epoch = dp.u64();
+      const std::size_t count = dp.count_u16(kMaxSettleBatch);
+      std::vector<Digest256> txs;
+      txs.reserve(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        txs.push_back(dp.fixed<kHashLen>());
+      }
+      dp.expect_end();
+      if (epoch != st.config_epoch || txs.empty()) {
+        return r;  // stale signer set, or nothing reported
+      }
+      if (!tier::crypto::ed25519_verify_strict(
+              st.members[mi], ByteSpan(digest.data(), digest.size()),
+              ByteSpan(sig.data(), sig.size()))) {
+        return r;
+      }
+      bool changed = false;
+      for (const auto& tx : txs) {
+        const std::size_t ai = index_of(st.authorized, tx);
+        if (ai == st.authorized.size()) {
+          continue;  // not (or no longer) authorized here
+        }
+        std::size_t si = st.spends.size();
+        for (std::size_t i = 0; i < st.spends.size(); ++i) {
+          if (st.spends[i].tx == tx) {
+            si = i;
+            break;
+          }
+        }
+        if (si == st.spends.size()) {  // authorized before spends were kept
+          st.spends.push_back(MultisigState::AuthorizedSpend{tx, {}, {}});
+        }
+        auto& by = st.spends[si].settled_by;
+        if (std::find(by.begin(), by.end(), mi) != by.end()) {
+          continue;  // already reported by this member
+        }
+        by.push_back(mi);
+        changed = true;
+        if (by.size() >= st.threshold) {
+          st.authorized.erase(st.authorized.begin() +
+                              static_cast<std::ptrdiff_t>(ai));
+          st.spends.erase(st.spends.begin() + static_cast<std::ptrdiff_t>(si));
+        }
+      }
+      if (!changed) {
+        return r;  // nothing new: a duplicate or stale report
+      }
+      r.ok = true;
+      r.state = encode_state(st);
+      return r;
     }
 
     // Op-specific preconditions and digest binding. A spend signs the tx_hash
@@ -336,6 +512,13 @@ tier::state::ApplyResult MultisigModule::apply(ByteSpan state,
         if (h == digest) {
           return r;  // already authorized: idempotent no-op / replay guard
         }
+      }
+      // A spend of a coin an authorized spend already consumes can never
+      // commit next to it; refuse it before it gathers approvals.
+      if (const auto ins = spend_payload_inputs(
+              ByteSpan(payload.data(), payload.size()));
+          ins && shares_input(*ins, consumed_coins(st))) {
+        return r;
       }
     } else {  // kOpSetConfig
       if (payload.size() > kMaxSetConfigPayload) {
@@ -391,6 +574,15 @@ tier::state::ApplyResult MultisigModule::apply(ByteSpan state,
         if (st.authorized.size() >= kMaxAuthorized) {
           return r;  // retention bound reached
         }
+        // With a known body: its inputs must still be free, become consumed,
+        // and every other open spend of any of them is dropped - only one
+        // spend of a coin is ever authorized.
+        const std::vector<Byte> body_payload = st.pending[pidx].payload;
+        const auto ins = spend_payload_inputs(
+            ByteSpan(body_payload.data(), body_payload.size()));
+        if (ins && shares_input(*ins, consumed_coins(st))) {
+          return r;
+        }
         tier::state::Output out;
         out.type = kOutputAuthorizeSpend;
         out.payload.assign(digest.begin(), digest.end());
@@ -398,6 +590,18 @@ tier::state::ApplyResult MultisigModule::apply(ByteSpan state,
         st.authorized.push_back(digest);
         st.pending.erase(st.pending.begin() +
                          static_cast<std::ptrdiff_t>(pidx));
+        st.spends.push_back(MultisigState::AuthorizedSpend{
+            digest, ins ? *ins : std::vector<Digest256>{}, {}});
+        if (ins) {
+          std::erase_if(st.pending, [&ins](const Proposal& p) {
+            if (p.op != kOpSpend) {
+              return false;
+            }
+            const auto other =
+                spend_payload_inputs(ByteSpan(p.payload.data(), p.payload.size()));
+            return other && shares_input(*other, *ins);
+          });
+        }
       } else {  // kOpSetConfig reached threshold: rotate the signer set.
         const SetConfig cfg = decode_set_config(
             ByteSpan(st.pending[pidx].payload.data(),
@@ -410,6 +614,11 @@ tier::state::ApplyResult MultisigModule::apply(ByteSpan state,
         // now-possibly-stale member indices; drop them all so nothing executes
         // against the new set with stale approvals. New proposals re-open fresh.
         st.pending.clear();
+        // Settle reports name members by index too: they restart under the
+        // new set (the spends stay authorized).
+        for (auto& s : st.spends) {
+          s.settled_by.clear();
+        }
       }
     }
 

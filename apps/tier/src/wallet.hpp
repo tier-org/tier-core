@@ -54,15 +54,26 @@ std::optional<Wallet> open_wallet(const std::string& db_path,
                                   const tier::crypto::Ed25519PublicKey& owner,
                                   std::string& err);
 
-// A spend ready to submit: the signed transfer and the coin it consumes.
+// A spend ready to submit: the signed transfer and the coins it consumes (in
+// input order).
 struct PlannedSpend {
   tier::ledger::Transfer transfer;
-  tier::cli::WalletCoin coin;
+  std::vector<tier::cli::WalletCoin> coins;
 };
 
-// Choose one spendable asset-0 coin covering amount + fee (smallest first) and
-// build the transfer paying `amount` to `to_owner`, change back to us. v0 has
-// single-input spends only. nullopt with `err` set.
+// Coin selection over `candidates` (free coins of one owner and asset, any
+// order) for `need`: the smallest single coin that covers it; else the fewest
+// largest coins (at most kMaxTransferInputs) that do, without coins the rest
+// already cover. Ordered by (amount, coin_id), so the same coins give the same
+// tx. nullopt with `err` naming why: not enough funds, or more coins needed
+// than one transfer takes (consolidate first).
+std::optional<std::vector<tier::cli::WalletCoin>> select_coins(
+    std::vector<tier::cli::WalletCoin> candidates, std::uint64_t need,
+    std::string& err);
+
+// Choose spendable asset-0 coins covering amount + fee (select_coins) and
+// build the transfer paying `amount` to `to_owner`, change back to us.
+// nullopt with `err` set.
 std::optional<PlannedSpend> plan_payment(const Wallet& w,
                                          const tier::crypto::NodeIdentity& id,
                                          const tier::crypto::Digest256& to_owner,
@@ -83,7 +94,14 @@ std::optional<PlannedSpend> plan_payment_to(const Wallet& w,
 std::optional<tier::ledger::CommitMessage> verify_parcel(
     const tier::ledger::GenesisFile& genesis, tier::crypto::ByteSpan parcel);
 
-// Our own spend committed: mark the input spent and record our change outputs
+// Merge up to kMaxTransferInputs of our smallest spendable asset-0 coins into
+// one (a payment to ourselves, `fee` off the total). nullopt with `err` if
+// there are fewer than two.
+std::optional<PlannedSpend> plan_consolidation(const Wallet& w,
+                                               const tier::crypto::NodeIdentity& id,
+                                               std::uint64_t fee, std::string& err);
+
+// Our own spend committed: mark the inputs spent and record our change outputs
 // with the parcel as their proof.
 void apply_own_spend(Wallet& w, const PlannedSpend& spend,
                      const std::vector<std::uint8_t>& parcel);
@@ -112,8 +130,9 @@ std::optional<tier::ledger::GenesisModule> genesis_multisig(
 // the genesis one, registered as "foundation" on open); their coins are stored
 // with owner_id = hex(MDA).
 
-// Choose one free asset-0 coin of multisig `mda` covering amount + fee (coins
-// in `busy` - inputs of open proposals - are skipped) and build the keyless
+// Choose free asset-0 coins of multisig `mda` covering amount + fee
+// (select_coins; coins in `busy` - inputs of open proposals, authorized and
+// unconfirmed spends - are skipped) and build the keyless
 // spend paying `recipient`, change back to the multisig.
 std::optional<PlannedSpend> plan_multisig_spend(
     const Wallet& w, const tier::crypto::Digest256& mda,
@@ -144,6 +163,13 @@ std::optional<std::vector<std::uint8_t>> multisig_approve_frame(
     const tier::crypto::NodeIdentity& signer,
     const tier::crypto::Digest256& tx_hash, std::string& err,
     const std::vector<std::uint8_t>& body = {});
+
+// A settle report by `signer`: authorized spends `txs` (1..kMaxSettleBatch)
+// committed on the ledger, at config epoch `epoch`, as a ready shard frame.
+std::optional<std::vector<std::uint8_t>> multisig_settle_frame(
+    const std::vector<tier::crypto::Ed25519PublicKey>& members,
+    const tier::crypto::NodeIdentity& signer, std::uint64_t epoch,
+    const std::vector<tier::crypto::Digest256>& txs, std::string& err);
 
 // An approval of an already proposed set-config `payload` (as the state holds
 // it).

@@ -396,6 +396,11 @@ void test_handler_conflict() {
                                             c.version.network_id,
                                             c.ids[0].signer(), c.version);
   check(!v2.vote.has_value(), "conflicting spend of the same coin refused");
+  check(v2.refusal == tier::ledger::VoteRefusal::conflict,
+        "refusal says conflict");
+  check(v2.conflict_tx == tier::ledger::transfer_hash(to_bob),
+        "refusal names the tx holding the coin");
+  check(v1.refusal == tier::ledger::VoteRefusal::none, "a vote is no refusal");
 
   // A transfer that does not validate (bad witness) yields no vote.
   auto broken = spend_parent(c, pc, alice, bob, 1000);
@@ -405,6 +410,7 @@ void test_handler_conflict() {
                                             c.version.network_id,
                                             c.ids[0].signer(), c.version);
   check(!v3.vote.has_value(), "invalid transfer yields no vote");
+  check(v3.refusal == tier::ledger::VoteRefusal::invalid, "refusal says invalid");
   check(fresh.lock_state(tier::ledger::transfer_input_ids(broken)[0]).kind ==
             tier::ledger::CoinLock::free,
         "invalid transfer does not lock the coin");

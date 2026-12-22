@@ -14,6 +14,9 @@
 #      ingests it; alice keeps the change.
 #   5. bob pays carol from the coin he received (MULTI-HOP); carol ingests it,
 #      bob keeps the change.
+#   6. alice pays bob again; bob pays carol more than either of his two coins
+#      holds - one transfer with TWO INPUTS, committed by the committee.
+#   7. carol, now holding two coins, merges them (`tier wallet consolidate`).
 #
 # Every identity is shown and addressed by its tier address (bech32m of the
 # pubkey); `msg send`, `wallet pay` and the "from" lines all use it.
@@ -62,6 +65,8 @@ all_vals="val1 val2 val3 val4"
 coin=1000000        # each genesis coin of the payer
 pay1=400000         # alice -> bob
 pay2=150000         # bob -> carol
+pay3=300000         # alice -> bob again
+pay4=500000         # bob -> carol from both of bob's coins (250000 + 300000)
 
 echo "== staging committed genesis + committee/payer keys =="
 rm -rf "$work"; mkdir -p "$work"
@@ -130,6 +135,10 @@ wallet_balance() {  # $1 = service, $2 = label -> asset-0 spendable (0 if none)
   echo "${v:-0}"
 }
 
+spendable_coins() {  # $1 = service, $2 = label -> number of spendable coins
+  t "$1" wallet list "$2" 2>/dev/null | grep -c ' spendable$' || true
+}
+
 # Pull payments for a wallet until its balance reaches `want`.
 receive_until() {  # $1 svc, $2 label, $3 want
   local deadline got
@@ -150,7 +159,7 @@ pay() {  # $1 svc, $2 label, $3 to-pubkey, $4 amount
     printf '%s\n' "$out"; return 1
   fi
   printf '%s\n' "$out"
-  if printf '%s\n' "$out" | grep -q "parcel pending"; then
+  if printf '%s\n' "$out" | grep -q "run \`tier wallet resend\` for the rest"; then
     echo "  parcel pending at pay time; resending"
     retry_until "^resent " "$delivery_timeout" "$1" wallet resend "$2" || return 1
   fi
@@ -304,9 +313,60 @@ else
 fi
 
 echo
+echo "== 6. a two-input payment: bob pays carol from both of his coins =="
+if pay alice alice "$bob_wpk" "$pay3"; then
+  ok "alice paid bob again"
+else
+  bad "alice's second payment failed"
+fi
+want_bob=$((pay1 - pay2 + pay3))
+if receive_until bob bob "$want_bob"; then
+  ok "bob holds two coins ($((pay1 - pay2)) + $pay3)"
+else
+  bad "bob did not receive the second payment"
+fi
+if out="$(pay bob bob "$carol_wpk" "$pay4")"; then
+  printf '%s\n' "$out"
+  ok "bob committed a payment of $pay4 from two coins"
+else
+  printf '%s\n' "$out"
+  bad "bob's two-input payment failed"
+fi
+want_carol=$((pay2 + pay4))
+if receive_until carol carol "$want_carol"; then
+  ok "carol received $pay4 (balance $want_carol)"
+else
+  bad "carol did not receive the two-input payment"
+fi
+want_bob=$((want_bob - pay4))
+got_bob="$(wallet_balance bob bob)"
+if [ "$got_bob" = "$want_bob" ] && [ "$(spendable_coins bob bob)" = 1 ]; then
+  ok "bob: both coins spent, one change coin of $want_bob"
+else
+  bad "bob after the two-input payment: balance $got_bob (want $want_bob), $(spendable_coins bob bob) coin(s) (want 1)"
+fi
+
+echo
+echo "== 7. carol merges her two coins into one =="
+if [ "$(spendable_coins carol carol)" != 2 ]; then
+  bad "carol should hold two coins before the merge (has $(spendable_coins carol carol))"
+fi
+if t carol wallet consolidate carol; then
+  ok "carol's merge committed"
+else
+  bad "carol's merge failed"
+fi
+got_carol="$(wallet_balance carol carol)"
+if [ "$got_carol" = "$want_carol" ] && [ "$(spendable_coins carol carol)" = 1 ]; then
+  ok "carol holds one coin of $want_carol"
+else
+  bad "carol after the merge: balance $got_carol (want $want_carol), $(spendable_coins carol carol) coin(s) (want 1)"
+fi
+
+echo
 if [ "$failures" -eq 0 ]; then
   echo "clients e2e OK: messages (offline + live), receipts and payments"
-  echo "(genesis + multi-hop) all crossed nodes"
+  echo "(genesis, multi-hop, two-input, merge) all crossed nodes"
   exit 0
 fi
 echo "clients e2e FAILED: $failures check(s) failed"

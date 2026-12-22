@@ -1,9 +1,11 @@
 #include "wallet.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <string>
 #include <utility>
 
 #include "session.hpp"
@@ -35,6 +37,66 @@ tier::cli::WalletCoin owned_coin(const Wallet& w,
   c.proof = parcel;
   c.status = 0;
   return c;
+}
+
+// The ledger's view of a stored coin owned by `owner`: its genesis index, or
+// its parent transaction and certificate from the stored proof.
+std::optional<tier::ledger::SpendCoin> spend_coin_of(const tier::cli::WalletCoin& c,
+                                                     const tier::ledger::Owner& owner,
+                                                     std::string& err) {
+  if (c.source == 0) {
+    if (!c.genesis_index) {
+      err = "stored genesis coin " + c.coin_id + " has no index";
+      return std::nullopt;
+    }
+    tier::ledger::SpendCoin s;
+    s.coin = tier::codec::Output{owner, c.asset_id, c.amount};
+    s.genesis_index = *c.genesis_index;
+    return s;
+  }
+  const auto parent = tier::ledger::decode_transfer_commit(
+      tier::crypto::ByteSpan(c.proof.data(), c.proof.size()));
+  auto s = parent && c.output_index
+               ? tier::ledger::tx_spend_coin(parent->transfer.body,
+                                             parent->cert, *c.output_index)
+               : std::nullopt;
+  if (!s) {
+    err = "stored proof of coin " + c.coin_id + " is corrupt";
+    return std::nullopt;
+  }
+  return s;
+}
+
+// Build the spend of `coins` (owned by `owner`; signed by `id`, or keyless
+// for a module) paying `recipient`.
+std::optional<PlannedSpend> build_planned(const Wallet& w,
+                                          const tier::crypto::NodeIdentity* id,
+                                          const tier::ledger::Owner& owner,
+                                          std::vector<tier::cli::WalletCoin> coins,
+                                          const tier::ledger::Owner& recipient,
+                                          std::uint64_t amount, std::uint64_t fee,
+                                          std::string& err) {
+  std::vector<tier::ledger::SpendCoin> in;
+  in.reserve(coins.size());
+  for (const auto& c : coins) {
+    auto s = spend_coin_of(c, owner, err);
+    if (!s) {
+      return std::nullopt;
+    }
+    in.push_back(std::move(*s));
+  }
+  auto transfer = tier::ledger::build_spend(
+      w.genesis.committee, id != nullptr ? &id->signer() : nullptr, in, recipient,
+      amount, fee);
+  if (!transfer) {
+    err = "cannot build the transfer from the chosen coins";
+    return std::nullopt;
+  }
+  return PlannedSpend{std::move(*transfer), std::move(coins)};
+}
+
+bool coin_less(const tier::cli::WalletCoin& a, const tier::cli::WalletCoin& b) {
+  return a.amount != b.amount ? a.amount < b.amount : a.coin_id < b.coin_id;
 }
 
 // Every multisig instance the wallet tracks, as (MDA, hex).
@@ -159,6 +221,49 @@ std::optional<PlannedSpend> plan_payment(const Wallet& w,
                          err);
 }
 
+std::optional<std::vector<tier::cli::WalletCoin>> select_coins(
+    std::vector<tier::cli::WalletCoin> candidates, std::uint64_t need,
+    std::string& err) {
+  std::sort(candidates.begin(), candidates.end(), coin_less);
+  for (const auto& c : candidates) {
+    if (c.amount >= need) {
+      return std::vector<tier::cli::WalletCoin>{c};  // smallest that covers
+    }
+  }
+  // Largest first until covered.
+  std::vector<tier::cli::WalletCoin> picked;
+  std::uint64_t sum = 0;
+  std::uint64_t total = 0;
+  for (const auto& c : candidates) {
+    total = c.amount > UINT64_MAX - total ? UINT64_MAX : total + c.amount;
+  }
+  for (auto it = candidates.rbegin();
+       it != candidates.rend() && sum < need &&
+       picked.size() < tier::codec::kMaxTransferInputs;
+       ++it) {
+    picked.push_back(*it);
+    sum = it->amount > UINT64_MAX - sum ? UINT64_MAX : sum + it->amount;
+  }
+  if (sum < need) {
+    if (total < need) {
+      err = "not enough funds: " + std::to_string(total) +
+            " spendable (asset 0), " + std::to_string(need) + " needed";
+    } else {
+      err = "paying " + std::to_string(need) + " takes more than " +
+            std::to_string(tier::codec::kMaxTransferInputs) +
+            " coins; merge small coins first (`tier wallet consolidate`)";
+    }
+    return std::nullopt;
+  }
+  // Drop the smallest picked coins the others already cover.
+  std::sort(picked.begin(), picked.end(), coin_less);
+  while (picked.size() > 1 && sum - picked.front().amount >= need) {
+    sum -= picked.front().amount;
+    picked.erase(picked.begin());
+  }
+  return picked;
+}
+
 std::optional<PlannedSpend> plan_payment_to(const Wallet& w,
                                             const tier::crypto::NodeIdentity& id,
                                             const tier::ledger::Owner& recipient,
@@ -176,46 +281,51 @@ std::optional<PlannedSpend> plan_payment_to(const Wallet& w,
     err = "amount + fee overflows";
     return std::nullopt;
   }
-  const std::uint64_t need = amount + fee;
-  std::optional<tier::cli::WalletCoin> chosen;
-  for (const auto& c : w.store.spendable(w.owner_hex)) {
-    if (c.asset_id == 0 && c.amount >= need) {
-      chosen = c;
-      break;
+  std::vector<tier::cli::WalletCoin> free;
+  for (auto& c : w.store.spendable(w.owner_hex)) {
+    if (c.asset_id == 0) {
+      free.push_back(std::move(c));
     }
   }
-  if (!chosen) {
-    err = "no single spendable coin covers " + std::to_string(need) +
-          " (asset 0); multi-input spends are not in v0";
+  auto coins = select_coins(std::move(free), amount + fee, err);
+  if (!coins) {
     return std::nullopt;
   }
-  std::optional<tier::ledger::Transfer> transfer;
-  if (chosen->source == 0) {
-    if (!chosen->genesis_index) {
-      err = "stored genesis coin has no index";
-      return std::nullopt;
-    }
-    const tier::codec::Output coin{tier::ledger::Owner{1, w.owner_id},
-                                   chosen->asset_id, chosen->amount};
-    transfer = tier::ledger::build_genesis_spend(
-        w.genesis.committee, id.signer(), *chosen->genesis_index, coin,
-        recipient, amount, fee);
-  } else {
-    const auto parent = tier::ledger::decode_transfer_commit(
-        tier::crypto::ByteSpan(chosen->proof.data(), chosen->proof.size()));
-    if (!parent || !chosen->output_index) {
-      err = "stored coin proof is corrupt";
-      return std::nullopt;
-    }
-    transfer = tier::ledger::build_tx_spend(
-        w.genesis.committee, id.signer(), parent->transfer.body, parent->cert,
-        *chosen->output_index, recipient, amount, fee);
-  }
-  if (!transfer) {
-    err = "cannot build transfer";
+  return build_planned(w, &id, tier::ledger::Owner{1, w.owner_id},
+                       std::move(*coins), recipient, amount, fee, err);
+}
+
+std::optional<PlannedSpend> plan_consolidation(const Wallet& w,
+                                               const tier::crypto::NodeIdentity& id,
+                                               std::uint64_t fee, std::string& err) {
+  if (owner_id_of(id.public_key()) != w.owner_id) {
+    err = "identity does not own this wallet view";
     return std::nullopt;
   }
-  return PlannedSpend{std::move(*transfer), std::move(*chosen)};
+  std::vector<tier::cli::WalletCoin> coins;
+  for (auto& c : w.store.spendable(w.owner_hex)) {  // smallest first
+    if (c.asset_id == 0 && coins.size() < tier::codec::kMaxTransferInputs) {
+      coins.push_back(std::move(c));
+    }
+  }
+  if (coins.size() < 2) {
+    err = "nothing to merge: fewer than two spendable coins";
+    return std::nullopt;
+  }
+  std::uint64_t sum = 0;
+  for (const auto& c : coins) {
+    if (c.amount > UINT64_MAX - sum) {
+      err = "coin amounts overflow";
+      return std::nullopt;
+    }
+    sum += c.amount;
+  }
+  if (fee >= sum) {
+    err = "the fee takes the whole amount";
+    return std::nullopt;
+  }
+  const tier::ledger::Owner self{1, w.owner_id};
+  return build_planned(w, &id, self, std::move(coins), self, sum - fee, fee, err);
 }
 
 std::optional<tier::ledger::CommitMessage> verify_parcel(
@@ -238,7 +348,10 @@ std::optional<tier::ledger::CommitMessage> verify_parcel(
 void apply_own_spend(Wallet& w, const PlannedSpend& spend,
                      const std::vector<std::uint8_t>& parcel) {
   const auto tx_hash = tier::ledger::transfer_hash(spend.transfer);
-  w.store.mark_spent(spend.coin.coin_id, hex_of(tx_hash));
+  for (const auto& c : spend.coins) {
+    w.store.mark_spent(c.coin_id, hex_of(tx_hash));
+  }
+  w.store.drop_pending(hex_of(tx_hash));
   for (const auto& owned :
        tier::ledger::scan_owned_outputs(spend.transfer.body, w.owner_id)) {
     w.store.add_coin(owned_coin(w, owned, parcel));
@@ -291,13 +404,21 @@ std::vector<tier::cli::WalletCoin> ingest_parcel(
   }
   // Coins of ours this transfer consumed (a multisig spend another member
   // submitted, or our own spend from another device) are spent now.
+  // A coin in one of our pending spends is spent now too: in that spend (it
+  // committed), or in another one (that pending spend can never commit; its
+  // other coins are free again).
   const std::string tx_hex = hex_of(tx_hash);
   for (const auto& in : body.inputs) {
     const auto c = w.store.coin(hex_of(in.coin_id));
-    if (c && c->status == 0) {
-      w.store.mark_spent(c->coin_id, tx_hex);
+    if (!c || c->status == 2) {
+      continue;
     }
+    if (c->status == 1 && c->spent_tx != tx_hex) {
+      (void)w.store.abandon_pending(c->spent_tx);
+    }
+    w.store.mark_spent(c->coin_id, tx_hex);
   }
+  w.store.drop_pending(tx_hex);
   return added;
 }
 
@@ -313,51 +434,22 @@ std::optional<PlannedSpend> plan_multisig_spend(
     err = "amount + fee overflows";
     return std::nullopt;
   }
-  const std::uint64_t need = amount + fee;
-  std::optional<tier::cli::WalletCoin> chosen;
-  std::uint64_t total = 0;
-  for (const auto& c : w.store.spendable(hex_of(mda))) {
-    if (c.asset_id != 0 || busy.count(c.coin_id) != 0) {
-      continue;
-    }
-    total += c.amount;
-    if (!chosen && c.amount >= need) {
-      chosen = c;
+  std::vector<tier::cli::WalletCoin> free;
+  for (auto& c : w.store.spendable(hex_of(mda))) {
+    if (c.asset_id == 0 && busy.count(c.coin_id) == 0) {
+      free.push_back(std::move(c));
     }
   }
-  if (!chosen) {
-    err = "no single free coin of the multisig covers " + std::to_string(need) +
-          " (asset 0; this wallet knows " + std::to_string(total) +
-          " free; coins of open proposals are skipped)";
+  auto coins = select_coins(std::move(free), amount + fee, err);
+  if (!coins) {
+    err = "multisig: " + err +
+          " (free coins this wallet knows; coins of open proposals and "
+          "authorized or unconfirmed spends are skipped)";
     return std::nullopt;
   }
-  const tier::codec::Output coin{
-      tier::ledger::Owner{tier::codec::kOwnerKindModule, mda}, chosen->asset_id,
-      chosen->amount};
-  std::optional<tier::ledger::Transfer> transfer;
-  if (chosen->source == 0) {
-    if (!chosen->genesis_index) {
-      err = "stored genesis coin has no index";
-      return std::nullopt;
-    }
-    transfer = tier::ledger::build_genesis_module_spend(
-        w.genesis.committee, *chosen->genesis_index, coin, recipient, amount, fee);
-  } else {
-    const auto parent = tier::ledger::decode_transfer_commit(
-        tier::crypto::ByteSpan(chosen->proof.data(), chosen->proof.size()));
-    if (!parent || !chosen->output_index) {
-      err = "stored coin proof is corrupt";
-      return std::nullopt;
-    }
-    transfer = tier::ledger::build_tx_module_spend(
-        w.genesis.committee, parent->transfer.body, parent->cert,
-        *chosen->output_index, recipient, amount, fee);
-  }
-  if (!transfer) {
-    err = "cannot build the spend";
-    return std::nullopt;
-  }
-  return PlannedSpend{std::move(*transfer), std::move(*chosen)};
+  return build_planned(w, nullptr,
+                       tier::ledger::Owner{tier::codec::kOwnerKindModule, mda},
+                       std::move(*coins), recipient, amount, fee, err);
 }
 
 std::optional<tier::ledger::Transfer> module_transfer_from_body(
@@ -474,6 +566,29 @@ std::optional<std::vector<std::uint8_t>> multisig_approve_frame(
   return shard_submit_frame(tier::modules::multisig::encode_spend_approve_with_body(
       tx_hash, *idx, tier::crypto::ByteSpan(sig.data(), sig.size()),
       tier::crypto::ByteSpan(body.data(), body.size())));
+}
+
+std::optional<std::vector<std::uint8_t>> multisig_settle_frame(
+    const std::vector<tier::crypto::Ed25519PublicKey>& members,
+    const tier::crypto::NodeIdentity& signer, std::uint64_t epoch,
+    const std::vector<tier::crypto::Digest256>& txs, std::string& err) {
+  namespace ms = tier::modules::multisig;
+  if (txs.empty() || txs.size() > ms::kMaxSettleBatch) {
+    err = "settle batch must hold 1.." + std::to_string(ms::kMaxSettleBatch) +
+          " spends";
+    return std::nullopt;
+  }
+  const auto idx = member_index(members, signer, err);
+  if (!idx) {
+    return std::nullopt;
+  }
+  const auto payload = ms::encode_settle_payload(epoch, txs);
+  const tier::crypto::ByteSpan p(payload.data(), payload.size());
+  const auto digest = ms::settle_digest(p);
+  const auto sig =
+      signer.signer().sign(tier::crypto::ByteSpan(digest.data(), digest.size()));
+  return shard_submit_frame(
+      ms::encode_settle(p, *idx, tier::crypto::ByteSpan(sig.data(), sig.size())));
 }
 
 std::optional<std::vector<std::uint8_t>> multisig_set_config_payload_frame(

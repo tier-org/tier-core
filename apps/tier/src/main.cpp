@@ -75,6 +75,14 @@ int usage() {
       "  wallet receive <label> [--follow] [--wait <seconds>]\n"
       "                             take in payments addressed to this identity\n"
       "  wallet resend <label>      re-deliver parcels that did not reach tierd\n"
+      "  wallet consolidate <label> [--fee <n>]\n"
+      "                             merge up to 16 smallest coins into one\n"
+      "  wallet retry <label>       send unconfirmed spends again (each exactly as\n"
+      "                             it was: a spend that missed quorum keeps its\n"
+      "                             coins reserved until it commits)\n"
+      "  wallet abandon <label> <tx-hash> [--yes]\n"
+      "                             give up an unconfirmed spend, free its coins\n"
+      "                             (unsafe if any validator voted for it)\n"
       "  wallet multisig create <label> --threshold <n> --member <label|address>...\n"
       "                             define a multisig (offline; no genesis needed)\n"
       "                             and print its genesis modules[] entry\n"
@@ -83,6 +91,8 @@ int usage() {
       "  wallet multisig ls         multisigs this wallet tracks, with addresses\n"
       "  wallet multisig show <multisig>\n"
       "                             live signers, threshold, open proposals, balance\n"
+      "  wallet multisig balance <multisig> [--coins]\n"
+      "                             what it holds, as this wallet has seen it\n"
       "  wallet multisig send <signer> <multisig> <address> <amount> [--fee <n>]\n"
       "                             propose a spend (a coin is picked), approve it;\n"
       "                             it is submitted once enough signers approved\n"
@@ -92,6 +102,10 @@ int usage() {
       "  wallet multisig submit <signer> <multisig> <tx-hash>\n"
       "                             submit an authorized spend (if the auto submit\n"
       "                             did not get through)\n"
+      "  wallet multisig settle <signer> <multisig>\n"
+      "                             report committed spends to the shard so it\n"
+      "                             drops them (multisig commands and `receive`\n"
+      "                             do this on their own)\n"
       "  wallet multisig set-config <signer> <multisig> --threshold <n>\n"
       "                    --member <label|address>...\n"
       "                             propose a new signer set (address unchanged)\n"
@@ -542,6 +556,140 @@ bool deliver_parcel(Session& session, const tier::crypto::Ed25519PublicKey& to,
          Session::SendStatus::sent;
 }
 
+// Hand a committed parcel to each distinct key in `to` (except `self`),
+// queueing it in the wallet DB so `tier wallet resend` can retry.
+struct Delivery {
+  std::size_t sent = 0;    // handed to tierd
+  std::size_t wanted = 0;  // distinct keys other than self
+};
+Delivery deliver_to_all(Session& session, tier::client::Wallet& w,
+                        const std::vector<tier::crypto::Ed25519PublicKey>& to,
+                        const tier::crypto::Ed25519PublicKey& self,
+                        const std::vector<std::uint8_t>& parcel) {
+  Delivery d;
+  std::set<tier::crypto::Ed25519PublicKey> done;
+  for (const auto& k : to) {
+    if (k == self || !done.insert(k).second) {
+      continue;
+    }
+    ++d.wanted;
+    const auto msg_id = tier::client::new_msg_id();
+    tier::cli::OutgoingParcel op;
+    op.msg_id = tier::client::to_hex(msg_id);
+    op.to_user = hex(k);
+    op.parcel = parcel;
+    op.ts = static_cast<std::int64_t>(std::time(nullptr));
+    w.store.add_outgoing(op);
+    if (deliver_parcel(session, k, msg_id, parcel)) {
+      w.store.mark_delivered(op.msg_id);
+      ++d.sent;
+    }
+  }
+  return d;
+}
+
+// ---- Our own spends: kept until they commit ----
+//
+// A spend that missed quorum may still hold locks on some validators, and a
+// DIFFERENT spend of the same coin could then split the committee and freeze
+// the coin for good (payments-v0-design.md 6.4). So a spend is recorded as
+// pending - its coins reserved - BEFORE it is sent, and only that same
+// transfer is ever sent again, until it commits.
+
+// Send pending spend `p` (again). On commit: take the parcel in (our coins
+// spent, change recorded, the pending entry dropped) and hand it to its
+// recipients. nullopt if it did not commit; it stays pending.
+std::optional<std::vector<std::uint8_t>> send_pending(
+    Session& session, tier::client::Wallet& w, const tier::cli::PendingSpend& p,
+    const tier::crypto::Ed25519PublicKey& self, const std::string& retry_hint) {
+  const auto t = tier::ledger::decode_transfer_submit(
+      tier::crypto::ByteSpan(p.transfer.data(), p.transfer.size()));
+  if (!t) {
+    std::fprintf(stderr,
+                 "tier: unconfirmed spend %s is unreadable; `tier wallet "
+                 "abandon` it\n",
+                 p.tx_hash.c_str());
+    return std::nullopt;
+  }
+  const auto tx_hash = tier::ledger::transfer_hash(*t);
+  const auto outcome = session.submit_transfer(p.transfer);
+  if (!outcome || !outcome->ok) {
+    const std::string why =
+        outcome ? std::string(outcome->detail.begin(), outcome->detail.end())
+                : std::string("tierd did not answer the submit");
+    std::fprintf(stderr,
+                 "tier: not committed: %s\n"
+                 "  spend %s is kept and its coins stay reserved; send the same\n"
+                 "  one again with `%s` (a different spend of these coins could\n"
+                 "  freeze them)\n",
+                 why.c_str(), p.tx_hash.c_str(), retry_hint.c_str());
+    return std::nullopt;
+  }
+  const auto commit = tier::client::verify_parcel(
+      w.genesis,
+      tier::crypto::ByteSpan(outcome->detail.data(), outcome->detail.size()));
+  if (!commit || tier::ledger::transfer_hash(commit->transfer) != tx_hash) {
+    std::fputs("tier: tierd returned a commit that does not verify for this "
+               "transfer; the spend stays pending\n",
+               stderr);
+    return std::nullopt;
+  }
+  (void)tier::client::ingest_parcel(w, outcome->detail);
+  w.store.drop_pending(p.tx_hash);
+  std::vector<tier::crypto::Ed25519PublicKey> to;
+  for (const auto& r : p.recipients) {
+    if (const auto k = tier::client::parse_pubkey_hex(r)) {
+      to.push_back(*k);
+    }
+  }
+  const Delivery d = deliver_to_all(session, w, to, self, outcome->detail);
+  std::printf("committed tx %s\n  parcel handed to tierd for %zu of %zu "
+              "recipient(s)%s\n",
+              tier::client::to_hex(tx_hash).c_str(), d.sent, d.wanted,
+              d.sent < d.wanted ? "; run `tier wallet resend` for the rest" : "");
+  return outcome->detail;
+}
+
+// Record spend `t` of coins owned by `owner_hex` (our key's owner id, or a
+// multisig's MDA) as pending, its coins reserved, then send it.
+std::optional<std::vector<std::uint8_t>> submit_new_spend(
+    Session& session, tier::client::Wallet& w, const tier::ledger::Transfer& t,
+    const std::string& owner_hex,
+    const std::vector<tier::crypto::Ed25519PublicKey>& recipients,
+    const tier::crypto::Ed25519PublicKey& self, const std::string& retry_hint) {
+  tier::cli::PendingSpend p;
+  p.tx_hash = tier::client::to_hex(tier::ledger::transfer_hash(t));
+  p.owner_id = owner_hex;
+  p.transfer = tier::ledger::encode_transfer_submit(t);
+  for (const auto& r : recipients) {
+    p.recipients.push_back(hex(r));
+  }
+  p.ts = static_cast<std::int64_t>(std::time(nullptr));
+  std::vector<std::string> coin_ids;
+  coin_ids.reserve(t.body.inputs.size());
+  for (const auto& in : t.body.inputs) {
+    coin_ids.push_back(tier::client::to_hex(in.coin_id));
+  }
+  if (!w.store.reserve_spend(p, coin_ids)) {
+    std::fputs("tier: a coin of this spend is already spent or in another "
+               "unconfirmed spend (`tier wallet balance` lists them)\n",
+               stderr);
+    return std::nullopt;
+  }
+  return send_pending(session, w, p, self, retry_hint);
+}
+
+// Before a new spend: send our unconfirmed ones again (each only as itself).
+void resend_pending_spends(Session& session, tier::client::Wallet& w,
+                           const std::string& owner_hex,
+                           const tier::crypto::Ed25519PublicKey& self,
+                           const std::string& retry_hint) {
+  for (const auto& p : w.store.pending_spends(owner_hex)) {
+    std::printf("sending unconfirmed spend %s again\n", p.tx_hash.c_str());
+    (void)send_pending(session, w, p, self, retry_hint);
+  }
+}
+
 int cmd_wallet_view(const Keyring& ring, const std::vector<std::string>& args) {
   // wallet balance|list <label>
   if (args.size() != 3) {
@@ -563,16 +711,33 @@ int cmd_wallet_view(const Keyring& ring, const std::vector<std::string>& args) {
       std::printf("asset %u: %llu\n", asset,
                   static_cast<unsigned long long>(total));
     }
+    const auto pending = w->store.pending_spends(w->owner_hex);
+    if (!pending.empty()) {
+      std::uint64_t held = 0;
+      for (const auto& c : w->store.coins()) {
+        if (c.owner_id == w->owner_hex && c.status == 1 && c.asset_id == 0) {
+          held += c.amount;
+        }
+      }
+      std::printf("in %zu unconfirmed spend(s): %llu (asset 0); `tier wallet "
+                  "retry %s` sends them again\n",
+                  pending.size(), static_cast<unsigned long long>(held),
+                  args[2].c_str());
+    }
     return 0;
   }
   for (const auto& c : w->store.coins()) {
     if (c.owner_id != w->owner_hex) {
       continue;
     }
+    const std::string state =
+        c.status == 0   ? std::string("spendable")
+        : c.status == 1 ? "in unconfirmed spend " + c.spent_tx.substr(0, 16)
+        : c.status == 2 ? std::string("spent")
+                        : std::string("?");
     std::printf("%s  asset=%u amount=%llu %s %s\n", c.coin_id.c_str(),
                 c.asset_id, static_cast<unsigned long long>(c.amount),
-                c.source == 0 ? "genesis" : "tx",
-                c.status == 0 ? "spendable" : (c.status == 2 ? "spent" : "?"));
+                c.source == 0 ? "genesis" : "tx", state.c_str());
   }
   return 0;
 }
@@ -611,6 +776,8 @@ int pay_to_multisig(const Keyring& ring, const std::string& label,
                  tier::client::module_address_of(mda).c_str(), why.c_str());
     return 1;
   }
+  const std::string retry_hint = "tier wallet retry " + label;
+  resend_pending_spends(*session, *w, w->owner_hex, id->public_key(), retry_hint);
   std::string err;
   const auto spend = tier::client::plan_payment_to(
       *w, *id, tier::ledger::Owner{tier::codec::kOwnerKindModule, mda}, amount,
@@ -619,49 +786,13 @@ int pay_to_multisig(const Keyring& ring, const std::string& label,
     std::fprintf(stderr, "tier: %s\n", err.c_str());
     return 1;
   }
-  const auto outcome = session->submit_transfer(
-      tier::ledger::encode_transfer_submit(spend->transfer));
-  if (!outcome) {
-    std::fputs("tier: tierd did not answer the submit\n", stderr);
+  if (!submit_new_spend(*session, *w, spend->transfer, w->owner_hex, st->members,
+                        id->public_key(), retry_hint)) {
     return 1;
   }
-  if (!outcome->ok) {
-    const std::string why(outcome->detail.begin(), outcome->detail.end());
-    std::fprintf(stderr, "tier: not committed: %s\n", why.c_str());
-    return 1;
-  }
-  const auto commit = tier::client::verify_parcel(
-      w->genesis,
-      tier::crypto::ByteSpan(outcome->detail.data(), outcome->detail.size()));
-  const auto tx_hash = tier::ledger::transfer_hash(spend->transfer);
-  if (!commit || tier::ledger::transfer_hash(commit->transfer) != tx_hash) {
-    std::fputs("tier: tierd returned a commit that does not verify for this "
-               "transfer; the coin is left unspent locally\n",
-               stderr);
-    return 1;
-  }
-  tier::client::apply_own_spend(*w, *spend, outcome->detail);
-  (void)tier::client::ingest_parcel(*w, outcome->detail);  // if we track it
-  std::size_t sent = 0;
-  for (const auto& m : st->members) {
-    const auto msg_id = tier::client::new_msg_id();
-    tier::cli::OutgoingParcel op;
-    op.msg_id = tier::client::to_hex(msg_id);
-    op.to_user = hex(m);
-    op.parcel = outcome->detail;
-    op.ts = static_cast<std::int64_t>(std::time(nullptr));
-    w->store.add_outgoing(op);
-    if (deliver_parcel(*session, m, msg_id, outcome->detail)) {
-      w->store.mark_delivered(op.msg_id);
-      ++sent;
-    }
-  }
-  std::printf("committed tx %s\n  paid %llu into multisig %s\n  parcel handed "
-              "to tierd for %zu of %zu signer(s)\n",
-              tier::client::to_hex(tx_hash).c_str(),
+  std::printf("  paid %llu into multisig %s\n",
               static_cast<unsigned long long>(amount),
-              tier::client::module_address_of(mda).c_str(), sent,
-              st->members.size());
+              tier::client::module_address_of(mda).c_str());
   return 0;
 }
 
@@ -697,6 +828,12 @@ int cmd_wallet_pay(const Keyring& ring, const std::vector<std::string>& args) {
   if (!id) {
     return 1;
   }
+  auto session = open_session(*id);
+  if (!session) {
+    return 1;
+  }
+  const std::string retry_hint = "tier wallet retry " + args[2];
+  resend_pending_spends(*session, *w, w->owner_hex, id->public_key(), retry_hint);
   std::string err;
   const auto spend = tier::client::plan_payment(
       *w, *id, tier::client::owner_id_of(to->key), *amount, fee, err);
@@ -704,52 +841,56 @@ int cmd_wallet_pay(const Keyring& ring, const std::vector<std::string>& args) {
     std::fprintf(stderr, "tier: %s\n", err.c_str());
     return 1;
   }
+  return submit_new_spend(*session, *w, spend->transfer, w->owner_hex, {to->key},
+                          id->public_key(), retry_hint)
+             ? 0
+             : 1;
+}
+
+int cmd_wallet_consolidate(const Keyring& ring, const std::vector<std::string>& args) {
+  // wallet consolidate <label> [--fee <n>]
+  if (args.size() != 3 && args.size() != 5) {
+    return usage();
+  }
+  std::uint64_t fee = 0;
+  if (args.size() == 5) {
+    const auto f = args[3] == "--fee" ? parse_u64(args[4]) : std::nullopt;
+    if (!f) {
+      return usage();
+    }
+    fee = *f;
+  }
+  auto w = wallet_for(ring, args[2]);
+  if (!w) {
+    return 1;
+  }
+  const auto id = unlock(ring, args[2]);
+  if (!id) {
+    return 1;
+  }
   auto session = open_session(*id);
   if (!session) {
     return 1;
   }
-  const auto outcome = session->submit_transfer(
-      tier::ledger::encode_transfer_submit(spend->transfer));
-  if (!outcome) {
-    std::fputs("tier: tierd did not answer the submit\n", stderr);
+  const std::string retry_hint = "tier wallet retry " + args[2];
+  resend_pending_spends(*session, *w, w->owner_hex, id->public_key(), retry_hint);
+  std::string err;
+  const auto spend = tier::client::plan_consolidation(*w, *id, fee, err);
+  if (!spend) {
+    std::fprintf(stderr, "tier: %s\n", err.c_str());
     return 1;
   }
-  if (!outcome->ok) {
-    const std::string why(outcome->detail.begin(), outcome->detail.end());
-    std::fprintf(stderr, "tier: not committed: %s\n", why.c_str());
-    return 1;
-  }
-  const auto commit = tier::client::verify_parcel(
-      w->genesis,
-      tier::crypto::ByteSpan(outcome->detail.data(), outcome->detail.size()));
-  const auto tx_hash = tier::ledger::transfer_hash(spend->transfer);
-  if (!commit || tier::ledger::transfer_hash(commit->transfer) != tx_hash) {
-    std::fputs("tier: tierd returned a commit that does not verify for this "
-               "transfer; the coin is left unspent locally\n",
-               stderr);
-    return 1;
-  }
-  tier::client::apply_own_spend(*w, *spend, outcome->detail);
-
-  tier::cli::OutgoingParcel op;
-  const auto msg_id = tier::client::new_msg_id();
-  op.msg_id = tier::client::to_hex(msg_id);
-  op.to_user = hex(to->key);  // canonical form, whatever the user typed
-  op.parcel = outcome->detail;
-  op.ts = static_cast<std::int64_t>(std::time(nullptr));
-  w->store.add_outgoing(op);
-  const bool delivered =
-      deliver_parcel(*session, to->key, msg_id, outcome->detail);
-  if (delivered) {
-    w->store.mark_delivered(op.msg_id);
-  }
-  std::printf("committed tx %s\n  parcel %s\n",
-              tier::client::to_hex(tx_hash).c_str(),
-              delivered ? "handed to tierd for the recipient"
-                        : "pending (recipient unknown to tierd; run "
-                          "`tier wallet resend` later)");
-  return 0;
+  std::printf("merging %zu coins into one\n", spend->coins.size());
+  return submit_new_spend(*session, *w, spend->transfer, w->owner_hex, {},
+                          id->public_key(), retry_hint)
+             ? 0
+             : 1;
 }
+
+// Defined with the multisig commands below.
+void settle_committed(Session& session, tier::client::Wallet& w,
+                      const tier::crypto::Digest256& mda,
+                      const tier::crypto::NodeIdentity& id);
 
 int cmd_wallet_receive(const Keyring& ring,
                        const std::vector<std::string>& args) {
@@ -823,6 +964,18 @@ int cmd_wallet_receive(const Keyring& ring,
                     addr(in->sender).c_str());
       } else {
         (void)sess.send_receipt(*in);
+      }
+      // A multisig spend we sign may have committed: report it to the shard.
+      std::set<std::string> mdas;
+      for (const auto& c : coins) {
+        if (c.owner_id != wallet.owner_hex) {
+          mdas.insert(c.owner_id);
+        }
+      }
+      for (const auto& m : mdas) {
+        if (const auto mda = digest_from_hex(m)) {
+          settle_committed(sess, wallet, *mda, *id);
+        }
       }
     } else if (in->frame.type == tier::app::AppType::delivery_receipt) {
       const std::string acked = tier::client::to_hex(in->frame.payload);
@@ -1226,32 +1379,6 @@ bool confirm(const char* question) {
   return yes;
 }
 
-// Hand a committed parcel to each key in `to` (except `self`), queueing it in
-// the wallet DB so `tier wallet resend` can retry. Returns how many went out.
-std::size_t deliver_to_all(Session& session, tier::client::Wallet& w,
-                           const std::vector<tier::crypto::Ed25519PublicKey>& to,
-                           const tier::crypto::Ed25519PublicKey& self,
-                           const std::vector<std::uint8_t>& parcel) {
-  std::size_t sent = 0;
-  std::set<tier::crypto::Ed25519PublicKey> done;
-  for (const auto& k : to) {
-    if (k == self || !done.insert(k).second) {
-      continue;
-    }
-    const auto msg_id = tier::client::new_msg_id();
-    tier::cli::OutgoingParcel op;
-    op.msg_id = tier::client::to_hex(msg_id);
-    op.to_user = hex(k);
-    op.parcel = parcel;
-    op.ts = static_cast<std::int64_t>(std::time(nullptr));
-    w.store.add_outgoing(op);
-    if (deliver_parcel(session, k, msg_id, parcel)) {
-      w.store.mark_delivered(op.msg_id);
-      ++sent;
-    }
-  }
-  return sent;
-}
 
 // Who must learn of a committed transfer: the named key recipients, the
 // signers of any multisig it pays, and the signers of `own` (its change and
@@ -1286,7 +1413,9 @@ std::vector<tier::crypto::Ed25519PublicKey> parcel_recipients(
   return out;
 }
 
-// Submit an authorized multisig spend, take in the commit, and deliver it.
+// Submit an authorized multisig spend, take in the commit, and deliver it. It
+// is kept as a pending spend of the multisig's coins until it commits, so the
+// wallet never offers those coins for another spend meanwhile.
 int submit_module_spend(Session& session, tier::client::Wallet& w,
                         const MultisigRef& ref, const SpendView& v,
                         const tier::crypto::Ed25519PublicKey& self,
@@ -1297,32 +1426,91 @@ int submit_module_spend(Session& session, tier::client::Wallet& w,
     std::fprintf(stderr, "tier: %s\n", err.c_str());
     return 1;
   }
-  const auto tx_hash = tier::ledger::transfer_hash(*t);
-  const auto outcome = session.submit_transfer(tier::ledger::encode_transfer_submit(*t));
-  if (!outcome) {
-    std::fputs("tier: tierd did not answer the submit\n", stderr);
-    return 1;
-  }
-  if (!outcome->ok) {
-    const std::string why(outcome->detail.begin(), outcome->detail.end());
-    std::fprintf(stderr, "tier: not committed: %s\n", why.c_str());
-    return 1;
-  }
-  const auto commit = tier::client::verify_parcel(
-      w.genesis,
-      tier::crypto::ByteSpan(outcome->detail.data(), outcome->detail.size()));
-  if (!commit || tier::ledger::transfer_hash(commit->transfer) != tx_hash) {
-    std::fputs("tier: tierd returned a commit that does not verify\n", stderr);
-    return 1;
-  }
-  (void)tier::client::ingest_parcel(w, outcome->detail);
-  std::printf("committed tx %s\n", tier::client::to_hex(tx_hash).c_str());
+  const std::string tx_hex = tier::client::to_hex(tier::ledger::transfer_hash(*t));
   const auto to = parcel_recipients(session, v.body, v.hints, ref.mda, members);
-  const std::size_t sent = deliver_to_all(session, w, to, self, outcome->detail);
-  std::printf("  parcel handed to tierd for %zu recipient(s)%s\n", sent,
-              sent + 1 < to.size() ? "; run `tier wallet resend` for the rest"
-                                   : "");
-  return 0;
+  const std::string retry_hint =
+      "tier wallet multisig submit <signer> " + display_name(ref) + " " + tx_hex;
+  if (const auto p = w.store.pending_spend(tx_hex)) {
+    return send_pending(session, w, *p, self, retry_hint) ? 0 : 1;
+  }
+  return submit_new_spend(session, w, *t, tier::client::to_hex(ref.mda), to, self,
+                          retry_hint)
+             ? 0
+             : 1;
+}
+
+// Report to the multisig shard the authorized spends this wallet knows
+// committed (their input coins are spent here, by them), that `id` has not
+// reported yet. Once signers at the threshold reported a spend, the shard
+// drops it: the multisig state holds only spends in flight, whatever the
+// number of transactions. Best effort; quiet when there is nothing to do.
+void settle_committed(Session& session, tier::client::Wallet& w,
+                      const tier::crypto::Digest256& mda,
+                      const tier::crypto::NodeIdentity& id) {
+  const auto st_opt = decode_live(session.query_module(mda));
+  if (!st_opt) {
+    return;
+  }
+  const ms::MultisigState& st = *st_opt;
+  const auto me_opt = index_in(st.members, id.public_key());
+  if (!me_opt) {
+    return;  // not a signer: not ours to report
+  }
+  const std::uint16_t me = *me_opt;
+  std::vector<tier::crypto::Digest256> done;
+  for (const auto& h : st.authorized) {
+    bool reported = false;
+    for (const auto& s : st.spends) {
+      if (s.tx == h) {
+        reported = std::find(s.settled_by.begin(), s.settled_by.end(), me) !=
+                   s.settled_by.end();
+        break;
+      }
+    }
+    if (reported) {
+      continue;
+    }
+    const std::string hx = tier::client::to_hex(h);
+    const auto payload = w.store.module_tx(hx);
+    const auto ins =
+        payload ? ms::spend_payload_inputs(
+                      tier::crypto::ByteSpan(payload->data(), payload->size()))
+                : std::nullopt;
+    if (!ins || ins->empty()) {
+      continue;  // body unknown here: cannot tell it committed
+    }
+    const bool committed =
+        std::all_of(ins->begin(), ins->end(), [&](const tier::crypto::Digest256& c) {
+          const auto coin = w.store.coin(tier::client::to_hex(c));
+          return coin && coin->status == 2 && coin->spent_tx == hx;
+        });
+    if (committed) {
+      done.push_back(h);
+    }
+  }
+  for (std::size_t at = 0; at < done.size(); at += ms::kMaxSettleBatch) {
+    const std::size_t end = std::min(done.size(), at + ms::kMaxSettleBatch);
+    const std::vector<tier::crypto::Digest256> batch(
+        done.begin() + static_cast<std::ptrdiff_t>(at),
+        done.begin() + static_cast<std::ptrdiff_t>(end));
+    std::string err;
+    const auto frame = tier::client::multisig_settle_frame(
+        st.members, id, st.config_epoch, batch, err);
+    if (!frame) {
+      std::fprintf(stderr, "tier: settle report not built: %s\n", err.c_str());
+      return;
+    }
+    const auto r = session.submit_shard(*frame);
+    if (!r || !r->ok) {
+      std::fprintf(stderr,
+                   "tier: settle report for %zu committed multisig spend(s) not "
+                   "accepted; it is sent again with the next multisig command\n",
+                   batch.size());
+      return;
+    }
+    std::printf("reported %zu committed multisig spend(s) to the shard\n",
+                batch.size());
+  }
 }
 
 // After our approval: wait until the shard shows it. If the spend is now
@@ -1444,6 +1632,59 @@ int cmd_multisig_add(const std::vector<std::string>& args) {
   return 0;
 }
 
+// wallet multisig balance <multisig> [--coins]
+// What the multisig holds as this wallet has seen it: genesis coins plus the
+// parcels it took in. The network has no balance query (coins are named by
+// parcels, not looked up by owner), so `wallet receive` keeps it current.
+int cmd_multisig_balance(const std::vector<std::string>& args) {
+  const bool with_coins = args.size() == 5 && args[4] == "--coins";
+  if (args.size() != 4 && !with_coins) {
+    return usage();
+  }
+  const auto ref = resolve_multisig(args[3]);
+  if (!ref) {
+    return 1;
+  }
+  auto w = wallet_any();
+  if (!w) {
+    return 1;
+  }
+  const std::string owner = tier::client::to_hex(ref->mda);
+  struct Sum {
+    std::uint64_t amount = 0;
+    std::size_t coins = 0;
+  };
+  std::map<std::uint32_t, Sum> by_asset;
+  for (const auto& c : w->store.spendable(owner)) {
+    Sum& s = by_asset[c.asset_id];
+    s.amount += c.amount;
+    ++s.coins;
+  }
+  std::printf("multisig %s  %s\n", display_name(*ref).c_str(),
+              tier::client::module_address_of(ref->mda).c_str());
+  if (by_asset.empty()) {
+    std::printf("no spendable coins\n");
+  }
+  for (const auto& [asset, s] : by_asset) {
+    std::printf("asset %u: %llu in %zu coin(s)\n", asset,
+                static_cast<unsigned long long>(s.amount), s.coins);
+  }
+  if (with_coins) {
+    for (const auto& c : w->store.coins()) {
+      if (c.owner_id != owner) {
+        continue;
+      }
+      std::printf("%s  asset=%u amount=%llu %s %s\n", c.coin_id.c_str(),
+                  c.asset_id, static_cast<unsigned long long>(c.amount),
+                  c.source == 0 ? "genesis" : "tx",
+                  c.status == 0 ? "spendable" : (c.status == 2 ? "spent" : "?"));
+    }
+  }
+  std::printf("(as seen by this wallet; a signer's `tier wallet receive <signer>` "
+              "takes in new payments)\n");
+  return 0;
+}
+
 int cmd_multisig_show(const Keyring& ring, const std::vector<std::string>& args) {
   // wallet multisig show <multisig>
   if (args.size() != 4) {
@@ -1465,7 +1706,7 @@ int cmd_multisig_show(const Keyring& ring, const std::vector<std::string>& args)
         ++n;
       }
     }
-    std::printf("  balance known to this wallet: %llu (asset 0) in %zu coin(s)\n",
+    std::printf("  balance: %llu (asset 0) in %zu coin(s), as seen by this wallet\n",
                 static_cast<unsigned long long>(total), n);
   }
   const auto st = live_state(ref->mda);
@@ -1499,6 +1740,44 @@ int cmd_multisig_show(const Keyring& ring, const std::vector<std::string>& args)
     }
   }
   return 0;
+}
+
+// Coins of the multisig that an open proposal or an authorized spend already
+// names (coin id hex -> who names it). A second spend of such a coin can never
+// commit next to the first, and two of them could freeze it. `skip`: a
+// proposal to leave out (the one being looked at).
+std::map<std::string, std::string> module_coins_in_use(
+    const ms::MultisigState& st, const tier::client::Wallet& w,
+    const tier::crypto::Digest256* skip = nullptr) {
+  std::map<std::string, std::string> used;
+  const auto add = [&used](const std::vector<tier::crypto::Digest256>& ins,
+                           const std::string& by) {
+    for (const auto& c : ins) {
+      used.emplace(tier::client::to_hex(c), by);
+    }
+  };
+  for (const auto& p : st.pending) {
+    if (p.op != ms::kOpSpend || (skip != nullptr && p.digest == *skip)) {
+      continue;
+    }
+    if (const auto ins = ms::spend_payload_inputs(
+            tier::crypto::ByteSpan(p.payload.data(), p.payload.size()))) {
+      add(*ins, "open proposal " + tier::client::to_hex(p.digest));
+    }
+  }
+  // Inputs of authorized spends: from the state (multisig modules that record
+  // them) and from the bodies this wallet kept.
+  add(ms::consumed_coins(st), "an authorized spend");
+  for (const auto& h : st.authorized) {
+    const std::string hx = tier::client::to_hex(h);
+    if (const auto payload = w.store.module_tx(hx)) {
+      if (const auto ins = ms::spend_payload_inputs(
+              tier::crypto::ByteSpan(payload->data(), payload->size()))) {
+        add(*ins, "authorized spend " + hx);
+      }
+    }
+  }
+  return used;
 }
 
 int cmd_multisig_send(const Keyring& ring, const std::vector<std::string>& args) {
@@ -1546,17 +1825,11 @@ int cmd_multisig_send(const Keyring& ring, const std::vector<std::string>& args)
                  display_name(ref).c_str());
     return 2;
   }
-  // Coins already named by an open proposal are left alone.
+  // Coins already named by an open proposal or an authorized spend are left
+  // alone (coins of this wallet's unconfirmed spends are not offered either).
   std::set<std::string> busy;
-  for (const auto& p : st.pending) {
-    if (p.op != ms::kOpSpend) {
-      continue;
-    }
-    if (const auto v = view_spend(p.payload, p.digest)) {
-      for (const auto& in : v->body.inputs) {
-        busy.insert(tier::client::to_hex(in.coin_id));
-      }
-    }
+  for (const auto& kv : module_coins_in_use(st, w)) {
+    busy.insert(kv.first);
   }
   const tier::ledger::Owner owner =
       recipient.module
@@ -1583,8 +1856,8 @@ int cmd_multisig_send(const Keyring& ring, const std::vector<std::string>& args)
     return 1;
   }
   const std::string tx_hex = tier::client::to_hex(tx);
-  std::printf("proposal %s from %s (coin %s):\n", tx_hex.c_str(),
-              display_name(ref).c_str(), planned->coin.coin_id.c_str());
+  std::printf("proposal %s from %s (%zu coin(s)):\n", tx_hex.c_str(),
+              display_name(ref).c_str(), planned->coins.size());
   print_spend(*view, ref.mda, ring.list(), "  ");
   w.store.put_module_tx(tx_hex, tier::client::to_hex(ref.mda), payload,
                         static_cast<std::int64_t>(std::time(nullptr)));
@@ -1609,7 +1882,9 @@ int cmd_multisig_send(const Keyring& ring, const std::vector<std::string>& args)
     std::fprintf(stderr, "tier: proposal not submitted: %s\n", why.c_str());
     return 1;
   }
-  return after_spend_approval(*session, w, ref, tx, *view, entry->pubkey);
+  const int rc = after_spend_approval(*session, w, ref, tx, *view, entry->pubkey);
+  settle_committed(*session, w, ref.mda, *id);
+  return rc;
 }
 
 int cmd_multisig_approve(const Keyring& ring, const std::vector<std::string>& args) {
@@ -1704,12 +1979,34 @@ int cmd_multisig_approve(const Keyring& ring, const std::vector<std::string>& ar
                stderr);
     return 1;
   }
+  const SpendView& sv = *view;
   std::printf("spend proposal %s from %s:\n", digest_hex.c_str(),
               display_name(ref).c_str());
-  print_spend(*view, ref.mda, keys, "  ");
-  if (view->unnamed_recipient) {
+  print_spend(sv, ref.mda, keys, "  ");
+  if (sv.unnamed_recipient) {
     std::printf("  WARNING: a recipient key is not named by the proposal; check "
                 "the owner id with the proposer\n");
+  }
+  {
+    const auto used = module_coins_in_use(st, w, &digest);
+    for (const auto& in : sv.body.inputs) {
+      const auto it = used.find(tier::client::to_hex(in.coin_id));
+      if (it == used.end()) {
+        continue;
+      }
+      if (it->second.rfind("open proposal", 0) == 0) {
+        std::printf("  WARNING: coin %s is also spent by %s; only one of them\n"
+                    "  can go through - the first to reach the threshold - and\n"
+                    "  the other is dropped\n",
+                    it->first.c_str(), it->second.c_str());
+      } else {
+        std::fprintf(stderr,
+                     "tier: coin %s is already spent by %s; this proposal can "
+                     "never commit, not approving it\n",
+                     it->first.c_str(), it->second.c_str());
+        return 1;
+      }
+    }
   }
   if (!yes && !confirm("approve this spend?")) {
     std::fputs("tier: not approved\n", stderr);
@@ -1738,7 +2035,9 @@ int cmd_multisig_approve(const Keyring& ring, const std::vector<std::string>& ar
     std::fprintf(stderr, "tier: approval not submitted: %s\n", why.c_str());
     return 1;
   }
-  return after_spend_approval(*session, w, ref, digest, *view, entry->pubkey);
+  const int rc = after_spend_approval(*session, w, ref, digest, sv, entry->pubkey);
+  settle_committed(*session, w, ref.mda, *id);
+  return rc;
 }
 
 int cmd_multisig_submit(const Keyring& ring, const std::vector<std::string>& args) {
@@ -1770,8 +2069,8 @@ int cmd_multisig_submit(const Keyring& ring, const std::vector<std::string>& arg
   if (std::find(st.authorized.begin(), st.authorized.end(), tx) ==
       st.authorized.end()) {
     std::fprintf(stderr,
-                 "tier: %s is not authorized by the multisig (yet); see `tier "
-                 "wallet multisig show %s`\n",
+                 "tier: %s is not authorized by the multisig (not yet, or it "
+                 "committed and was settled); see `tier wallet multisig show %s`\n",
                  tx_hex.c_str(), display_name(ref).c_str());
     return 1;
   }
@@ -1791,7 +2090,32 @@ int cmd_multisig_submit(const Keyring& ring, const std::vector<std::string>& arg
   if (!session) {
     return 1;
   }
-  return submit_module_spend(*session, w, ref, *view, entry->pubkey, st.members);
+  const int rc =
+      submit_module_spend(*session, w, ref, *view, entry->pubkey, st.members);
+  settle_committed(*session, w, ref.mda, *id);
+  return rc;
+}
+
+int cmd_multisig_settle(const Keyring& ring, const std::vector<std::string>& args) {
+  // wallet multisig settle <signer> <multisig>
+  if (args.size() != 5) {
+    return usage();
+  }
+  const auto ref_opt = resolve_multisig(args[4]);
+  auto w_opt = wallet_for(ring, args[3]);
+  if (!ref_opt || !w_opt) {
+    return 1;
+  }
+  const auto id = unlock(ring, args[3]);
+  if (!id) {
+    return 1;
+  }
+  auto session = open_session(*id);
+  if (!session) {
+    return 1;
+  }
+  settle_committed(*session, *w_opt, ref_opt->mda, *id);
+  return 0;
 }
 
 int cmd_multisig_set_config(const Keyring& ring,
@@ -1888,6 +2212,9 @@ int cmd_wallet_multisig(const Keyring& ring, const std::vector<std::string>& arg
   if (sub == "show") {
     return cmd_multisig_show(ring, args);
   }
+  if (sub == "balance") {
+    return cmd_multisig_balance(args);
+  }
   if (sub == "send") {
     return cmd_multisig_send(ring, args);
   }
@@ -1896,6 +2223,9 @@ int cmd_wallet_multisig(const Keyring& ring, const std::vector<std::string>& arg
   }
   if (sub == "submit") {
     return cmd_multisig_submit(ring, args);
+  }
+  if (sub == "settle") {
+    return cmd_multisig_settle(ring, args);
   }
   if (sub == "set-config") {
     return cmd_multisig_set_config(ring, args);
@@ -1951,6 +2281,81 @@ int cmd_messenger(const Keyring& ring, const std::vector<std::string>& args) {
 }
 #endif
 
+// wallet retry <label>: send this wallet's unconfirmed spends again - the
+// identity's own and those of the multisigs it tracks - each only as itself.
+int cmd_wallet_retry(const Keyring& ring, const std::vector<std::string>& args) {
+  if (args.size() != 3) {
+    return usage();
+  }
+  auto w = wallet_for(ring, args[2]);
+  if (!w) {
+    return 1;
+  }
+  auto todo = w->store.pending_spends(w->owner_hex);
+  for (const auto& m : w->store.multisigs()) {
+    const auto more = w->store.pending_spends(m.mda);
+    todo.insert(todo.end(), more.begin(), more.end());
+  }
+  if (todo.empty()) {
+    std::printf("no unconfirmed spends\n");
+    return 0;
+  }
+  const auto id = unlock(ring, args[2]);
+  if (!id) {
+    return 1;
+  }
+  auto session = open_session(*id);
+  if (!session) {
+    return 1;
+  }
+  const std::string retry_hint = "tier wallet retry " + args[2];
+  Session& sess = *session;
+  tier::client::Wallet& wallet = *w;
+  const tier::crypto::Ed25519PublicKey self = id->public_key();
+  int failed = 0;
+  for (const auto& p : todo) {
+    std::printf("sending spend %s again\n", p.tx_hash.c_str());
+    if (!send_pending(sess, wallet, p, self, retry_hint)) {
+      ++failed;
+    }
+  }
+  return failed == 0 ? 0 : 1;
+}
+
+// wallet abandon <label> <tx-hash> [--yes]: give up on an unconfirmed spend
+// and free its coins. Dangerous (see send_pending); asks first.
+int cmd_wallet_abandon(const Keyring& ring, const std::vector<std::string>& args) {
+  const bool yes = args.size() == 5 && args[4] == "--yes";
+  if (args.size() != 4 && !yes) {
+    return usage();
+  }
+  auto w = wallet_for(ring, args[2]);
+  if (!w) {
+    return 1;
+  }
+  const auto digest = digest_from_hex(args[3]);
+  const std::string tx_hex = digest ? tier::client::to_hex(*digest) : args[3];
+  const auto p = w->store.pending_spend(tx_hex);
+  if (!p || (p->owner_id != w->owner_hex && !w->store.multisig_by_mda(p->owner_id))) {
+    std::fprintf(stderr, "tier: no unconfirmed spend %s of '%s'\n", tx_hex.c_str(),
+                 args[2].c_str());
+    return 1;
+  }
+  std::printf(
+      "Abandoning spend %s frees its coins for another spend.\n"
+      "If any validator voted for it, a different spend of those coins can split\n"
+      "the committee and freeze them for good. Abandon it only if it never\n"
+      "reached a validator, or its coins are spent elsewhere already.\n",
+      tx_hex.c_str());
+  if (!yes && !confirm("abandon it?")) {
+    std::fputs("tier: kept\n", stderr);
+    return 1;
+  }
+  (void)w->store.abandon_pending(tx_hex);
+  std::printf("abandoned; its coins are spendable again\n");
+  return 0;
+}
+
 int cmd_wallet(const std::vector<std::string>& args) {
   const Keyring wring(
       tier::client::wallet_keystore_dir(tier::client::tier_home()));
@@ -1965,6 +2370,15 @@ int cmd_wallet(const std::vector<std::string>& args) {
   }
   if (args[1] == "receive") {
     return cmd_wallet_receive(wring, args);
+  }
+  if (args[1] == "retry") {
+    return cmd_wallet_retry(wring, args);
+  }
+  if (args[1] == "consolidate") {
+    return cmd_wallet_consolidate(wring, args);
+  }
+  if (args[1] == "abandon") {
+    return cmd_wallet_abandon(wring, args);
   }
   if (args[1] == "resend") {
     return cmd_wallet_resend(wring, args);
