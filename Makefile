@@ -34,8 +34,10 @@ ARGS ?=
 DOCKER_RUN_FLAGS ?=
 export JOBS MEM_MAX
 
-# The CI e2e gates. Override to run others, e.g. E2E_SCRIPTS=e2e-wallet.sh.
-E2E_SCRIPTS ?= e2e.sh e2e-roles.sh e2e-multi.sh e2e-mesh.sh e2e-agent.sh e2e-payments.sh e2e-clients.sh
+# The e2e gates: every test/net/e2e*.sh, each also a step of the GitHub e2e
+# job (test/ci/check-e2e-gates.sh fails the run otherwise). Override to run a
+# subset, e.g. E2E_SCRIPTS=e2e-wallet.sh.
+E2E_SCRIPTS ?= e2e.sh e2e-roles.sh e2e-multi.sh e2e-mesh.sh e2e-agent.sh e2e-payments.sh e2e-clients.sh e2e-wallet.sh
 
 # --init: a real PID 1 in the container, so Ctrl+C stops the gate. Runs as the
 # calling user so build-ci/ and the artifacts stay owned by them.
@@ -102,6 +104,7 @@ run-e2e-bins: ci-image-22
 # CI job "e2e": every mesh gate, stopping at the first failure. Docker IPv6
 # must be enabled once first (make docker-ipv6).
 run-e2e: run-e2e-bins
+	@bash test/ci/check-e2e-gates.sh
 	@set -e; for t in $(E2E_SCRIPTS); do \
 		echo "== $$t =="; \
 		TIERD_BIN="$(E2E_BIN)/apps/node/tierd" \

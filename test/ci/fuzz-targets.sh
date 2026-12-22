@@ -13,7 +13,23 @@ results=${3:?}
 logs=${4:?}
 artifact_prefix=${5:-}
 
-targets="fuzz_frame fuzz_membership fuzz_control fuzz_semver fuzz_sealed fuzz_presence fuzz_user fuzz_holepunch fuzz_app fuzz_registration"
+# The targets come from the build (fuzz/CMakeLists.txt writes the list), so
+# there is no second list here to forget a target in.
+list_file="$fuzz_dir/fuzz_targets.txt"
+if [ ! -s "$list_file" ]; then
+  echo "fuzz: $list_file missing or empty (build the fuzz_all target)" >&2
+  exit 1
+fi
+targets="$(tr '\n' ' ' < "$list_file")"
+# Every fuzz source must be a target: a fuzz_*.cpp left out of CMake fails.
+src_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/fuzz"
+for src in "$src_root"/fuzz_*.cpp; do
+  name="$(basename "$src" .cpp)"
+  if ! grep -qx "$name" "$list_file"; then
+    echo "fuzz: $src is not a target in fuzz/CMakeLists.txt" >&2
+    exit 1
+  fi
+done
 mkdir -p "$corpus_root" "$logs" "$(dirname "$results")"
 : > "$results"
 

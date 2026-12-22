@@ -83,6 +83,9 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
+      - name: Every e2e script is a gate
+        run: bash test/ci/check-e2e-gates.sh
+
       - name: Install build tooling
         run: |
           sudo apt-get update
@@ -168,6 +171,13 @@ jobs:
           TIER_BIN: ${{ github.workspace }}/build/apps/tier/tier
         run: ./test/net/e2e-clients.sh
 
+      - name: E2E tierctl wallet delivery + double-spend gate
+        id: e2e_wallet
+        env:
+          TIERD_BIN: ${{ github.workspace }}/build/apps/node/tierd
+          TIERCTL_BIN: ${{ github.workspace }}/build/apps/cli/tierctl
+        run: ./test/net/e2e-wallet.sh
+
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
@@ -181,6 +191,7 @@ jobs:
               'agent ${{ steps.e2e_agent.outcome }} -' \
               'payments ${{ steps.e2e_payments.outcome }} -' \
               'clients ${{ steps.e2e_clients.outcome }} -' \
+              'wallet ${{ steps.e2e_wallet.outcome }} -' \
               | bash test/ci/summary-gates.sh
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -222,7 +233,7 @@ jobs:
       - name: Build fuzz targets
         run: |
           cmake --build build-fuzz -j \
-            --target fuzz_frame fuzz_membership fuzz_control fuzz_semver fuzz_sealed fuzz_presence fuzz_user fuzz_holepunch fuzz_app fuzz_registration
+            --target fuzz_all  # every target in fuzz/CMakeLists.txt
 
       - name: Restore fuzz corpus
         uses: actions/cache@v6

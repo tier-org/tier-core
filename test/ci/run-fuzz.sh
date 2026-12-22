@@ -10,7 +10,6 @@ build=${BUILD_DIR:-/tmp/tier-ci-fuzz}
 version_arg=()
 [ -z "${TIER_VERSION_OVERRIDE:-}" ] || version_arg=(-DTIER_VERSION_OVERRIDE="$TIER_VERSION_OVERRIDE")
 artifacts=${ARTIFACTS:-/artifacts}
-targets="fuzz_frame fuzz_membership fuzz_control fuzz_semver fuzz_sealed fuzz_presence fuzz_user fuzz_holepunch fuzz_app"
 
 # ASan reserves [0x600000000000, 0x640000002000) with MAP_FIXED. A randomly
 # placed PIE executable can land inside that range; the reservation then maps
@@ -28,7 +27,8 @@ configure() {
     -DCMAKE_CXX_COMPILER=clang++ \
     "${version_arg[@]}"
 }
-build_all() { cmake --build "$build" -j${JOBS:-} --target $targets; }
+# fuzz_all: every target in fuzz/CMakeLists.txt (the one list).
+build_all() { cmake --build "$build" -j${JOBS:-} --target fuzz_all; }
 
 mkdir -p "$artifacts/logs"
 if [ "${QUIET:-0}" = 1 ]; then

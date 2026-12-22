@@ -95,3 +95,12 @@ add_executable(fuzz_multisig fuzz_multisig.cpp)
 target_link_libraries(fuzz_multisig PRIVATE tier::module_multisig tier::state tier::codec tier::crypto tier::options)
 target_compile_options(fuzz_multisig PRIVATE -fsanitize=fuzzer)
 target_link_options(fuzz_multisig PRIVATE -fsanitize=fuzzer)
+
+# The one list of fuzz targets: every target above. `fuzz_all` builds them and
+# fuzz_targets.txt names them for the runner (test/ci/fuzz-targets.sh), so a
+# target added here is built and run by CI with no other list to update.
+get_property(_tier_fuzz_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+list(FILTER _tier_fuzz_targets INCLUDE REGEX "^fuzz_")
+add_custom_target(fuzz_all DEPENDS ${_tier_fuzz_targets})
+string(REPLACE ";" "\n" _tier_fuzz_lines "${_tier_fuzz_targets}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/fuzz_targets.txt" "${_tier_fuzz_lines}\n")

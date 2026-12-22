@@ -212,19 +212,21 @@ Docker bridge with no route to the internet, uses a private network name
 (`TIER_NETWORK=localnet`) and replaces the baked-in production seeds with
 `TIER_SEEDS`. The tests cannot reach the public Tier network.
 
-| Script            | In CI | What it checks |
-|-------------------|-------|----------------|
-| `e2e.sh`          | yes   | Four-node dual-stack mesh converges; sealed messages in every crypto suite are delivered |
-| `e2e-roles.sh`    | yes   | Client-to-client discovery through communicators |
-| `e2e-multi.sh`    | yes   | Several user identities hosted on one node |
-| `e2e-mesh.sh`     | yes   | All-role mesh: delivery and receipts |
-| `e2e-agent.sh`    | yes   | `tier-agent` telemetry through a communicator to a collector |
-| `e2e-payments.sh` | yes   | Spending genesis coins and rejecting double spends |
-| `e2e-clients.sh`  | yes   | `tier msg` and `tier wallet` between clients on different nodes: offline and live messages, receipts, payments (genesis and multi-hop) |
-| `e2e-wallet.sh`   | no    | `tierctl wallet`: delivery, multi-hop spend, offline recipient and resend |
+| Script            | What it checks |
+|-------------------|----------------|
+| `e2e.sh`          | Four-node dual-stack mesh converges; sealed messages in every crypto suite are delivered |
+| `e2e-roles.sh`    | Client-to-client discovery through communicators |
+| `e2e-multi.sh`    | Several user identities hosted on one node |
+| `e2e-mesh.sh`     | All-role mesh: delivery and receipts |
+| `e2e-agent.sh`    | `tier-agent` telemetry through a communicator to a collector |
+| `e2e-payments.sh` | Spending genesis coins and rejecting double spends |
+| `e2e-clients.sh`  | `tier msg` and `tier wallet` between clients on different nodes: offline and live messages, receipts, payments (genesis, multi-hop, two-input, merge) |
+| `e2e-wallet.sh`   | `tierctl wallet`: delivery, multi-hop spend, offline recipient and resend |
 
-`make run-e2e` runs every script marked "In CI" with binaries from
-`build-ci/e2e/`. To run other scripts with those binaries, list them:
+Every script runs in CI and in `make run-e2e` (binaries from
+`build-ci/e2e/`). `test/ci/check-e2e-gates.sh` fails both if a
+`test/net/e2e*.sh` is missing from `E2E_SCRIPTS` in the Makefile or from the
+e2e job in `.github/workflows/ci.yml`. To run a subset, list the scripts:
 
 ```sh
 make run-e2e E2E_SCRIPTS=e2e-wallet.sh
@@ -292,6 +294,11 @@ Both need Clang and are easiest to run through `make run-fuzz` and
 `test/ci/run-tidy.sh`, which contain the exact configure flags. Fuzz builds
 need `-DTIER_FUZZ=ON -DTIER_SANITIZE=ON` and Clang, and are linked with
 `-no-pie` (the script explains why).
+
+The fuzz targets are listed only in `fuzz/CMakeLists.txt`. The `fuzz_all`
+target builds all of them, and the runner (`test/ci/fuzz-targets.sh`) runs
+every target that file declares. A new fuzzer needs only its
+`add_executable`. A `fuzz/fuzz_*.cpp` without one fails the run.
 
 ## Low Memory Build
 
