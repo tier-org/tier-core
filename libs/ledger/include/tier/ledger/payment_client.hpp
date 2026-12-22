@@ -13,12 +13,42 @@
 // spending a coin, plus the pure output-scan a wallet uses to learn the coins it
 // owns. The network orchestration (submit -> collect votes ->
 // assemble_certificate -> commit) and persistence live in the client
-// application; this is the piece worth unit-testing on its own. v0 covers
-// single-input spends (one genesis or one transaction-created coin).
+// application; this is the piece worth unit-testing on its own.
 namespace tier::ledger {
 
 using tier::codec::Owner;
 using tier::codec::TransferBody;
+
+// One coin to spend: its creating output and where it comes from - a genesis
+// coin (its index) or an output of a committed transaction (that transaction's
+// body and certificate, the input proof, and the output's index).
+struct SpendCoin {
+  Output coin;  // owner, asset_id, amount
+  tier::codec::InputSource source = tier::codec::InputSource::genesis;
+  std::uint16_t genesis_index = 0;
+  TransferBody parent_body;  // transaction coins
+  Certificate parent_cert;
+  std::uint16_t output_index = 0;
+};
+
+// The SpendCoin for parent_body.outputs[output_index]; nullopt if out of range.
+[[nodiscard]] std::optional<SpendCoin> tx_spend_coin(
+    const TransferBody& parent_body, const Certificate& parent_cert,
+    std::uint16_t output_index);
+
+// Build a transfer spending all of `coins` (1..kMaxTransferInputs, distinct,
+// one asset, one owner), paying `amount` to `recipient` and the remainder
+// (sum - amount - fee) back to that owner as change (no change output when it
+// is zero). Inputs keep the order of `coins`, so the same coins in the same
+// order give the same tx. With `owner`: single-key coins (kind 1) owned by that
+// key, each input signed by it. Without (nullptr): coins of one module (kind
+// module, one MDA), keyless - zero owner_pub and witnesses; the module's shard
+// authorizes the tx_hash. nullopt if any of that does not hold, amount == 0,
+// or amount + fee exceeds the coins (no overflow).
+[[nodiscard]] std::optional<Transfer> build_spend(
+    const CommitteeVersion& committee, const tier::crypto::Ed25519Signer* owner,
+    const std::vector<SpendCoin>& coins, const Owner& recipient,
+    std::uint64_t amount, std::uint64_t fee);
 
 // Build and sign a transfer that spends ONE genesis coin. The coin sits at
 // `genesis_index`; `coin` is its creating output (owner, asset_id, amount); and

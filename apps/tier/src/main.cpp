@@ -75,6 +75,8 @@ int usage() {
       "  wallet receive <label> [--follow] [--wait <seconds>]\n"
       "                             take in payments addressed to this identity\n"
       "  wallet resend <label>      re-deliver parcels that did not reach tierd\n"
+      "  wallet consolidate <label> [--fee <n>]\n"
+      "                             merge up to 16 smallest coins into one\n"
       "  wallet retry <label>       send unconfirmed spends again (each exactly as\n"
       "                             it was: a spend that missed quorum keeps its\n"
       "                             coins reserved until it commits)\n"
@@ -840,6 +842,46 @@ int cmd_wallet_pay(const Keyring& ring, const std::vector<std::string>& args) {
     return 1;
   }
   return submit_new_spend(*session, *w, spend->transfer, w->owner_hex, {to->key},
+                          id->public_key(), retry_hint)
+             ? 0
+             : 1;
+}
+
+int cmd_wallet_consolidate(const Keyring& ring, const std::vector<std::string>& args) {
+  // wallet consolidate <label> [--fee <n>]
+  if (args.size() != 3 && args.size() != 5) {
+    return usage();
+  }
+  std::uint64_t fee = 0;
+  if (args.size() == 5) {
+    const auto f = args[3] == "--fee" ? parse_u64(args[4]) : std::nullopt;
+    if (!f) {
+      return usage();
+    }
+    fee = *f;
+  }
+  auto w = wallet_for(ring, args[2]);
+  if (!w) {
+    return 1;
+  }
+  const auto id = unlock(ring, args[2]);
+  if (!id) {
+    return 1;
+  }
+  auto session = open_session(*id);
+  if (!session) {
+    return 1;
+  }
+  const std::string retry_hint = "tier wallet retry " + args[2];
+  resend_pending_spends(*session, *w, w->owner_hex, id->public_key(), retry_hint);
+  std::string err;
+  const auto spend = tier::client::plan_consolidation(*w, *id, fee, err);
+  if (!spend) {
+    std::fprintf(stderr, "tier: %s\n", err.c_str());
+    return 1;
+  }
+  std::printf("merging %zu coins into one\n", spend->coins.size());
+  return submit_new_spend(*session, *w, spend->transfer, w->owner_hex, {},
                           id->public_key(), retry_hint)
              ? 0
              : 1;
@@ -1814,8 +1856,8 @@ int cmd_multisig_send(const Keyring& ring, const std::vector<std::string>& args)
     return 1;
   }
   const std::string tx_hex = tier::client::to_hex(tx);
-  std::printf("proposal %s from %s (coin %s):\n", tx_hex.c_str(),
-              display_name(ref).c_str(), planned->coin.coin_id.c_str());
+  std::printf("proposal %s from %s (%zu coin(s)):\n", tx_hex.c_str(),
+              display_name(ref).c_str(), planned->coins.size());
   print_spend(*view, ref.mda, ring.list(), "  ");
   w.store.put_module_tx(tx_hex, tier::client::to_hex(ref.mda), payload,
                         static_cast<std::int64_t>(std::time(nullptr)));
@@ -2331,6 +2373,9 @@ int cmd_wallet(const std::vector<std::string>& args) {
   }
   if (args[1] == "retry") {
     return cmd_wallet_retry(wring, args);
+  }
+  if (args[1] == "consolidate") {
+    return cmd_wallet_consolidate(wring, args);
   }
   if (args[1] == "abandon") {
     return cmd_wallet_abandon(wring, args);

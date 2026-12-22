@@ -339,7 +339,7 @@ void run_multisig_coins(const fs::path& dir) {
                     tier::ledger::transfer_hash(planned->transfer),
         "same tx as the genesis-index builder");
   check(!tier::client::plan_multisig_spend(*w1, mod.mda, to_bob, 1200, 0,
-                                           {planned->coin.coin_id}, err)
+                                           {planned->coins[0].coin_id}, err)
              .has_value(),
         "a coin of an open proposal is skipped");
 
@@ -411,11 +411,11 @@ void run_pending(const fs::path& dir) {
   p1.owner_id = aw->owner_hex;
   p1.transfer = tier::ledger::encode_transfer_submit(s1->transfer);
   p1.recipients = {tier::client::to_hex(bob.public_key())};
-  check(aw->store.reserve_spend(p1, {s1->coin.coin_id}), "spend 1 reserved");
-  check(aw->store.reserve_spend(p1, {s1->coin.coin_id}),
+  check(aw->store.reserve_spend(p1, {s1->coins[0].coin_id}), "spend 1 reserved");
+  check(aw->store.reserve_spend(p1, {s1->coins[0].coin_id}),
         "reserving the same spend again is fine (a resubmit)");
   check(balance(*aw) == 500, "the reserved coin is not spendable");
-  const auto c1 = aw->store.coin(s1->coin.coin_id);
+  const auto c1 = aw->store.coin(s1->coins[0].coin_id);
   check(c1 && c1->status == 1 && c1->spent_tx == tx1, "coin marked in spend 1");
   const auto pend = aw->store.pending_spends(aw->owner_hex);
   check(pend.size() == 1 && pend[0].tx_hash == tx1 &&
@@ -425,18 +425,18 @@ void run_pending(const fs::path& dir) {
   // Another spend may not take the reserved coin.
   tier::cli::PendingSpend other = p1;
   other.tx_hash = std::string(64, 'e');
-  check(!aw->store.reserve_spend(other, {s1->coin.coin_id}),
+  check(!aw->store.reserve_spend(other, {s1->coins[0].coin_id}),
         "a different spend of the reserved coin is refused");
 
   // The planner offers only the other coin.
   const auto s2 = tier::client::plan_payment(*aw, alice, to_bob, 200, 0, err);
-  check(s2 && s2->coin.coin_id != s1->coin.coin_id,
+  check(s2 && s2->coins[0].coin_id != s1->coins[0].coin_id,
         "next spend uses the free coin");
 
   // Spend 1 commits (its parcel comes in): coin spent, pending gone, change in.
   const auto parcel1 = certify(c, s1->transfer);
   (void)tier::client::ingest_parcel(*aw, parcel1);
-  const auto c1b = aw->store.coin(s1->coin.coin_id);
+  const auto c1b = aw->store.coin(s1->coins[0].coin_id);
   check(c1b && c1b->status == 2 && c1b->spent_tx == tx1, "coin spent in spend 1");
   check(aw->store.pending_spends(aw->owner_hex).empty(), "pending spend settled");
   check(balance(*aw) == 500 + 200, "free coin + 200 change");
@@ -448,12 +448,110 @@ void run_pending(const fs::path& dir) {
     tier::cli::PendingSpend p2 = p1;
     p2.tx_hash = tx2;
     p2.transfer = tier::ledger::encode_transfer_submit(s2->transfer);
-    check(aw->store.reserve_spend(p2, {s2->coin.coin_id}), "spend 2 reserved");
+    check(aw->store.reserve_spend(p2, {s2->coins[0].coin_id}), "spend 2 reserved");
     check(aw->store.abandon_pending(tx2), "abandon spend 2");
-    const auto c2 = aw->store.coin(s2->coin.coin_id);
+    const auto c2 = aw->store.coin(s2->coins[0].coin_id);
     check(c2 && c2->status == 0 && c2->spent_tx.empty(),
           "abandoned spend's coin is spendable again");
     check(!aw->store.abandon_pending(tx2), "abandoning twice reports nothing");
+  }
+}
+
+// Multi-input: 800 from two coins of 500 (the planner picks both, the spend
+// commits, change 200); coin selection prefers one covering coin, uses the
+// fewest coins, and says why when it cannot pay; consolidation merges coins.
+void run_multi_input(const fs::path& dir) {
+  const auto c = make_committee(0x51);
+  const auto alice = NodeIdentity::generate();
+  const auto bob = NodeIdentity::generate();
+  tier::ledger::GenesisFile gen;
+  gen.committee = c.version;
+  for (int i = 0; i < 2; ++i) {
+    gen.outputs.push_back(tier::codec::Output{
+        tier::ledger::Owner{1, tier::client::owner_id_of(alice.public_key())}, 0,
+        500});
+  }
+  std::string err;
+  auto aw = tier::client::open_wallet((dir / "multi_a.db").string(), kNetwork, gen,
+                                      alice.public_key(), err);
+  auto bw = tier::client::open_wallet((dir / "multi_b.db").string(), kNetwork, gen,
+                                      bob.public_key(), err);
+  check(aw && bw, "wallets open");
+  if (!aw || !bw) {
+    return;
+  }
+  const auto to_bob = tier::client::owner_id_of(bob.public_key());
+  check(!tier::client::plan_payment(*aw, alice, to_bob, 1001, 0, err).has_value() &&
+            err.find("not enough funds") != std::string::npos,
+        "over the balance: not enough funds");
+  const auto one = tier::client::plan_payment(*aw, alice, to_bob, 400, 0, err);
+  check(one && one->coins.size() == 1, "400: one coin covers it");
+
+  const auto s = tier::client::plan_payment(*aw, alice, to_bob, 800, 0, err);
+  check(s && s->coins.size() == 2 && s->transfer.body.inputs.size() == 2,
+        "800 from two coins of 500");
+  if (!s) {
+    return;
+  }
+  const auto parcel = certify(c, s->transfer);
+  check(tier::client::verify_parcel(
+            gen, tier::crypto::ByteSpan(parcel.data(), parcel.size()))
+            .has_value(),
+        "two-input parcel verifies");
+  (void)tier::client::ingest_parcel(*aw, parcel);
+  check(balance(*aw) == 200, "alice: both coins spent, 200 change");
+  (void)tier::client::ingest_parcel(*bw, parcel);
+  check(balance(*bw) == 800, "bob receives 800");
+
+  // Selection on its own.
+  auto coin = [](const char* id, std::uint64_t amount) {
+    tier::cli::WalletCoin w;
+    w.coin_id = id;
+    w.amount = amount;
+    return w;
+  };
+  const std::vector<tier::cli::WalletCoin> pool{coin("a", 10), coin("b", 60),
+                                                coin("c", 30), coin("d", 50)};
+  auto pick = tier::client::select_coins(pool, 55, err);
+  check(pick && pick->size() == 1 && (*pick)[0].coin_id == "b",
+        "smallest single covering coin");
+  pick = tier::client::select_coins(pool, 100, err);
+  check(pick && pick->size() == 2 && (*pick)[0].coin_id == "d" &&
+            (*pick)[1].coin_id == "b",
+        "fewest coins, ordered by amount");
+  pick = tier::client::select_coins(pool, 151, err);
+  check(!pick && err.find("not enough funds") != std::string::npos,
+        "151 of 150: not enough funds");
+  std::vector<tier::cli::WalletCoin> dust;
+  for (int i = 0; i < 20; ++i) {
+    dust.push_back(coin(i < 10 ? "0" : "1", 1));
+    dust.back().coin_id += std::to_string(i);
+  }
+  pick = tier::client::select_coins(dust, 17, err);
+  check(!pick && err.find("consolidate") != std::string::npos,
+        "more coins than one transfer takes: consolidate");
+  pick = tier::client::select_coins(dust, 16, err);
+  check(pick && pick->size() == 16, "16 coins fit one transfer");
+
+  // Consolidation: bob has one coin - nothing to merge; alice after a payment
+  // back has two.
+  check(!tier::client::plan_consolidation(*bw, bob, 0, err).has_value(),
+        "one coin: nothing to merge");
+  const auto back = tier::client::plan_payment(
+      *bw, bob, tier::client::owner_id_of(alice.public_key()), 100, 0, err);
+  if (back) {
+    const auto p2 = certify(c, back->transfer);
+    (void)tier::client::ingest_parcel(*aw, p2);
+  }
+  const auto merge = tier::client::plan_consolidation(*aw, alice, 0, err);
+  check(merge && merge->coins.size() == 2 && merge->transfer.body.outputs.size() == 1 &&
+            merge->transfer.body.outputs[0].amount == 300,
+        "alice merges 200 + 100 into one coin of 300");
+  if (merge) {
+    const auto p3 = certify(c, merge->transfer);
+    (void)tier::client::ingest_parcel(*aw, p3);
+    check(balance(*aw) == 300 && aw->store.spendable(aw->owner_hex).size() == 1,
+          "one coin of 300 after the merge");
   }
 }
 
@@ -465,6 +563,7 @@ int main() {
   run_multisig();
   run_multisig_coins(dir);
   run_pending(dir);
+  run_multi_input(dir);
   fs::remove_all(dir);
   if (g_failures == 0) {
     std::puts("tier_wallet: all checks passed");
