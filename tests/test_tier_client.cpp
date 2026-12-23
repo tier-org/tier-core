@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
@@ -249,13 +250,16 @@ void test_module_state_chunks(const std::string& sock, const std::string& mbox) 
         return;
       }
       // Mode 0: the first chunk comes from seq 7, every later one from seq 8.
-      const std::uint64_t seq =
-          mode.load() == 2 ? static_cast<std::uint64_t>(n) : (n == 1 ? 7 : 8);
+      std::uint64_t seq = n == 1 ? 7U : 8U;
+      if (mode.load() == 2) {
+        seq = static_cast<std::uint64_t>(n);
+      }
       const auto st = fake_state(seq);
       std::vector<std::uint8_t> chunk;
       if (offset < st.size()) {
         const std::size_t len = std::min(kChunk, st.size() - offset);
-        chunk.assign(st.begin() + offset, st.begin() + offset + len);
+        const auto from = st.begin() + static_cast<std::ptrdiff_t>(offset);
+        chunk.assign(from, from + static_cast<std::ptrdiff_t>(len));
       }
       done(true, seq, static_cast<std::uint32_t>(st.size()), std::move(chunk));
     });
