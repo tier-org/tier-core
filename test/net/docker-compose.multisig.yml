@@ -1,0 +1,71 @@
+# Multisig gate (e2e-multisig.sh): the playground's mainnet-shaped network
+# with nothing kept between runs. Four validators run the packaged "validator"
+# preset (committee, multisig shard, communicator) from /etc/tier/tierd.toml,
+# and one plain client node, bob, receives and pays. Payments and the shard
+# switch on from genesis, as on mainnet.
+#
+# Keys and genesis are the playground's committed test fixtures
+# (playground/keys, playground/genesis/localnet.json): the committee is the
+# validators' node keys and the whole emission sits in the genesis 2-of-4
+# multisig of the four signer keys, imported as wallet identity `signer` on
+# val1..val4. An internal bridge and a private network name, so the gate cannot
+# reach a real network.
+
+name: tier-multisig-e2e
+
+networks:
+  msnet:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.79.4.0/24
+
+x-node: &node
+  image: tier-localnet:latest
+  init: true
+  environment:
+    # The harness image presets roles; clear it so the config preset decides.
+    TIER_ROLES: ""
+    TIER_NETWORK: localnet
+
+services:
+  val1:
+    <<: *node
+    volumes:
+      - ./.work-multisig/validator.toml:/etc/tier/tierd.toml:ro
+      - ./playground/genesis:/usr/share/tier/genesis:ro
+      - ./playground/keys/val1.node.seed:/var/lib/tier/node_key:ro
+      - ./playground/keys/val1.signer.seed:/etc/tier/keys/signer.seed:ro
+    networks: { msnet: { ipv4_address: 10.79.4.11 } }
+  val2:
+    <<: *node
+    volumes:
+      - ./.work-multisig/validator.toml:/etc/tier/tierd.toml:ro
+      - ./playground/genesis:/usr/share/tier/genesis:ro
+      - ./playground/keys/val2.node.seed:/var/lib/tier/node_key:ro
+      - ./playground/keys/val2.signer.seed:/etc/tier/keys/signer.seed:ro
+    networks: { msnet: { ipv4_address: 10.79.4.12 } }
+  val3:
+    <<: *node
+    volumes:
+      - ./.work-multisig/validator.toml:/etc/tier/tierd.toml:ro
+      - ./playground/genesis:/usr/share/tier/genesis:ro
+      - ./playground/keys/val3.node.seed:/var/lib/tier/node_key:ro
+      - ./playground/keys/val3.signer.seed:/etc/tier/keys/signer.seed:ro
+    networks: { msnet: { ipv4_address: 10.79.4.13 } }
+  val4:
+    <<: *node
+    volumes:
+      - ./.work-multisig/validator.toml:/etc/tier/tierd.toml:ro
+      - ./playground/genesis:/usr/share/tier/genesis:ro
+      - ./playground/keys/val4.node.seed:/var/lib/tier/node_key:ro
+      - ./playground/keys/val4.signer.seed:/etc/tier/keys/signer.seed:ro
+    networks: { msnet: { ipv4_address: 10.79.4.14 } }
+  bob:
+    <<: *node
+    volumes:
+      - ./.work-multisig/client.toml:/etc/tier/tierd.toml:ro
+      - ./playground/genesis:/usr/share/tier/genesis:ro
+      - ./playground/keys/bob.seed:/etc/tier/keys/bob.seed:ro
+    networks: { msnet: { ipv4_address: 10.79.4.32 } }

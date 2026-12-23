@@ -178,6 +178,14 @@ jobs:
           TIERCTL_BIN: ${{ github.workspace }}/build/apps/cli/tierctl
         run: ./test/net/e2e-wallet.sh
 
+      - name: E2E multisig propose/approve/settle gate
+        id: e2e_multisig
+        env:
+          TIERD_BIN: ${{ github.workspace }}/build/apps/node/tierd
+          TIERCTL_BIN: ${{ github.workspace }}/build/apps/cli/tierctl
+          TIER_BIN: ${{ github.workspace }}/build/apps/tier/tier
+        run: ./test/net/e2e-multisig.sh
+
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
@@ -192,6 +200,7 @@ jobs:
               'payments ${{ steps.e2e_payments.outcome }} -' \
               'clients ${{ steps.e2e_clients.outcome }} -' \
               'wallet ${{ steps.e2e_wallet.outcome }} -' \
+              'multisig ${{ steps.e2e_multisig.outcome }} -' \
               | bash test/ci/summary-gates.sh
           } >> "$GITHUB_STEP_SUMMARY"
 
