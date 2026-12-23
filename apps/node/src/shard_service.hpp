@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -104,9 +105,14 @@ class ShardService {
   bool checkpoint() { return shard_->checkpoint(); }
 
   // Envelope kinds inside a shard_message payload (after the ControlType byte).
-  // kQuery [nonce:8] asks a replica for its state; it answers kState
-  // [nonce:8][mda:32][seq:8][state...] (read by TransferProxy::on_shard_state,
-  // which needs > f matching answers before it trusts one).
+  // kQuery [nonce:8][offset:4] asks a replica for one chunk of its encoded
+  // state; it answers kState [nonce:8][mda:32][seq:8][total:4][offset:4]
+  // [chunk...], at most kStateChunk bytes of state from `offset` (read by
+  // TransferProxy::on_shard_state, which needs > f matching answers before it
+  // trusts one). The state can outgrow a peer frame (64 KiB), so a reader
+  // fetches chunks until it has `total` bytes, all at one seq. The legacy
+  // kQuery [nonce:8] is still answered with the whole state
+  // ([nonce][mda][seq][state]) when that fits a frame.
   enum class Kind : std::uint8_t {
     kPbft = 0,
     kSync = 1,
@@ -115,9 +121,17 @@ class ShardService {
     kState = 4
   };
 
-  // Our folded state and the last committed sequence it reflects.
+  // State bytes per kState chunk: the reply plus its headers stays well inside
+  // one peer frame (net::kMaxFrameLen).
+  static constexpr std::size_t kStateChunk = std::size_t{56} * 1024;
+
+  // Our folded state and the last committed sequence it reflects (legacy
+  // whole-state reply).
   [[nodiscard]] std::vector<tier::crypto::Byte> state_reply_payload(
       tier::codec::ByteSpan nonce) const;
+  // One chunk of it from `offset` (kState chunk reply, see Kind).
+  [[nodiscard]] std::vector<tier::crypto::Byte> state_chunk_payload(
+      tier::codec::ByteSpan nonce, std::uint32_t offset) const;
 
  private:
   ShardService(const tier::codec::CommitteeVersion& committee,

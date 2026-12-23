@@ -71,12 +71,12 @@ class GatewayServer {
   // and start enrolling the client in the network directory with this node as
   // its home. Returns false for a credential that does not verify; then it is
   // not stored.
-  // Live state of a module instance (by MDA), answered asynchronously:
-  // done(ok, seq, state-or-error-text).
+  // One chunk of a module instance's live state (by MDA, from a byte offset),
+  // answered asynchronously: done(ok, seq, total, chunk-or-error-text).
   using ModuleStateDone =
-      std::function<void(bool, std::uint64_t, std::vector<Byte>)>;
-  using ModuleQueryFn =
-      std::function<void(const gateway::Pubkey& mda, ModuleStateDone)>;
+      std::function<void(bool, std::uint64_t, std::uint32_t, std::vector<Byte>)>;
+  using ModuleQueryFn = std::function<void(const gateway::Pubkey& mda,
+                                           std::uint32_t offset, ModuleStateDone)>;
   using DelegateFn = std::function<bool(const gateway::Pubkey&,
                                         std::span<const Byte> credential)>;
 

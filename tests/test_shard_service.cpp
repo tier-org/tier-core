@@ -239,12 +239,99 @@ void test_catchup_via_tick() {
         "caught-up replica authorizes the tx");
 }
 
+// A state larger than one peer frame (64 KiB): the legacy whole-state query
+// goes unanswered (an oversize frame would drop the link), while the chunked
+// kQuery [nonce][offset] serves it in pieces that stitch back to the exact
+// state, all at one seq.
+std::uint32_t be32_at(ByteSpan b, std::size_t at) {
+  std::uint32_t v = 0;
+  for (std::size_t i = 0; i < 4; ++i) {
+    v = (v << 8) | b[at + i];
+  }
+  return v;
+}
+
+void test_state_chunks() {
+  const Members m;
+  Net net(4, 2, m.pubs);
+  // 1000 authorized spends of unknown body: ~67 bytes of state each.
+  constexpr std::uint32_t kSpends = 1000;
+  for (std::uint32_t i = 0; i < kSpends; ++i) {
+    Digest256 tx{};
+    for (std::size_t b = 0; b < 4; ++b) {
+      tx[b] = static_cast<Byte>(i >> (8 * b));
+    }
+    tx[31] = 0xA5;
+    net.submit_all(approve_for(m.ids, 0, tx));
+    net.submit_all(approve_for(m.ids, 1, tx));
+  }
+  check(net.svcs[0]->last_committed_seq() == 2 * kSpends, "spends committed");
+
+  const std::vector<Byte> nonce = {1, 2, 3, 4, 5, 6, 7, 8};
+  const std::vector<Byte> whole = net.svcs[0]->state_reply_payload(
+      ByteSpan(nonce.data(), nonce.size()));
+  const std::vector<Byte> state(whole.begin() + 48, whole.end());
+  check(state.size() > std::size_t{64} * 1024, "the state outgrew a peer frame");
+
+  const PeerId client{};  // not a replica
+  const auto ask = [&](const std::vector<Byte>& payload) {
+    std::vector<Byte> frame;
+    frame.push_back(static_cast<Byte>(tier::core::ControlType::shard_message));
+    frame.push_back(static_cast<Byte>(ShardService::Kind::kQuery));
+    frame.insert(frame.end(), payload.begin(), payload.end());
+    net.svcs[0]->handle(net.now, client, ByteSpan(frame.data(), frame.size()));
+    std::vector<std::vector<Byte>> replies;
+    for (auto it = net.bus.begin(); it != net.bus.end();) {
+      if (it->to == client) {
+        replies.push_back(std::move(it->bytes));
+        it = net.bus.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    return replies;
+  };
+
+  check(ask(nonce).empty(), "an oversize legacy reply is not sent");
+
+  std::vector<Byte> stitched;
+  bool ok = true;
+  int chunks = 0;
+  while (ok && stitched.size() < state.size() && chunks < 10) {
+    std::vector<Byte> q = nonce;
+    const auto off = static_cast<std::uint32_t>(stitched.size());
+    for (int sh = 24; sh >= 0; sh -= 8) {
+      q.push_back(static_cast<Byte>(off >> sh));
+    }
+    const auto replies = ask(q);
+    ok = replies.size() == 1;
+    if (!ok) {
+      break;
+    }
+    const ByteSpan r(replies[0].data(), replies[0].size());
+    // [shard_message][kState][nonce:8][mda:32][seq:8][total:4][offset:4][chunk]
+    ok = r.size() > 2 + 56 &&
+         r[1] == static_cast<Byte>(ShardService::Kind::kState) &&
+         std::equal(nonce.begin(), nonce.end(), r.begin() + 2) &&
+         be32_at(r, 2 + 48) == state.size() && be32_at(r, 2 + 52) == off &&
+         r.size() - (2 + 56) <= ShardService::kStateChunk &&
+         r.size() <= std::size_t{64} * 1024;
+    if (ok) {
+      stitched.insert(stitched.end(), r.begin() + 2 + 56, r.end());
+      ++chunks;
+    }
+  }
+  check(ok && chunks > 1, "the state is served in several frame-sized chunks");
+  check(stitched == state, "the chunks stitch back to the exact state");
+}
+
 }  // namespace
 
 int main() {
   test_consensus_and_authority();
   test_submit_envelope_path();
   test_catchup_via_tick();
+  test_state_chunks();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d shard service test(s) failed\n", g_failures);
     return 1;

@@ -131,19 +131,26 @@ struct Delegate {
   std::vector<Byte> credential;
 };
 
-// Ask for the live state of a state-module instance by its address (MDA): the
-// node queries the committee's shard replicas and answers once more than a
-// third of the committee weight returned the same state at the same sequence
-// (so at least one honest replica vouches for it).
+// Ask for the live state of a state-module instance by its address (MDA), one
+// chunk at a time from byte `offset` of its encoding: the node queries the
+// committee's shard replicas and answers once more than a third of the
+// committee weight returned the same chunk at the same sequence (so at least
+// one honest replica vouches for it). The state can be larger than one reply,
+// so a client reads chunks until it has `total` bytes, all at one `seq`
+// (tier::client stitches them; it starts over if the seq moved).
 struct ModuleQuery {
   Pubkey mda{};
+  std::uint32_t offset = 0;
 };
-// ok: `state` is the module's encoded state (multisig::decode_state) as of
-// committed sequence `seq`. !ok: `state` holds a short error text.
+// ok: `state` is the module's encoded state (multisig::decode_state) from byte
+// `offset`, as of committed sequence `seq`; `total` is the full encoding's
+// size. !ok: `state` holds a short error text.
 struct ModuleState {
   Pubkey mda{};
   bool ok = false;
   std::uint64_t seq = 0;
+  std::uint32_t total = 0;
+  std::uint32_t offset = 0;
   std::vector<Byte> state;
 };
 

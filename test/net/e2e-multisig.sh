@@ -12,6 +12,9 @@
 #      first, it commits.
 #   4. bob pays into the multisig; the multisig then pays more than either of
 #      its two coins holds - one transfer with TWO INPUTS, approved by signer 4.
+#   5. a shard state larger than one peer frame (64 KiB): 32 open set-config
+#      proposals of 64 members each (~66 KB). Every read of the state is then
+#      served in chunks; show, propose, approve and settle still work.
 #
 # Topology (docker-compose.multisig.yml): four validators on the packaged
 # "validator" preset and one client node, bob. Keys and genesis are the
@@ -57,6 +60,9 @@ pay1=$((emission - 1000))     # multisig -> bob, leaves 1000
 pay2=100                      # multisig -> bob, leaves 900
 back=600                      # bob -> multisig: a second coin
 pay3=1400                     # multisig -> bob from both coins (900 + 600)
+back2=600                     # bob -> multisig again (coins 100 + 600)
+pay4=650                      # multisig -> bob over the large state
+big_proposals=32              # x (64 members x 32 B + headers) > 64 KiB
 
 echo "== staging the node configs =="
 rm -rf "$work"; mkdir -p "$work"
@@ -166,6 +172,11 @@ wait_ms_state() {  # $1 = amount, $2 = coins
       return 1
     fi
   done
+}
+
+open_proposals() {  # -> the shard's count of open proposals ("" if unreadable)
+  t val1 wallet multisig show "$ms" 2>/dev/null \
+    | sed -n 's/^  open proposals: \([0-9]*\)/\1/p' | head -n1
 }
 
 # Propose on $1 (signer) a payment of $2 to $3; prints the output, sets
@@ -328,9 +339,77 @@ else
 fi
 
 echo
+echo "== 5. a shard state larger than one peer frame =="
+# Rotations nobody approves: each carries 64 member keys (2 KiB) in the state.
+# The keys need not be real; a proposal is only stored until it is approved.
+opened=0
+for p in $(seq 1 "$big_proposals"); do
+  args=()
+  for i in $(seq 1 64); do
+    args+=(--member "$(printf '%02x%062x' "$p" "$i")")
+  done
+  if t val1 wallet multisig set-config signer "$ms" --threshold 1 "${args[@]}" \
+      >/dev/null 2>&1; then
+    opened=$((opened + 1))
+  fi
+done
+deadline=$(( $(date +%s) + delivery_timeout ))
+n=""
+while :; do
+  n="$(open_proposals)"
+  [ "${n:-0}" -ge "$big_proposals" ] && break
+  [ "$(date +%s)" -ge "$deadline" ] && break
+  sleep 1
+done
+if [ "$opened" -eq "$big_proposals" ] && [ "${n:-0}" -ge "$big_proposals" ]; then
+  ok "$big_proposals large proposals open; the state (>64 KiB) is read in chunks"
+else
+  bad "large proposals: $opened submitted, ${n:-unreadable} open in the state"
+fi
+out="$(t bob wallet pay bob "$ms_addr" "$back2" 2>&1 || true)"
+printf '%s\n' "$out"
+if printf '%s\n' "$out" | grep -q "^committed tx"; then
+  ok "bob paid $back2 into the multisig"
+else
+  bad "bob's second payment into the multisig failed"
+fi
+want_bob=$((want_bob - back2))
+if wait_ms_state $((100 + back2)) 2; then
+  ok "multisig holds two coins (100 + $back2) over the large state"
+else
+  bad "multisig coins or settle wrong over the large state"
+fi
+if propose val1 "$pay4" "$bob_addr"; then
+  ok "signer 1 opened proposal $proposal over the large state"
+else
+  bad "signer 1 could not propose over the large state"
+fi
+if [ -n "$proposal" ]; then
+  out="$(t val3 wallet multisig approve signer "$ms" "$proposal" --yes 2>&1 || true)"
+  printf '%s\n' "$out"
+  if printf '%s\n' "$out" | grep -q "^committed tx $proposal"; then
+    ok "signer 3's approval committed the spend over the large state"
+  else
+    bad "the spend over the large state did not commit"
+  fi
+fi
+want_bob=$((want_bob + pay4))
+if receive_until bob bob "$want_bob"; then
+  ok "bob received $pay4 (balance $want_bob)"
+else
+  bad "bob did not receive the payment over the large state"
+fi
+if wait_ms_state $((100 + back2 - pay4)) 1; then
+  ok "multisig keeps one change coin of $((100 + back2 - pay4)); settled over the large state"
+else
+  bad "multisig change or settle wrong over the large state"
+fi
+
+echo
 if [ "$failures" -eq 0 ]; then
-  echo "multisig e2e OK: propose/approve/commit, settle, one spend per coin and a"
-  echo "two-input spend all held through the live committee and shard"
+  echo "multisig e2e OK: propose/approve/commit, settle, one spend per coin, a"
+  echo "two-input spend and a state larger than a peer frame all held through"
+  echo "the live committee and shard"
   exit 0
 fi
 echo "multisig e2e FAILED: $failures check(s) failed"

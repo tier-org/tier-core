@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -109,13 +110,20 @@ void test_keyring(const std::string& dir) {
 // Runs the gateway on its own thread; the test thread acts as the clients.
 class GatewayThread {
  public:
-  GatewayThread(const std::string& sock, const std::string& mbox)
-      : gw_(sock, mbox), worker_([this] {
-          while (!stop_.load()) {
-            gw_.poll();
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-          }
-        }) {}
+  // `setup` runs on the server before the polling thread starts.
+  GatewayThread(const std::string& sock, const std::string& mbox,
+                const std::function<void(tier::node::GatewayServer&)>& setup = {})
+      : gw_(sock, mbox) {
+    if (setup) {
+      setup(gw_);
+    }
+    worker_ = std::thread([this] {
+      while (!stop_.load()) {
+        gw_.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    });
+  }
   GatewayThread(const GatewayThread&) = delete;
   GatewayThread& operator=(const GatewayThread&) = delete;
   GatewayThread(GatewayThread&&) = delete;
@@ -215,6 +223,82 @@ void test_messaging(const std::string& sock, const std::string& mbox) {
   }
 }
 
+// A module state larger than one reply is read in chunks and stitched, and a
+// state that changes between chunks (its seq moved) is read again from the
+// start, so the client never mixes two states. The fake committee below
+// serves the state of `seq` in 56 KiB chunks, the way TransferProxy does.
+std::vector<std::uint8_t> fake_state(std::uint64_t seq) {
+  std::vector<std::uint8_t> st(200000 + seq);
+  for (std::size_t i = 0; i < st.size(); ++i) {
+    st[i] = static_cast<std::uint8_t>((i * 31U) + seq);
+  }
+  return st;
+}
+
+void test_module_state_chunks(const std::string& sock, const std::string& mbox) {
+  constexpr std::size_t kChunk = std::size_t{56} * 1024;
+  std::atomic<int> calls{0};
+  std::atomic<int> mode{0};  // 0: seq moves once; 1: refuses; 2: always moves
+  GatewayThread gateway(sock, mbox, [&](tier::node::GatewayServer& gw) {
+    gw.on_module_query([&](const tier::gateway::Pubkey&, std::uint32_t offset,
+                           const tier::node::GatewayServer::ModuleStateDone& done) {
+      const int n = ++calls;
+      if (mode.load() == 1) {
+        const std::string why = "no replica answered";
+        done(false, 0, 0, std::vector<std::uint8_t>(why.begin(), why.end()));
+        return;
+      }
+      // Mode 0: the first chunk comes from seq 7, every later one from seq 8.
+      const std::uint64_t seq =
+          mode.load() == 2 ? static_cast<std::uint64_t>(n) : (n == 1 ? 7 : 8);
+      const auto st = fake_state(seq);
+      std::vector<std::uint8_t> chunk;
+      if (offset < st.size()) {
+        const std::size_t len = std::min(kChunk, st.size() - offset);
+        chunk.assign(st.begin() + offset, st.begin() + offset + len);
+      }
+      done(true, seq, static_cast<std::uint32_t>(st.size()), std::move(chunk));
+    });
+  });
+  tier::crypto::Digest256 mda{};
+  mda.fill(0x4D);
+
+  std::string err;
+  auto r = tier::client::query_module_anonymous(sock, mda, err, 3000);
+  check(r && r->ok, "chunked state read");
+  check(r && r->seq == 8 && r->state == fake_state(8),
+        "a state that moved mid-read is read again at one seq");
+  // The seq 7 chunk, the seq 8 chunk that shows the move, then the 4 chunks
+  // of the seq 8 state (200008 bytes).
+  check(calls.load() == 6, "the read restarted once");
+
+  try {
+    const auto me = tier::crypto::NodeIdentity::generate();
+    Session s(sock, me, kNetwork);
+    calls = 1;  // past the seq 7 answer: every chunk is from seq 8
+    const auto r2 = s.query_module(mda, 3000);
+    check(r2 && r2->ok && r2->seq == 8 && r2->state == fake_state(8),
+          "a session reads the chunked state");
+
+    mode = 1;
+    const auto refused = s.query_module(mda, 3000);
+    check(refused && !refused->ok &&
+              std::string(refused->state.begin(), refused->state.end()) ==
+                  "no replica answered",
+          "a refusal is passed on as text");
+
+    mode = 2;
+    calls = 0;
+    const auto moving = s.query_module(mda, 3000);
+    check(moving && !moving->ok, "a state that never settles fails");
+    check(calls.load() == 2 * tier::client::kModuleStateAttempts,
+          "the read gives up after kModuleStateAttempts restarts");
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: session threw: %s\n", e.what());
+    ++g_failures;
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -225,6 +309,8 @@ int main() {
   test_hex_and_envelope();
   test_keyring((base / "keystore").string());
   test_messaging((base / "gw.sock").string(), (base / "mailbox.db").string());
+  test_module_state_chunks((base / "gw2.sock").string(),
+                           (base / "mailbox2.db").string());
 
   fs::remove_all(base);
   if (g_failures == 0) {

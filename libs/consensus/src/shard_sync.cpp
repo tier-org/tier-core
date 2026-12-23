@@ -1,6 +1,7 @@
 #include "tier/consensus/shard_sync.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <utility>
 
 #include "tier/codec/certificate.hpp"
@@ -112,6 +113,25 @@ std::optional<SyncResponse> decode_sync_response(ByteSpan input) {
   } catch (const tier::codec::CodecError&) {
     return std::nullopt;
   }
+}
+
+void trim_sync_response(SyncResponse& r, std::size_t budget) {
+  // Header: format, type, committee_number, committee_hash, count.
+  std::size_t total = 1 + 1 + 8 + tier::crypto::kDigest256Size + 2;
+  std::size_t keep = 0;
+  for (const ShardLog::Entry& entry : r.entries) {
+    const std::size_t cert =
+        tier::codec::encode_certificate(entry.certificate).size();
+    const std::size_t size = 8 + 4 + entry.request.size() +
+                             tier::crypto::kDigest256Size + 4 + cert;
+    if (keep > 0 && total + size > budget) {
+      break;
+    }
+    total += size;
+    ++keep;
+  }
+  r.entries.erase(r.entries.begin() + static_cast<std::ptrdiff_t>(keep),
+                  r.entries.end());
 }
 
 std::optional<SyncMsgType> peek_sync_type(ByteSpan input) {

@@ -24,6 +24,11 @@ inline constexpr std::uint8_t kShardSyncFormat = 1;
 // Cap entries per response: bounds a peer's reply and the catch-up step. A
 // lagging replica simply sends more requests to span a longer gap.
 inline constexpr std::size_t kSyncMaxEntries = 256;
+// Cap a response's encoded size too: it travels as one peer frame
+// (net::kMaxFrameLen, 64 KiB), and an oversize frame drops the connection, so a
+// replica far behind could never catch up. A server stops adding entries at
+// this budget (always sending at least one); the lagging side asks again.
+inline constexpr std::size_t kSyncMaxResponseBytes = std::size_t{56} * 1024;
 
 // Distinguishes the two sync message bodies when they share a transport channel.
 enum class SyncMsgType : std::uint8_t { kRequest = 0, kResponse = 1 };
@@ -58,6 +63,10 @@ struct SyncResponse {
     const SyncResponse& r);
 [[nodiscard]] std::optional<SyncResponse> decode_sync_response(
     tier::codec::ByteSpan input);
+
+// Drop trailing entries of `r` until its encoding fits `budget` bytes, keeping
+// at least the first entry. Used by the serving side (kSyncMaxResponseBytes).
+void trim_sync_response(SyncResponse& r, std::size_t budget);
 
 // Peek the message type without fully decoding (nullopt if empty/unknown).
 [[nodiscard]] std::optional<SyncMsgType> peek_sync_type(

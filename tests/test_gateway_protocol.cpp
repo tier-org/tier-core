@@ -139,17 +139,21 @@ void test_each_message() {
     check(g && g->credential == d.credential, "Delegate round-trips");
   }
   {
-    const auto* g = round_trip<ModuleQuery>(ModuleQuery{pk(0x5C)});
-    check(g && g->mda == pk(0x5C), "ModuleQuery round-trips");
+    const auto* g = round_trip<ModuleQuery>(ModuleQuery{pk(0x5C), 0x01020304U});
+    check(g && g->mda == pk(0x5C) && g->offset == 0x01020304U,
+          "ModuleQuery round-trips");
   }
   {
     ModuleState m;
     m.mda = pk(0x5D);
     m.ok = true;
     m.seq = 0x0102030405060708ULL;
+    m.total = 0x00ABCDEFU;
+    m.offset = 0x00012345U;
     m.state = {9, 8, 7};
     const auto* g = round_trip<ModuleState>(m);
-    check(g && g->mda == m.mda && g->ok && g->seq == m.seq && g->state == m.state,
+    check(g && g->mda == m.mda && g->ok && g->seq == m.seq &&
+              g->total == m.total && g->offset == m.offset && g->state == m.state,
           "ModuleState round-trips");
   }
   {

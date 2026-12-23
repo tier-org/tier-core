@@ -189,6 +189,16 @@ void ShardService::handle(Clock::time_point now, const PeerId& from,
       return;
     case Kind::kQuery: {
       // Anyone may read the state: it is public (signer keys, open proposals).
+      if (payload.size() == 12) {
+        std::uint32_t offset = 0;
+        for (std::size_t i = 8; i < 12; ++i) {
+          offset = (offset << 8) | payload[i];
+        }
+        const std::vector<Byte> resp =
+            state_chunk_payload(payload.subspan(0, 8), offset);
+        send_framed(from, Kind::kState, ByteSpan(resp.data(), resp.size()));
+        return;
+      }
       if (payload.size() != 8) {
         return;
       }
@@ -216,6 +226,31 @@ std::vector<Byte> ShardService::state_reply_payload(ByteSpan nonce) const {
   }
   const ByteSpan st = shard_->state();
   out.insert(out.end(), st.begin(), st.end());
+  return out;
+}
+
+std::vector<Byte> ShardService::state_chunk_payload(ByteSpan nonce,
+                                                   std::uint32_t offset) const {
+  std::vector<Byte> out(nonce.begin(), nonce.end());
+  out.insert(out.end(), mda_.begin(), mda_.end());
+  const std::uint64_t seq = shard_->last_committed_seq();
+  for (int s = 56; s >= 0; s -= 8) {
+    out.push_back(static_cast<Byte>(seq >> s));
+  }
+  const ByteSpan st = shard_->state();
+  const auto total = static_cast<std::uint32_t>(st.size());
+  for (int s = 24; s >= 0; s -= 8) {
+    out.push_back(static_cast<Byte>(total >> s));
+  }
+  for (int s = 24; s >= 0; s -= 8) {
+    out.push_back(static_cast<Byte>(offset >> s));
+  }
+  // An offset past the end gets an empty chunk; the reader sees it and fails.
+  if (offset < st.size()) {
+    const std::size_t n = std::min(kStateChunk, st.size() - offset);
+    const ByteSpan chunk = st.subspan(offset, n);
+    out.insert(out.end(), chunk.begin(), chunk.end());
+  }
   return out;
 }
 

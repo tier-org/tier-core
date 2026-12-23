@@ -53,12 +53,15 @@ class TransferProxy {
   // When this node runs the multisig shard itself it hands a client's shard
   // request to its own ShardService (a frame cannot be sent to oneself).
   using LocalShard = std::function<void(std::span<const Byte> frame)>;
-  // Module state queries: done(ok, seq, state-or-error-text).
-  using StateDone =
-      std::function<void(bool ok, std::uint64_t seq, std::vector<Byte> data)>;
-  // A replica on this node answers a query locally: given the nonce, the kState
-  // payload ([nonce][mda][seq][state]) ShardService::state_reply_payload makes.
-  using LocalState = std::function<std::vector<Byte>(std::span<const Byte> nonce)>;
+  // Module state queries, one chunk at a time: done(ok, seq, total, data) where
+  // `data` is the state bytes from the asked offset (ok) or an error text, and
+  // `total` the full encoded state size at `seq`.
+  using StateDone = std::function<void(bool ok, std::uint64_t seq,
+                                       std::uint32_t total, std::vector<Byte> data)>;
+  // A replica on this node answers a query locally: given the nonce and offset,
+  // the kState chunk payload ShardService::state_chunk_payload makes.
+  using LocalState = std::function<std::vector<Byte>(std::span<const Byte> nonce,
+                                                     std::uint32_t offset)>;
 
   TransferProxy(net::Node& node, codec::CommitteeVersion committee,
                 LocalVote local_vote = {}, LocalCommit local_commit = {},
@@ -81,14 +84,17 @@ class TransferProxy {
   void set_local_shard(LocalShard local) { local_shard_ = std::move(local); }
   void set_local_state(LocalState local) { local_state_ = std::move(local); }
 
-  // Read a module instance's live state: ask every reachable committee member
-  // (shard replica), and answer once replicas holding more than a third of the
-  // committee weight returned the same (seq, state) for `mda` - at least one of
-  // them is honest. Fails after the timeout or if the replicas disagree.
-  void query_module(const crypto::Digest256& mda, StateDone done);
+  // Read one chunk of a module instance's live state, from byte `offset`: ask
+  // every reachable committee member (shard replica), and answer once replicas
+  // holding more than a third of the committee weight returned the same (seq,
+  // total, chunk) for `mda` - at least one of them is honest. Fails after the
+  // timeout or if the replicas disagree. The reader stitches the chunks and
+  // starts over if their seq differ (the state changed in between).
+  void query_module(const crypto::Digest256& mda, std::uint32_t offset,
+                    StateDone done);
 
   // A kState answer arrived: `payload` is the shard_message frame after its two
-  // header bytes ([nonce:8][mda:32][seq:8][state]).
+  // header bytes ([nonce:8][mda:32][seq:8][total:4][offset:4][chunk]).
   void on_shard_state(const core::PeerId& from, std::span<const Byte> payload);
 
   // A transfer_vote arrived (wire Node::on_transfer_vote to this) from peer
@@ -135,8 +141,9 @@ class TransferProxy {
   struct QueryJob {
     std::uint64_t nonce = 0;
     crypto::Digest256 mda{};
+    std::uint32_t offset = 0;
     std::set<core::PeerId> sent;
-    // member -> (seq, state) it answered
+    // member -> (seq, [total][offset][chunk]) it answered
     std::map<core::PeerId, std::pair<std::uint64_t, std::vector<Byte>>> answers;
     Clock::time_point deadline;
     StateDone done;

@@ -278,18 +278,22 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
             return;
           }
           const gateway::Pubkey mda = msg.mda;
+          const std::uint32_t offset = msg.offset;
           if (!module_query_) {
             const std::string why = "module queries not available on this node";
-            reply(id, gateway::ModuleState{mda, false, 0,
+            reply(id, gateway::ModuleState{mda, false, 0, 0, offset,
                                            std::vector<Byte>(why.begin(), why.end())});
             return;
           }
-          module_query_(mda, [this, id, mda](bool ok, std::uint64_t seq,
-                                             std::vector<Byte> data) {
-            if (sessions_.find(id) != sessions_.end()) {
-              reply(id, gateway::ModuleState{mda, ok, seq, std::move(data)});
-            }
-          });
+          module_query_(mda, offset,
+                        [this, id, mda, offset](bool ok, std::uint64_t seq,
+                                                std::uint32_t total,
+                                                std::vector<Byte> data) {
+                          if (sessions_.find(id) != sessions_.end()) {
+                            reply(id, gateway::ModuleState{mda, ok, seq, total,
+                                                           offset, std::move(data)});
+                          }
+                        });
         } else {
           // Challenge/AuthOk/Deliver/SubmitResult/Error/LookupResult/NodeInfo/
           // ModuleState are server->client only.

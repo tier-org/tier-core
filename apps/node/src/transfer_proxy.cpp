@@ -24,6 +24,8 @@ constexpr std::uint8_t kShardKindSubmit = 2;
 constexpr std::uint8_t kShardKindQuery = 3;  // ShardService::Kind::kQuery
 // How long a module state query waits for enough matching answers.
 constexpr auto kQueryWindow = std::chrono::seconds(6);
+// kState chunk answer header: [nonce:8][mda:32][seq:8][total:4][offset:4].
+constexpr std::size_t kStateHeader = 8 + 32 + 8 + 4 + 4;
 
 std::vector<std::uint8_t> reason(const std::string& s) {
   return {s.begin(), s.end()};
@@ -281,11 +283,13 @@ void TransferProxy::tick_shard(Clock::time_point now,
   }
 }
 
-void TransferProxy::query_module(const crypto::Digest256& mda, StateDone done) {
+void TransferProxy::query_module(const crypto::Digest256& mda,
+                                 std::uint32_t offset, StateDone done) {
   QueryJob job;
   crypto::random_bytes(std::span<Byte>(reinterpret_cast<Byte*>(&job.nonce),
                                        sizeof job.nonce));
   job.mda = mda;
+  job.offset = offset;
   job.deadline = Clock::now() + kQueryWindow;
   job.done = std::move(done);
   query_jobs_.push_back(std::move(job));
@@ -295,7 +299,7 @@ void TransferProxy::query_module(const crypto::Digest256& mda, StateDone done) {
     for (std::size_t i = 0; i < nonce.size(); ++i) {
       nonce[i] = static_cast<Byte>(it->nonce >> (56 - 8 * i));
     }
-    const auto own = local_state_(nonce);
+    const auto own = local_state_(nonce, offset);
     add_answer(it, node_.peer_id(), own);
     // add_answer may have finished (and erased) the job.
   }
@@ -304,7 +308,7 @@ void TransferProxy::query_module(const crypto::Digest256& mda, StateDone done) {
 
 void TransferProxy::on_shard_state(const core::PeerId& from,
                                    std::span<const Byte> payload) {
-  if (payload.size() < 8 + 32 + 8 || weight_of_.count(from) == 0) {
+  if (payload.size() < kStateHeader || weight_of_.count(from) == 0) {
     return;  // malformed, or not from a committee member
   }
   std::uint64_t nonce = 0;
@@ -322,7 +326,7 @@ void TransferProxy::on_shard_state(const core::PeerId& from,
 void TransferProxy::add_answer(std::list<QueryJob>::iterator job,
                                const core::PeerId& from,
                                std::span<const Byte> payload) {
-  if (payload.size() < 8 + 32 + 8) {
+  if (payload.size() < kStateHeader) {
     return;
   }
   const auto mda = payload.subspan(8, 32);
@@ -333,8 +337,15 @@ void TransferProxy::add_answer(std::list<QueryJob>::iterator job,
   for (std::size_t i = 0; i < 8; ++i) {
     seq = (seq << 8) | payload[40 + i];
   }
-  const auto state = payload.subspan(48);
-  job->answers[from] = {seq, std::vector<Byte>(state.begin(), state.end())};
+  std::uint32_t offset = 0;
+  for (std::size_t i = 52; i < 56; ++i) {
+    offset = (offset << 8) | payload[i];
+  }
+  if (offset != job->offset) {
+    return;  // not the chunk we asked for
+  }
+  const auto body = payload.subspan(48);  // [total][offset][chunk]
+  job->answers[from] = {seq, std::vector<Byte>(body.begin(), body.end())};
 
   // More than a third of the weight on one identical answer: at least one
   // honest replica stands behind it.
@@ -351,7 +362,12 @@ void TransferProxy::add_answer(std::list<QueryJob>::iterator job,
     StateDone done = std::move(job->done);
     const auto result = mine;
     query_jobs_.erase(job);
-    done(true, result.first, result.second);
+    std::uint32_t total = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+      total = (total << 8) | result.second[i];
+    }
+    done(true, result.first, total,
+         std::vector<Byte>(result.second.begin() + 8, result.second.end()));
   }
 }
 
@@ -364,6 +380,9 @@ void TransferProxy::tick_queries(Clock::time_point now,
     frame.push_back(kShardKindQuery);
     for (int s = 56; s >= 0; s -= 8) {
       frame.push_back(static_cast<Byte>(job.nonce >> s));
+    }
+    for (int s = 24; s >= 0; s -= 8) {
+      frame.push_back(static_cast<Byte>(job.offset >> s));
     }
     for (const auto& id : reachable) {
       if (id != node_.peer_id() && job.sent.insert(id).second) {
@@ -382,7 +401,7 @@ void TransferProxy::tick_queries(Clock::time_point now,
                   std::to_string(job.answers.size()) + " answer(s)); retry";
     StateDone done = std::move(job.done);
     it = query_jobs_.erase(it);
-    done(false, 0, std::vector<Byte>(why.begin(), why.end()));
+    done(false, 0, 0, std::vector<Byte>(why.begin(), why.end()));
   }
 }
 

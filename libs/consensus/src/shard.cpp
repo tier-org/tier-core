@@ -177,6 +177,7 @@ std::vector<Byte> Shard::serve_sync(ByteSpan request) const {
   resp.committee_number = committee_.number;
   resp.committee_hash = req->committee_hash;
   resp.entries = log_->entries_after(req->after_seq, want);
+  trim_sync_response(resp, kSyncMaxResponseBytes);
   if (resp.entries.empty()) {
     return {};  // nothing past their point; no reply worth sending
   }

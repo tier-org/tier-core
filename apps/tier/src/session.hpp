@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -160,6 +161,16 @@ class Session {
 // for compatibility, 64 hex characters.
 [[nodiscard]] std::string address_of(const Ed25519PublicKey& pub);
 [[nodiscard]] std::optional<Ed25519PublicKey> parse_pubkey(const std::string& s);
+
+// Read a module's whole encoded state chunk by chunk: `ask(offset)` sends one
+// gateway ModuleQuery and returns its ModuleState answer (nullopt: no answer).
+// The chunks must all come from one committed seq; when the seq moves between
+// chunks (the state changed meanwhile) the read starts over, up to
+// kModuleStateAttempts times. ok=false outcomes carry the reason as text.
+inline constexpr int kModuleStateAttempts = 8;
+inline constexpr std::uint32_t kMaxModuleState = 64U * 1024U * 1024U;
+[[nodiscard]] std::optional<Session::ModuleStateOutcome> read_module_state(
+    const std::function<std::optional<gateway::ModuleState>(std::uint32_t)>& ask);
 
 // Read a module's live state without an identity of ours: authenticate with a
 // throwaway key (no directory enrollment, no registration) and ask once. The

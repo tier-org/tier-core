@@ -1454,9 +1454,9 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
       // to the shard as before.
       if (shard.service) {
         transfer_proxy->set_local_state(
-            [&shard](std::span<const std::uint8_t> nonce) {
-              return shard.service->state_reply_payload(
-                  tier::codec::ByteSpan(nonce.data(), nonce.size()));
+            [&shard](std::span<const std::uint8_t> nonce, std::uint32_t offset) {
+              return shard.service->state_chunk_payload(
+                  tier::codec::ByteSpan(nonce.data(), nonce.size()), offset);
             });
       }
       node.on_shard_message(
@@ -1502,16 +1502,16 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
     // Live state of a module (the foundation multisig), agreed by > 1/3 of the
     // committee weight; see TransferProxy::query_module.
     gateway->on_module_query(
-        [&transfer_proxy](const tier::gateway::Pubkey& mda,
+        [&transfer_proxy](const tier::gateway::Pubkey& mda, std::uint32_t offset,
                           tier::node::GatewayServer::ModuleStateDone done) {
           if (!transfer_proxy) {
             const std::string why = "no genesis for this network on this node";
-            done(false, 0, std::vector<std::uint8_t>(why.begin(), why.end()));
+            done(false, 0, 0, std::vector<std::uint8_t>(why.begin(), why.end()));
             return;
           }
           tier::crypto::Digest256 d{};
           std::copy(mda.begin(), mda.end(), d.begin());
-          transfer_proxy->query_module(d, std::move(done));
+          transfer_proxy->query_module(d, offset, std::move(done));
         });
     gateway->on_delegate([&node](const tier::gateway::Pubkey& pk,
                                  std::span<const std::uint8_t> credential) {

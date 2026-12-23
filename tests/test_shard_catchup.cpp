@@ -204,10 +204,54 @@ void test_catchup_rejects_tampered_request() {
   check(net.shards[3]->last_committed_seq() == 0, "no entry applied after tamper");
 }
 
+// A gap far longer than fits one peer frame: the server trims each response
+// to kSyncMaxResponseBytes (an oversize frame would drop the connection, so
+// the replica could never catch up), and the lagging replica converges over
+// several rounds.
+void test_catchup_large_gap() {
+  Net net(4);
+  net.down = 3;
+  constexpr std::uint64_t kRounds = 600;  // ~600 x ~0.4 KiB entries > 64 KiB
+  std::uint64_t expect = 0;
+  for (std::uint64_t i = 1; i <= kRounds; ++i) {
+    net.client_broadcast(be64_bytes(i));
+    expect += i;
+  }
+  check(net.shards[0]->last_committed_seq() == kRounds, "healthy committed all");
+
+  std::size_t rounds = 0;
+  bool fits = true;
+  bool trimmed = false;
+  while (net.shards[3]->last_committed_seq() < kRounds && rounds < 100) {
+    ++rounds;
+    const std::vector<Byte> req = net.shards[3]->sync_request(cns::kSyncMaxEntries);
+    const std::vector<Byte> resp = net.shards[0]->serve_sync(
+        ByteSpan(req.data(), req.size()));
+    if (resp.empty()) {
+      break;
+    }
+    fits = fits && resp.size() <= cns::kSyncMaxResponseBytes;
+    const auto decoded = cns::decode_sync_response(ByteSpan(resp.data(), resp.size()));
+    trimmed = trimmed ||
+              (decoded && decoded->entries.size() < cns::kSyncMaxEntries &&
+               net.shards[3]->last_committed_seq() + decoded->entries.size() <
+                   kRounds);
+    if (net.shards[3]->apply_sync(net.now, ByteSpan(resp.data(), resp.size())) == 0) {
+      break;
+    }
+  }
+  check(fits, "every sync response fits the byte budget");
+  check(trimmed, "a long gap is served in trimmed responses");
+  check(rounds > 1, "catch-up took several rounds");
+  check(net.shards[3]->last_committed_seq() == kRounds, "large gap caught up");
+  check(be64(net.shards[3]->state()) == expect, "large-gap state matches");
+}
+
 }  // namespace
 
 int main() {
   test_catchup();
+  test_catchup_large_gap();
   test_catchup_rejects_tampered_request();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d shard catch-up test(s) failed\n", g_failures);
