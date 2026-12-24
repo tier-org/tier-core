@@ -112,8 +112,23 @@ class Endpoint {
           callback);
 
   // Queue one length-prefixed frame to send on a connection. A bidi stream is
-  // opened lazily on first send if we initiated the connection.
-  void send(ConnId conn, std::span<const tier::crypto::Byte> payload);
+  // opened lazily on first send if we initiated the connection. A non-zero
+  // `tag` asks for the frame's fate: take_send_outcomes() later reports it
+  // delivered (the peer's QUIC stack acknowledged all of it) or undelivered
+  // (the connection was gone, or closed or died before that acknowledgement).
+  void send(ConnId conn, std::span<const tier::crypto::Byte> payload,
+            std::uint64_t tag = 0);
+
+  // The fate of each tagged frame decided since the last call.
+  struct SendOutcome {
+    std::uint64_t tag = 0;
+    bool delivered = false;
+  };
+  [[nodiscard]] std::vector<SendOutcome> take_send_outcomes();
+
+  // Close every connection now, each established one with a CONNECTION_CLOSE,
+  // so peers learn at once that we are gone (a node shutting down).
+  void close_all();
 
   // Queue a frame on every connection whose handshake has completed.
   void broadcast(std::span<const tier::crypto::Byte> payload);

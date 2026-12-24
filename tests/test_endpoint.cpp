@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <cstdio>
 #include <span>
 #include <vector>
@@ -30,6 +31,7 @@ int main() {
   tier::net::PeerId client_saw_peer{};
   bool server_done = false;
   bool client_done = false;
+  tier::net::ConnId client_conn = 0;
 
   // Ping/echo over a QUIC stream: client sends "ping", server echoes it.
   const std::vector<tier::crypto::Byte> ping{0x70, 0x69, 0x6E, 0x67};  // "ping"
@@ -44,6 +46,7 @@ int main() {
       [&](tier::net::ConnId conn, bool initiator, const tier::net::PeerId& peer) {
         client_saw_peer = peer;
         client_done = true;
+        client_conn = conn;
         if (initiator) {
           client.send(conn, ping);
         }
@@ -77,6 +80,47 @@ int main() {
   check(echo_received == ping, "echo payload matches the ping");
   check(client.last_negotiated_group() == "X25519MLKEM768",
         "key exchange negotiated the hybrid ML-KEM group");
+
+  // A tagged frame's fate. Delivered: the peer acknowledged it.
+  std::vector<tier::net::Endpoint::SendOutcome> outcomes;
+  const auto outcome_of = [&](std::uint64_t tag) -> int {  // -1 none, 0 lost, 1 delivered
+    for (const auto& o : outcomes) {
+      if (o.tag == tag) {
+        return o.delivered ? 1 : 0;
+      }
+    }
+    return -1;
+  };
+  (void)client.take_send_outcomes();
+  client.send(client_conn, ping, 1);
+  for (int i = 0; i < 4000 && outcome_of(1) < 0; ++i) {
+    client.poll(5);
+    server.poll(5);
+    for (const auto& o : client.take_send_outcomes()) {
+      outcomes.push_back(o);
+    }
+  }
+  check(outcome_of(1) == 1, "a tagged frame the peer acknowledged is reported delivered");
+
+  // Undelivered: the peer closed (close_all, as tierd does when it stops)
+  // before acknowledging; the frame dies with the connection.
+  server.close_all();
+  client.send(client_conn, ping, 2);
+  for (int i = 0; i < 4000 && outcome_of(2) < 0; ++i) {
+    client.poll(5);  // the server no longer polls: gone
+    for (const auto& o : client.take_send_outcomes()) {
+      outcomes.push_back(o);
+    }
+  }
+  check(outcome_of(2) == 0, "a frame the peer never acknowledged is reported undelivered");
+  check(client.connections().empty(), "the peer's CONNECTION_CLOSE closed the connection");
+
+  // Undelivered at once: the connection is already gone.
+  client.send(client_conn, ping, 3);
+  for (const auto& o : client.take_send_outcomes()) {
+    outcomes.push_back(o);
+  }
+  check(outcome_of(3) == 0, "a frame for a closed connection is reported undelivered");
 
   if (g_failures == 0) {
     std::puts("ok");

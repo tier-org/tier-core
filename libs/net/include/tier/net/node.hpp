@@ -69,6 +69,10 @@ class Node {
 
   void poll(int timeout_ms);
 
+  // Close every connection with a CONNECTION_CLOSE, so peers stop sending to
+  // us at once instead of waiting out the idle timeout (tierd stopping).
+  void close_all_connections();
+
   [[nodiscard]] const tier::core::Membership& membership() const noexcept;
   // Owner-signature checks run on gossiped membership records so far
   // (diagnostics and tests: unchanged records must not be re-checked).
@@ -796,6 +800,21 @@ class Node {
   // Client blobs that timed out, handed to the hook after the queue walk.
   std::vector<std::pair<tier::core::PeerId, std::vector<tier::crypto::Byte>>> undelivered_;
   void flush_undelivered();
+  // A gateway client's blob handed to a connection, kept until the peer's QUIC
+  // stack acknowledges it (Endpoint::send's tag). If the connection dies first
+  // (the peer's node stopped or crashed: we may write into a dead connection
+  // until its idle timeout), the blob is sent again or kept by keepers.
+  struct BlobInFlight {
+    tier::core::PeerId to{};
+    ConnId conn = 0;  // the connection it was handed to
+    tier::msg::Suite suite{};
+    std::vector<tier::crypto::Byte> plaintext;
+  };
+  std::map<std::uint64_t, BlobInFlight> blobs_in_flight_;
+  std::uint64_t next_send_tag_ = 1;
+  void service_send_outcomes();
+  // [kAppKindClient][user][src][blob]: queue the blob for the undelivered hook.
+  void note_undelivered_blob(const std::vector<tier::crypto::Byte>& plaintext);
   // Per reporting peer, the set of addresses it has observed us at
   // (observed_addr). A peer that has connected to us over both IPv4 and IPv6
   // reports each, so this accumulates rather than overwrites.

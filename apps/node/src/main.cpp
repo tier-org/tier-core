@@ -1,9 +1,11 @@
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -61,6 +63,23 @@
 #include "witness_json.hpp"
 
 namespace {
+
+std::atomic<bool> g_stop{false};
+
+void on_stop_signal(int /*sig*/) { g_stop.store(true); }
+
+// SIGINT/SIGTERM end the main loop, so tierd closes its connections with a
+// CONNECTION_CLOSE (peers stop sending to it at once, instead of writing into
+// a dead connection until its idle timeout) and its stores close cleanly. No
+// SA_RESTART: the loop's epoll_wait returns EINTR and the loop re-checks.
+void install_stop_handlers() {
+  struct sigaction sa{};
+  sa.sa_handler = on_stop_signal;
+  ::sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  ::sigaction(SIGINT, &sa, nullptr);
+  ::sigaction(SIGTERM, &sa, nullptr);
+}
 
 std::string join_addresses(const std::vector<std::string>& addresses) {
   std::string out;
@@ -1680,7 +1699,8 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   tier::net::HttpListener* const status_listener = ptr_or_null(witness_http);
   tier::node::ShardService* const shard_service = shard.service.get();
   auto last_status = std::chrono::steady_clock::now();
-  for (;;) {
+  install_stop_handlers();
+  while (!g_stop.load()) {
     node.poll(200);
     // Route any user messages that arrived during the poll to their handlers
     // (delivering to live subscribers, emitting receipts). Sequential for now.
@@ -1739,6 +1759,10 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
       last_status = now;
     }
   }
+  std::printf("tierd: stopping; closing %zu connection(s)\n", node.connected_peers().size());
+  std::fflush(stdout);
+  node.close_all_connections();
+  return 0;
 }
 
 bool parse_port(std::string_view text, std::uint16_t& out) {

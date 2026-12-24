@@ -375,10 +375,29 @@ propose val2 "$bob_addr" 1 >/dev/null || true
 wd="$proposal"
 t val2 wallet multisig withdraw signer "$ms" "$wd" >/dev/null 2>&1 || true
 receive_signers
+# The executor (val1) must hold the proposal and its withdrawal before it can
+# refuse it: take in what arrives until then, and say how long that took.
+start=$(date +%s)
+deadline=$(( start + delivery_timeout ))
+until t val1 wallet multisig show "$ms" 2>/dev/null | grep -q "^  $wd .*\[withdrawn\]"; do
+  if [ "$(date +%s)" -ge "$deadline" ]; then
+    echo "  (val1 did not get proposal $wd and its withdrawal in ${delivery_timeout}s)"
+    break
+  fi
+  t val1 wallet receive signer --wait 3 >/dev/null 2>&1 || true
+done
+[ "$(date +%s)" -lt "$deadline" ] \
+  && echo "  (val1 held proposal $wd and its withdrawal after $(( $(date +%s) - start ))s)"
 if says "withdrawn" vote val1 approve "$wd"; then
   ok "the executor does not pay a withdrawn proposal"
 else
   bad "a withdrawn proposal was not refused"
+  echo "  --- val1 multisig state:"
+  t val1 wallet multisig show "$ms" 2>&1 | sed 's/^/  | /' || true
+  echo "  --- val2, val1 tierd: client-message delivery lines"
+  compose logs val2 val1 2>&1 \
+    | grep -E "node: a client message|keeper: (keeping|the undelivered|an undelivered)" \
+    | sed 's/^/  | /' || true
 fi
 
 echo
@@ -526,11 +545,21 @@ t bob msg recv bobm --wait 1 >/dev/null 2>&1 || true
 # While bob is up: tierd on val1 learns bob's keys (cached for 10 minutes).
 t val1 msg send v1 "$bob_addr" online-hello >/dev/null 2>&1 || true
 t bob msg recv bobm --wait 3 >/dev/null 2>&1 || true
+kept_before="$(compose logs val1 2>&1 | grep -c "keeper: the undelivered message is kept" || true)"
 compose stop bob >/dev/null 2>&1
 out="$(t val1 msg send v1 "$bob_addr" offline-hello 2>&1 || true)"
 printf '%s\n' "$out"
 echo "  (waiting for the undelivered message to reach the keepers)"
-sleep 30
+start=$(date +%s)
+until [ "$(compose logs val1 2>&1 | grep -c "keeper: the undelivered message is kept" || true)" \
+        -gt "$kept_before" ]; do
+  if [ "$(( $(date +%s) - start ))" -ge "$delivery_timeout" ]; then
+    echo "  (val1 did not report the message kept in ${delivery_timeout}s)"
+    break
+  fi
+  sleep 2
+done
+echo "  ($(( $(date +%s) - start ))s after the send)"
 compose start bob >/dev/null 2>&1
 start=$(date +%s)
 until [ "$(connected_count bob)" -ge 1 ] 2>/dev/null; do
@@ -549,8 +578,10 @@ if printf '%s\n' "$out" | grep "offline-hello" | grep -q "kept by keepers"; then
   ok "bob took the message the keepers kept while his node was down"
 else
   bad "the message sent while bob was down did not arrive through keepers"
-  echo "  --- val1 tierd: keeper lines (none: tierd never saw it undelivered)"
-  compose logs val1 2>&1 | grep -E "keeper: (keeping|the undelivered|an undelivered)" | sed 's/^/  | /' || true
+  echo "  --- val1 tierd: delivery and keeper lines (none: tierd never saw it undelivered)"
+  compose logs val1 2>&1 \
+    | grep -E "node: a client message|keeper: (keeping|the undelivered|an undelivered)" \
+    | sed 's/^/  | /' || true
 fi
 
 echo

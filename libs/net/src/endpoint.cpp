@@ -221,6 +221,8 @@ struct Endpoint::Impl {
       // The send-queue bound never drops these under a gossip backlog, so a
       // liveness probe is not starved by a flood of membership snapshots.
       bool control = false;
+      // Non-zero: the sender asked for this frame's fate (Endpoint::send).
+      std::uint64_t tag = 0;
     };
     std::deque<OutChunk> out;          // queued/in-flight outbound chunks
     std::uint64_t appended = 0;        // absolute offset for the next chunk
@@ -346,7 +348,8 @@ struct Endpoint::Impl {
   std::map<std::string, ConnId> conn_by_cid;
 
   Connection* find_by_id(ConnId id) noexcept;
-  void send(ConnId id, std::span<const Byte> payload);
+  void send(ConnId id, std::span<const Byte> payload, std::uint64_t tag);
+  void close_all();
   void broadcast(std::span<const Byte> payload);
   std::vector<std::pair<ConnId, PeerId>> connections() const;
   std::optional<std::string> remote_address(ConnId id) const;
@@ -358,6 +361,12 @@ struct Endpoint::Impl {
   std::size_t completed = 0;
   std::string last_group;
   std::vector<Endpoint::ProbeOutcome> probe_results;
+  std::vector<Endpoint::SendOutcome> send_outcomes;
+  void outcome(std::uint64_t tag, bool delivered) {
+    if (tag != 0) {
+      send_outcomes.push_back(Endpoint::SendOutcome{tag, delivered});
+    }
+  }
 };
 
 namespace {
@@ -909,6 +918,7 @@ void Endpoint::Impl::flush_writes() {
     // Drop chunks ngtcp2 has fully acknowledged; it no longer references them.
     while (!c->out.empty() &&
            c->out.front().base + c->out.front().data.size() <= c->total_acked) {
+      outcome(c->out.front().tag, true);
       c->out.pop_front();
     }
     for (;;) {
@@ -1005,6 +1015,12 @@ void Endpoint::Impl::reap_closed() {
       for (const std::string& key : c->cids) {
         conn_by_cid.erase(key);
       }
+      // A tagged frame the peer did not acknowledge in full dies with the
+      // connection: its sender learns that it was not delivered.
+      for (const auto& ch : c->out) {
+        outcome(ch.tag, ch.base + ch.data.size() <= c->total_acked);
+      }
+      c->out.clear();
     }
   }
   std::erase_if(conns, [](const std::unique_ptr<Connection>& c) {
@@ -1083,9 +1099,10 @@ Endpoint::Impl::Connection* Endpoint::Impl::find_by_id(ConnId id) noexcept {
   return nullptr;
 }
 
-void Endpoint::Impl::send(ConnId id, std::span<const Byte> payload) {
+void Endpoint::Impl::send(ConnId id, std::span<const Byte> payload, std::uint64_t tag) {
   Connection* const c = find_by_id(id);
   if (c == nullptr) {
+    outcome(tag, false);  // closed or reaped since the caller looked
     return;
   }
   // Open our own bidi stream on first send if none is associated yet (the
@@ -1093,6 +1110,7 @@ void Endpoint::Impl::send(ConnId id, std::span<const Byte> payload) {
   if (c->stream_id < 0) {
     std::int64_t stream_id = -1;
     if (ngtcp2_conn_open_bidi_stream(c->conn, &stream_id, nullptr) != 0) {
+      outcome(tag, false);
       return;
     }
     c->stream_id = stream_id;
@@ -1102,6 +1120,7 @@ void Endpoint::Impl::send(ConnId id, std::span<const Byte> payload) {
   // within budget via encode_membership_messages; this guards the send API so
   // local code can never put an invalid frame on the wire. Drop it here.
   if (payload.size() > framing::kMaxFrameLen) {
+    outcome(tag, false);
     return;
   }
   // Classify the message so the queue bound can protect SWIM control traffic:
@@ -1130,6 +1149,7 @@ void Endpoint::Impl::send(ConnId id, std::span<const Byte> payload) {
       c->write_cursor, c->total_acked, static_cast<std::uint64_t>(framed.size()),
       kMaxSendQueueBytes, sendq::kControlReserveBytes, is_control);
   for (std::size_t i = 0; i < decision.drop_from_back; ++i) {
+    outcome(c->out.back().tag, false);
     c->out.pop_back();
     c->appended = c->out.empty()
                       ? c->write_cursor
@@ -1140,12 +1160,14 @@ void Endpoint::Impl::send(ConnId id, std::span<const Byte> payload) {
     // droppable bulk reaches here: a genuine, undroppable backlog (in flight or
     // queued control), so the peer is not draining and is dropped.
     c->closing = true;
+    outcome(tag, false);
     return;
   }
   if (decision.decision == sendq::Decision::reject) {
     // Bulk that does not fit its budget (cap - reserve) even after shedding the
     // droppable tail: drop this snapshot but keep the connection and the control
     // reserve intact. The next gossip round carries fresh state.
+    outcome(tag, false);
     return;
   }
 
@@ -1155,6 +1177,7 @@ void Endpoint::Impl::send(ConnId id, std::span<const Byte> payload) {
   chunk.base = c->appended;
   chunk.data = std::move(framed);
   chunk.control = is_control;
+  chunk.tag = tag;
   c->appended += chunk.data.size();
   c->out.push_back(std::move(chunk));
 }
@@ -1162,9 +1185,23 @@ void Endpoint::Impl::send(ConnId id, std::span<const Byte> payload) {
 void Endpoint::Impl::broadcast(std::span<const Byte> payload) {
   for (auto& c : conns) {
     if (!c->closing && c->handshake_done && !c->probe) {
-      send(c->id, payload);
+      send(c->id, payload, 0);
     }
   }
+}
+
+void Endpoint::Impl::close_all() {
+  for (auto& c : conns) {
+    if (c->closing) {
+      continue;
+    }
+    if (c->handshake_done) {
+      write_close(*c);  // one CONNECTION_CLOSE datagram, now
+    } else {
+      c->closing = true;
+    }
+  }
+  reap_closed();
 }
 
 std::vector<std::pair<ConnId, PeerId>> Endpoint::Impl::connections() const {
@@ -1261,9 +1298,18 @@ void Endpoint::on_message(
   impl_->on_message = std::move(callback);
 }
 
-void Endpoint::send(ConnId conn, std::span<const tier::crypto::Byte> payload) {
-  impl_->send(conn, payload);
+void Endpoint::send(ConnId conn, std::span<const tier::crypto::Byte> payload,
+                    std::uint64_t tag) {
+  impl_->send(conn, payload, tag);
 }
+
+std::vector<Endpoint::SendOutcome> Endpoint::take_send_outcomes() {
+  std::vector<SendOutcome> out;
+  out.swap(impl_->send_outcomes);
+  return out;
+}
+
+void Endpoint::close_all() { impl_->close_all(); }
 
 void Endpoint::broadcast(std::span<const tier::crypto::Byte> payload) {
   impl_->broadcast(payload);

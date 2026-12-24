@@ -4,6 +4,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <map>
 #include <optional>
@@ -448,6 +449,7 @@ void Node::poll(int timeout_ms) {
     conn_by_peer_[id] = conn;
     neighbors.push_back(id);
   }
+  service_send_outcomes();  // after the refresh: a dead connection is gone
 
   const auto now = std::chrono::steady_clock::now();
   autodial(now);
@@ -1142,17 +1144,7 @@ void Node::service_pending_sends(std::chrono::steady_clock::time_point now) {
                                  if (now < m.deadline) {
                                    return false;
                                  }
-                                 constexpr std::size_t kHead = 1 + 2 * sizeof(tier::core::PeerId);
-                                 if (on_client_blob_undelivered_ && m.plaintext.size() > kHead &&
-                                     m.plaintext[0] == kAppKindClient) {
-                                   tier::core::PeerId user{};
-                                   std::copy_n(m.plaintext.begin() + 1, user.size(), user.begin());
-                                   undelivered_.emplace_back(
-                                       user, std::vector<tier::crypto::Byte>(
-                                                 m.plaintext.begin() +
-                                                     static_cast<std::ptrdiff_t>(kHead),
-                                                 m.plaintext.end()));
-                                 }
+                                 note_undelivered_blob(m.plaintext);
                                  return true;
                                }),
                 queue.end());
@@ -2205,8 +2197,65 @@ bool Node::deliver_sealed(const tier::core::PeerId& to, tier::msg::Suite suite,
   recipient.keys = keys->second;
   const std::vector<tier::crypto::Byte> sealed =
       tier::msg::seal(identity_, network_, suite, recipient, plaintext);
-  endpoint_.send(conn->second, sealed);
+  // A gateway client's blob is kept until the peer acknowledges it.
+  constexpr std::size_t kHead = 1 + 2 * sizeof(tier::core::PeerId);
+  std::uint64_t tag = 0;
+  if (plaintext.size() > kHead && plaintext[0] == kAppKindClient) {
+    tag = next_send_tag_++;
+    blobs_in_flight_.emplace(
+        tag, BlobInFlight{to, conn->second, suite, std::vector<tier::crypto::Byte>(plaintext.begin(),
+                                                                     plaintext.end())});
+  }
+  endpoint_.send(conn->second, sealed, tag);
   return true;
+}
+
+void Node::service_send_outcomes() {
+  for (const auto& o : endpoint_.take_send_outcomes()) {
+    const auto it = blobs_in_flight_.find(o.tag);
+    if (it == blobs_in_flight_.end()) {
+      continue;
+    }
+    BlobInFlight b = std::move(it->second);
+    blobs_in_flight_.erase(it);
+    if (o.delivered) {
+      continue;
+    }
+    if (const auto c = conn_by_peer_.find(b.to); c != conn_by_peer_.end() && c->second == b.conn) {
+      // The connection lives on but refused this frame: sending it again
+      // would be refused again, so the keepers take it.
+      std::fprintf(stderr, "node: a client message (%zu bytes) to %02x%02x%02x%02x was "
+                   "refused by the connection; handing it to the keepers\n",
+                   b.plaintext.size(), b.to[0], b.to[1], b.to[2], b.to[3]);
+      note_undelivered_blob(b.plaintext);
+      continue;
+    }
+    // The connection died before the peer acknowledged it (its node stopped
+    // or crashed). Queue it again: delivered if the peer comes back in time,
+    // else the undelivered hook (keepers) when the queue times out.
+    std::fprintf(stderr, "node: a client message (%zu bytes) to %02x%02x%02x%02x was lost "
+                 "with its connection; sending it again\n",
+                 b.plaintext.size(), b.to[0], b.to[1], b.to[2], b.to[3]);
+    (void)send_framed(b.to, b.suite, std::move(b.plaintext));
+  }
+}
+
+void Node::note_undelivered_blob(const std::vector<tier::crypto::Byte>& plaintext) {
+  constexpr std::size_t kHead = 1 + 2 * sizeof(tier::core::PeerId);
+  if (!on_client_blob_undelivered_ || plaintext.size() <= kHead ||
+      plaintext[0] != kAppKindClient) {
+    return;
+  }
+  tier::core::PeerId user{};
+  std::copy_n(plaintext.begin() + 1, user.size(), user.begin());
+  undelivered_.emplace_back(
+      user, std::vector<tier::crypto::Byte>(
+                plaintext.begin() + static_cast<std::ptrdiff_t>(kHead), plaintext.end()));
+}
+
+void Node::close_all_connections() {
+  endpoint_.close_all();
+  conn_by_peer_.clear();
 }
 
 Node::SendResult Node::send_framed(const tier::core::PeerId& to,
