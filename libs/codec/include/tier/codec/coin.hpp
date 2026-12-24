@@ -13,6 +13,7 @@ class Decoder;
 
 inline constexpr std::string_view kCoinDomain = "tier-coin-v1";
 inline constexpr std::string_view kModuleAddressDomain = "tier-mda-v1";
+inline constexpr std::string_view kMarkerDomain = "tier-marker-v1";
 
 // Reserved owner.kind values (payments-v0 2.2 + stateful-modules sections 8/10).
 // The codec carries kind as an opaque u8; which values are valid, and how each
@@ -52,5 +53,14 @@ void encode_owner(Encoder& e, const Owner& owner);
 // stateful-modules-shards-design.md section 8.
 [[nodiscard]] tier::crypto::Digest256 compute_module_address(
     std::uint16_t module_type, ByteSpan seeds);
+
+// A marker: a zero-value, one-time "coin" of a module instance. A transaction
+// spends it as an input like any coin, so the validators' double-spend guard
+// (lock / spent by coin_id) lets each marker be used exactly once - the
+// module's replay protection with no state of its own. Its id is derived, never
+// created by a transaction:
+//   coin_id = tagged_hash("tier-marker-v1", module_id || marker)
+[[nodiscard]] tier::crypto::Digest256 compute_marker_coin_id(
+    const tier::crypto::Digest256& module_id, const tier::crypto::Digest256& marker);
 
 }  // namespace tier::codec

@@ -1,11 +1,12 @@
-# Local playground that mirrors mainnet: four validators (preset "validator",
+# Local playground that mirrors mainnet: four validators ("validator" roles + keeper,
 # the packaged config layout, genesis at the packaged path) and two plain client
 # nodes for people who send messages and money. Driven by playground.sh; see
 # README.md for the walk-through.
 #
 # Like production:
-#   - each node reads /etc/tier/tierd.toml (preset + network + seeds) - nothing
-#     about payments or the shard is configured; they switch on from genesis;
+#   - each node reads /etc/tier/tierd.toml (roles + network + seeds) - nothing
+#     about payments, the registry or keepers is configured; they switch on
+#     from genesis;
 #   - genesis is found at /usr/share/tier/genesis/localnet.json (the packaged
 #     path); the emission goes to the 2-of-4 multisig of the signers;
 #   - node keys live in /var/lib/tier/node_key, user keys in /root/.tier, the
@@ -31,8 +32,8 @@ x-node: &node
   init: true
   restart: unless-stopped
   environment:
-    # The harness image presets roles for the e2e gates; clear it so the preset
-    # in /etc/tier/tierd.toml decides, exactly as on a packaged host.
+    # The harness image presets roles for the e2e gates; clear it so
+    # /etc/tier/tierd.toml decides, exactly as on a packaged host.
     TIER_ROLES: ""
     # The one deviation from mainnet: the network name. tierd also has it in
     # its config, but the `tier` client reads only this variable (on mainnet

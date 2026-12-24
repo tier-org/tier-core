@@ -384,6 +384,8 @@ std::optional<ControlType> peek_control_type(std::span<const std::uint8_t> in) {
       return ControlType::transfer_commit;
     case static_cast<std::uint8_t>(ControlType::shard_message):
       return ControlType::shard_message;
+    case static_cast<std::uint8_t>(ControlType::keeper_message):
+      return ControlType::keeper_message;
     default:
       return std::nullopt;
   }

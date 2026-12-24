@@ -1,8 +1,10 @@
 #include "tier/ledger/spend.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <set>
 
 #include "tier/codec/coin.hpp"
 #include "tier/codec/decoder.hpp"
@@ -20,6 +22,8 @@ using tier::codec::InputSource;
 // Generous per-sub-object cap for the wrapper decode (a body or certificate is
 // at most a few KiB); guards against a hostile length prefix.
 constexpr std::size_t kMaxBlob = std::size_t{1} << 20;
+// One module authorization per instance; a transfer has at most 16 inputs.
+constexpr std::size_t kMaxModuleAuths = tier::codec::kMaxTransferInputs;
 
 std::size_t transaction_input_count(const TransferBody& body) {
   std::size_t n = 0;
@@ -56,6 +60,11 @@ std::vector<tier::crypto::Byte> encode_transfer(const Transfer& t) {
     e.bytes_u32(tier::codec::encode_transfer_body(p.parent));
     e.bytes_u32(tier::codec::encode_certificate(p.cert));
   }
+  e.count_u8(t.module_auths.size());
+  for (const auto& a : t.module_auths) {
+    e.fixed(a.module_id);
+    e.bytes_u32(a.auth);
+  }
   return e.take();
 }
 
@@ -89,6 +98,15 @@ std::optional<Transfer> decode_transfer(tier::crypto::ByteSpan input) {
         return std::nullopt;
       }
       t.input_proofs.push_back(InputProof{std::move(*parent), std::move(*cert)});
+    }
+    const std::size_t n_auth = d.count_u8(kMaxModuleAuths);
+    t.module_auths.reserve(n_auth);
+    for (std::size_t j = 0; j < n_auth; ++j) {
+      ModuleAuth a;
+      a.module_id = d.fixed<tier::crypto::kDigest256Size>();
+      const auto auth = d.bytes_u32(kMaxBlob);
+      a.auth.assign(auth.begin(), auth.end());
+      t.module_auths.push_back(std::move(a));
     }
     d.expect_end();
     return t;
@@ -132,12 +150,27 @@ ValidateResult validate_transfer(const Transfer& transfer,
 
   std::map<std::uint32_t, std::uint64_t> in_sum;
   std::map<std::uint32_t, std::uint64_t> out_sum;
+  std::set<Digest256> modules;  // module instances the inputs spend from
 
   std::size_t proof_idx = 0;
   for (std::size_t i = 0; i < body.inputs.size(); ++i) {
     const InputRef& in = body.inputs[i];
     Output coin;  // the creating output: owner, asset_id, amount
 
+    if (in.source == InputSource::marker) {
+      // A module's one-time marker: no value, no proof, no witness; the
+      // module's authorization covers it and the double-spend guard makes it
+      // single-use.
+      if (in.coin_id != tier::codec::compute_marker_coin_id(in.module_id, in.marker)) {
+        return reject("marker coin_id mismatch");
+      }
+      if (in.owner_pub != tier::crypto::Ed25519PublicKey{} ||
+          transfer.witnesses[i] != Signature{}) {
+        return reject("marker input owner_pub and witness must be zero");
+      }
+      modules.insert(in.module_id);
+      continue;
+    }
     if (in.source == InputSource::genesis) {
       auto out = genesis.output(in.genesis_index);
       if (!out) {
@@ -175,9 +208,9 @@ ValidateResult validate_transfer(const Transfer& transfer,
     }
 
     // Authorization. kind=1 (single key): the owner signs tx_hash. kind=module
-    // (MDA): keyless - the owning shard authorizes the spend under consensus, so
-    // the owner_pub and witness slots are unused (required zero for one canonical
-    // form) and the injected module authority must attest this tx_hash.
+    // (MDA): keyless - the owner_pub and witness slots are unused (required zero
+    // for one canonical form) and the instance's ModuleAuth, checked below by
+    // the module authority, authorizes the whole transfer.
     if (coin.owner.kind == tier::codec::kOwnerKindSingleKey) {
       if (tier::crypto::sha256(in.owner_pub) != coin.owner.id) {
         return reject("owner key does not match coin owner");
@@ -193,16 +226,30 @@ ValidateResult validate_transfer(const Transfer& transfer,
       if (transfer.witnesses[i] != Signature{}) {
         return reject("module input witness must be zero");
       }
-      if (module_authority == nullptr ||
-          !module_authority->authorizes(coin.owner, tx_hash)) {
-        return reject("module spend not authorized");
-      }
+      modules.insert(coin.owner.id);
     } else {
       return reject("unsupported owner kind");
     }
 
     if (!add_checked(in_sum[coin.asset_id], coin.amount)) {
       return reject("input amount overflow");
+    }
+  }
+
+  // Exactly one authorization per module instance spent from, each accepted by
+  // the module.
+  if (transfer.module_auths.size() != modules.size()) {
+    return reject("module authorization count mismatch");
+  }
+  for (const auto& a : transfer.module_auths) {
+    if (modules.erase(a.module_id) != 1) {
+      return reject("module authorization for an instance not spent from");
+    }
+    if (module_authority == nullptr ||
+        !module_authority->authorizes(
+            a.module_id, body, tx_hash,
+            tier::crypto::ByteSpan(a.auth.data(), a.auth.size()))) {
+      return reject("module spend not authorized");
     }
   }
 

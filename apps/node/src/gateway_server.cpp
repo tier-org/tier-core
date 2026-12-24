@@ -292,9 +292,31 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
                                                            std::move(data)});
                           }
                         });
+        } else if constexpr (std::is_same_v<T, gateway::KeeperRequest>) {
+          if (!s.authed) {
+            reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
+            return;
+          }
+          const std::uint32_t tag = msg.tag;
+          if (!keeper_) {
+            const std::string why = "keeper storage not available on this node";
+            gateway::KeeperReply r;
+            r.tag = tag;
+            r.op = msg.op;
+            r.replica = msg.replica;
+            r.data.assign(why.begin(), why.end());
+            reply(id, r);
+            return;
+          }
+          keeper_(msg, [this, id, tag](gateway::KeeperReply r) {
+            if (sessions_.find(id) != sessions_.end()) {
+              r.tag = tag;
+              reply(id, r);
+            }
+          });
         } else {
           // Challenge/AuthOk/Deliver/SubmitResult/Error/LookupResult/NodeInfo/
-          // ModuleState are server->client only.
+          // ModuleState/KeeperReply are server->client only.
           reply(id, gateway::Error{kErrProtocol, "unexpected message"});
           listener_.close(id);
         }

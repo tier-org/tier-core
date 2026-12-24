@@ -243,6 +243,14 @@ class Node {
                          std::span<const tier::crypto::Byte> payload)>
           cb);
 
+  // Keeper storage traffic (ControlType::keeper_message): the full frame with
+  // its authenticated sender. The keeper codec lives in the callback (libs/keeper,
+  // apps/node keeper_service); one-way like shard messages.
+  void on_keeper_message(
+      std::function<void(const tier::core::PeerId& from,
+                         std::span<const tier::crypto::Byte> payload)>
+          cb);
+
   // Send pre-encoded control-plane bytes to a connected peer (the client uses
   // this to push a transfer_submit or transfer_commit; the bytes are opaque to
   // libs/net). Returns false if there is no live connection to `peer` - the
@@ -772,6 +780,8 @@ class Node {
   std::function<void(const tier::core::PeerId&,
                      std::span<const tier::crypto::Byte>)>
       on_shard_message_;
+  std::function<void(const tier::core::PeerId&, std::span<const tier::crypto::Byte>)>
+      on_keeper_message_;
   // Per reporting peer, the set of addresses it has observed us at
   // (observed_addr). A peer that has connected to us over both IPv4 and IPv6
   // reports each, so this accumulates rather than overwrites.

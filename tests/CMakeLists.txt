@@ -134,6 +134,11 @@ add_executable(test_multisig_module test_multisig_module.cpp)
 target_link_libraries(test_multisig_module PRIVATE tier::module_multisig tier::state tier::ledger tier::codec tier::crypto tier::options)
 add_test(NAME multisig_module COMMAND test_multisig_module)
 
+# Keepers: records, placement, signed access, frames, the SQLite store.
+add_executable(test_keeper test_keeper.cpp)
+target_link_libraries(test_keeper PRIVATE tier::keeper tier::core tier::codec tier::crypto tier::options)
+add_test(NAME keeper COMMAND test_keeper)
+
 # Shard consensus (libs/consensus) M2: minimal PBFT over an in-memory network.
 add_executable(test_pbft test_pbft.cpp)
 target_link_libraries(test_pbft PRIVATE tier::consensus tier::ledger tier::codec tier::crypto tier::options)

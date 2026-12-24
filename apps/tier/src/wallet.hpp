@@ -90,9 +90,9 @@ std::optional<PlannedSpend> plan_payment_to(const Wallet& w,
                                             std::uint64_t fee, std::string& err);
 
 // A payment parcel is an encoded transfer_commit (a wallet's own transfer),
-// or a bare commit [0xB1][body:bytes_u32][certificate:bytes_u32] - what a
-// multisig payout is delivered as (the multisig's input proofs are not the
-// recipient's business). Both carry what a later spend of the coin needs.
+// or a bare commit (keeper::encode_bare_commit: body + certificate) - what a
+// multisig payout is delivered as and what keepers keep. Both carry what a
+// later spend of the coin needs.
 [[nodiscard]] std::vector<std::uint8_t> encode_bare_commit(
     const tier::ledger::TransferBody& body, const tier::codec::Certificate& cert);
 // Either form; a bare commit has no witnesses or input proofs in `transfer`.
@@ -120,53 +120,121 @@ void apply_own_spend(Wallet& w, const PlannedSpend& spend,
 // Take in a received parcel: verify it and record every output we own, and
 // mark any of our coins it consumed as spent. Returns the coins added (empty
 // if the parcel is invalid or pays us nothing). Also used on our own commits.
-// (A multisig's coins live in its shard state, not in any wallet.)
 std::vector<tier::cli::WalletCoin> ingest_parcel(
     Wallet& w, const std::vector<std::uint8_t>& parcel);
+// The same for the coins of another owner the wallet keeps (a multisig's
+// coins: owner kind module, id = its MDA).
+std::vector<tier::cli::WalletCoin> ingest_parcel_for(
+    Wallet& w, const std::vector<std::uint8_t>& parcel, const tier::ledger::Owner& owner);
 
 // ---- Multisig ----
 //
-// A multisig's whole state (signers, proposals, coins, balances) lives in its
-// shard; the wallet only keeps labels for the instances it tracks. Members act
-// with signed requests (multisig::encode_signed) sent as shard_message/kSubmit
-// frames through tierd (Session::submit_shard); the shard executes approved
-// proposals itself (see docs-internal/multisig-v2-design.md).
+// The network keeps per multisig only its signer set and its executor (the
+// registry shard, multisig::RegistryModule). Its coins are kept by keepers
+// (records for its address), proposals and votes travel between the members as
+// signed parcels (and optionally through keepers), and the executor - one
+// member at a time, chosen in the registry - turns an approved payout into
+// transfers the members' signatures authorize. See
+// docs-internal/multisig-v2-design.md.
 
-// The single multisig module in genesis. nullopt (with `err`) if there is none
-// or more than one.
-std::optional<tier::ledger::GenesisModule> genesis_multisig(
-    const tier::ledger::GenesisFile& genesis, std::string& err);
+// The multisig modules genesis declares.
+[[nodiscard]] std::vector<tier::ledger::GenesisModule> genesis_multisigs(
+    const tier::ledger::GenesisFile& genesis);
 
-// Track the genesis multisig in `store` as "foundation" (or
-// "foundation-<mda8>" if that label is taken), unless already tracked.
+// Track every genesis multisig in `store`: "foundation" for the first (or
+// "foundation-<mda8>" when taken), unless already tracked.
 void register_genesis_multisig(tier::cli::WalletStore& store,
                                const tier::ledger::GenesisFile& genesis);
 
-// Wrap a module request as [ControlType::shard_message][kSubmit][request].
+// Wrap a registry request as [ControlType::shard_message][kSubmit][request].
 [[nodiscard]] std::vector<std::uint8_t> shard_submit_frame(
     const std::vector<std::uint8_t>& request);
-
-// A signed multisig request of member `member` (its index in the signer set
-// of config epoch `epoch`), signed by `signer`.
-[[nodiscard]] std::vector<std::uint8_t> multisig_request(
-    const tier::crypto::Digest256& mda, std::uint64_t epoch, std::uint16_t member,
-    std::uint64_t nonce, std::uint8_t op, const std::vector<std::uint8_t>& body,
-    const tier::crypto::NodeIdentity& signer);
 
 // The position of `key` in a signer set, or nullopt.
 [[nodiscard]] std::optional<std::uint16_t> member_index(
     const std::vector<tier::crypto::Ed25519PublicKey>& members,
     const tier::crypto::Ed25519PublicKey& key);
 
-// A payment of a spend proposal to a tier address (a person: the key is the
-// hint) or a multisig address. nullopt for a bad address or a zero amount.
-[[nodiscard]] std::optional<tier::modules::multisig::PayOutput> payout_to(
-    const std::string& address, std::uint64_t amount);
+// A payment to a tier address (a person: the key is the hint) or a multisig
+// address. nullopt for a bad address or a zero amount.
+[[nodiscard]] std::optional<tier::modules::multisig::Payment> payment_to(
+    const std::string& address, std::uint64_t amount, std::uint32_t asset_id = 0);
 
-// A payout list: one "<tier address>,<amount>" per line; blank lines and
-// lines starting with '#' are skipped. nullopt with `err` naming the first bad
-// line (or an empty list).
-[[nodiscard]] std::optional<std::vector<tier::modules::multisig::PayOutput>>
-parse_payouts(const std::string& text, std::string& err);
+// A payout list: one "<tier address>,<amount>[,<asset>]" per line; blank lines
+// and lines starting with '#' are skipped. nullopt with `err` naming the first
+// bad line (or an empty list).
+[[nodiscard]] std::optional<std::vector<tier::modules::multisig::Payment>> parse_payments(
+    const std::string& text, std::string& err);
+
+// The payments' outputs, in order.
+[[nodiscard]] std::vector<tier::codec::Output> outputs_of(
+    const std::vector<tier::modules::multisig::Payment>& payments);
+
+// Payments per part so one part's transfer fits: its payments plus one change
+// output per asset in at most kMaxTransferOutputs.
+[[nodiscard]] std::uint32_t part_size_for(
+    const std::vector<tier::modules::multisig::Payment>& payments);
+
+// Take in a multisig's keeper records: utxo / genesis records become its coins
+// in the wallet (owner = its MDA), and since keepers drop a record once its
+// coins are spent, a coin of it the keepers no longer hold is marked spent (and
+// one they hold again is spendable again). Proposal records (coordination
+// parcels the members kept with keepers) are returned for the caller.
+struct MultisigIntake {
+  std::size_t coins = 0;    // spendable coins after the intake
+  std::size_t added = 0;
+  std::size_t gone = 0;
+  std::vector<std::vector<std::uint8_t>> parcels;  // coordination parcels
+};
+MultisigIntake ingest_multisig_records(Wallet& w, const tier::crypto::Digest256& mda,
+                                       const std::vector<std::vector<std::uint8_t>>& records);
+
+// The executor's transfer for part `index` of an approved payout `p` whose
+// payments are `payments` (all chunks, in order): the part's payments paid
+// from the multisig's spendable coins (change back to it), the slot marker
+// (part 0, the anchor) or the part's marker, and the authorization carrying
+// `approvals` and the executor's signature. A later part names the anchor's
+// body (`anchor_body`, encoded). nullopt with `err`.
+std::optional<PlannedSpend> plan_multisig_part(
+    const Wallet& w, const tier::modules::multisig::ConfigView& cfg,
+    const tier::modules::multisig::Proposal& p,
+    const std::vector<tier::modules::multisig::Payment>& payments, std::uint32_t index,
+    const std::vector<tier::modules::multisig::Approval>& approvals,
+    const std::vector<std::uint8_t>& anchor_body, const tier::crypto::NodeIdentity& executor,
+    std::string& err);
+
+// The executor merges up to kMaxTransferInputs of the multisig's smallest
+// coins of one asset into one coin of the multisig (no approvals needed: the
+// value stays with it). nullopt with `err`.
+std::optional<PlannedSpend> plan_multisig_consolidation(
+    const Wallet& w, const tier::modules::multisig::ConfigView& cfg, std::uint32_t asset_id,
+    const tier::crypto::NodeIdentity& executor, std::string& err);
+
+// The executor committed a part of a payout: record it (and the anchor).
+void note_executed_part(Wallet& w, const tier::crypto::Digest256& mda,
+                        const tier::ledger::TransferBody& body,
+                        const tier::codec::Certificate& cert);
+
+// Approvals of `subject` among the votes the wallet holds, valid under `cfg`.
+[[nodiscard]] std::vector<tier::modules::multisig::Approval> approvals_of(
+    const tier::cli::WalletStore& store, const tier::modules::multisig::ConfigView& cfg,
+    const tier::crypto::Digest256& subject);
+
+// Store a coordination parcel (proposal, chunk, vote, withdrawal, or a
+// payout's anchor commit) for the multisig it belongs to; false if it is not
+// one, does not verify, or is known already.
+bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel,
+                        std::string* what = nullptr);
+
+// A proposal and all its payments, when the wallet holds the proposal and every
+// chunk and the payments match its root.
+struct FullProposal {
+  tier::modules::multisig::Proposal proposal;
+  std::vector<tier::modules::multisig::Payment> payments;
+  bool complete = false;  // all chunks present and matching
+};
+[[nodiscard]] std::optional<FullProposal> load_proposal(const tier::cli::WalletStore& store,
+                                                        const std::string& mda_hex,
+                                                        const std::string& subject_hex);
 
 }  // namespace tier::client

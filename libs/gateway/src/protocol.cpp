@@ -88,6 +88,20 @@ std::vector<Byte> encode(const Message& m) {
           e.u64(msg.seq);
           e.bytes_u32(msg.state);
           e.bytes_u32(msg.query);
+        } else if constexpr (std::is_same_v<T, KeeperRequest>) {
+          put_type(e, MsgType::kKeeperRequest);
+          e.u32(msg.tag);
+          e.u8(msg.op);
+          e.u8(msg.replica);
+          e.bytes_u32(msg.body);
+        } else if constexpr (std::is_same_v<T, KeeperReply>) {
+          put_type(e, MsgType::kKeeperReply);
+          e.u32(msg.tag);
+          e.u8(msg.op);
+          e.boolean(msg.ok);
+          e.u8(msg.replica);
+          e.u8(msg.replicas);
+          e.bytes_u32(msg.data);
         }
       },
       m);
@@ -218,6 +232,29 @@ std::optional<Message> decode(ByteSpan input) {
         s.state = d.bytes_u32(kMaxBlob);
         s.query = d.bytes_u32(kMaxBlob);
         out = s;
+        break;
+      }
+      case MsgType::kKeeperRequest: {
+        KeeperRequest r;
+        r.tag = d.u32();
+        r.op = d.u8();
+        if (r.op < kKeeperPut || r.op > kKeeperAck) {
+          return std::nullopt;
+        }
+        r.replica = d.u8();
+        r.body = d.bytes_u32(kMaxBlob);
+        out = r;
+        break;
+      }
+      case MsgType::kKeeperReply: {
+        KeeperReply r;
+        r.tag = d.u32();
+        r.op = d.u8();
+        r.ok = d.boolean();
+        r.replica = d.u8();
+        r.replicas = d.u8();
+        r.data = d.bytes_u32(kMaxBlob);
+        out = r;
         break;
       }
       default:

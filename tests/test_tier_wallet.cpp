@@ -5,6 +5,8 @@
 // committee, is refused.
 #include <algorithm>
 #include <cstdio>
+#include <map>
+#include <optional>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -17,7 +19,10 @@
 #include "tier/ledger/genesis.hpp"
 #include "tier/ledger/payment_wire.hpp"
 #include "tier/ledger/quorum.hpp"
+#include "tier/ledger/spend.hpp"
+#include "tier/keeper/keeper.hpp"
 #include "tier/modules/multisig/multisig.hpp"
+#include "tier/state/instance.hpp"
 #include "session.hpp"  // to_hex
 #include "wallet.hpp"
 
@@ -182,11 +187,31 @@ void run(const fs::path& dir) {
         "wallet for another network id refused");
 }
 
-// The genesis multisig and the client side of multisig v2: it is found in
-// genesis and tracked by label (its coins live in the shard, not here);
-// requests are signed for the shard and framed as kSubmit; payout lists parse
-// with line-numbered errors; a payout delivered as a bare commit is taken in by
-// its recipient, who can spend the coin with it as the proof.
+// The client side of the multisig: the genesis multisig is tracked by label;
+// a registry request is framed as a shard kSubmit; payout lists parse with
+// line-numbered errors; the multisig's coins come from keeper records (a coin
+// the keepers drop is gone); proposals, payments and votes are stored and
+// assembled; the executor's parts and consolidation pass the real ledger
+// validation against a registry; the payout's recipient takes in the bare
+// commit and spends the coin with it as the proof.
+tier::modules::multisig::Signature sign_ms(const NodeIdentity& id,
+                                           const tier::crypto::Digest256& d) {
+  const auto s = id.signer().sign(tier::crypto::ByteSpan(d.data(), d.size()));
+  tier::modules::multisig::Signature out{};
+  std::copy_n(s.begin(), out.size(), out.begin());
+  return out;
+}
+
+std::vector<std::uint8_t> keeper_record(tier::keeper::RecordType type,
+                                        const tier::crypto::Digest256& recipient,
+                                        std::vector<std::uint8_t> data) {
+  tier::keeper::Record r;
+  r.type = type;
+  r.recipient = recipient;
+  r.data = std::move(data);
+  return tier::keeper::encode_record(r);
+}
+
 void run_multisig(const fs::path& dir) {
   namespace ms = tier::modules::multisig;
   const auto c = make_committee(0x41);
@@ -204,108 +229,251 @@ void run_multisig(const fs::path& dir) {
   mod.mda = tier::codec::compute_module_address(
       ms::kType, tier::crypto::ByteSpan(mod.salt.data(), mod.salt.size()));
   gen.modules.push_back(mod);
-  gen.outputs.push_back(tier::codec::Output{
-      tier::ledger::Owner{tier::codec::kOwnerKindModule, mod.mda}, 0, 5000});
+  const tier::ledger::Owner self{tier::codec::kOwnerKindModule, mod.mda};
+  gen.outputs.push_back(tier::codec::Output{self, 0, 5000});
+  gen.outputs.push_back(tier::codec::Output{self, 0, 70});
+  gen.outputs.push_back(tier::codec::Output{self, 0, 30});
 
   std::string err;
-  const auto found = tier::client::genesis_multisig(gen, err);
-  check(found && found->members.size() == 2 && found->threshold == 2,
-        "genesis multisig found");
-  {
-    auto two = gen;
-    two.modules.push_back(mod);
-    check(!tier::client::genesis_multisig(two, err).has_value(),
-          "two multisig modules refused");
-    auto none = gen;
-    none.modules.clear();
-    check(!tier::client::genesis_multisig(none, err).has_value(),
-          "missing multisig module reported");
-  }
+  check(tier::client::genesis_multisigs(gen).size() == 1, "genesis multisig found");
   auto w1 = tier::client::open_wallet((dir / "m1.db").string(), kNetwork, gen,
                                       m1.public_key(), err);
+  auto w2 = tier::client::open_wallet((dir / "m2.db").string(), kNetwork, gen,
+                                      m2.public_key(), err);
   auto bw = tier::client::open_wallet((dir / "mbob.db").string(), kNetwork, gen,
                                       bob.public_key(), err);
-  check(w1 && bw, "member wallets open");
-  if (!w1 || !bw) {
+  check(w1 && w2 && bw, "member wallets open");
+  if (!w1 || !w2 || !bw) {
     return;
   }
   const std::string mda_hex = tier::client::to_hex(mod.mda);
   const auto tracked = w1->store.multisig("foundation");
   check(tracked && tracked->mda == mda_hex, "genesis multisig tracked as foundation");
-  check(w1->store.spendable(mda_hex).empty(), "no multisig coins kept in a wallet");
-
-  // A signed request: the shard's digest, the member's key, a kSubmit frame.
-  const std::vector<std::uint8_t> body = ms::encode_open(7);
-  const auto req = tier::client::multisig_request(mod.mda, 3, 1, 9, ms::kOpOpen, body, m2);
-  const auto digest = ms::request_digest(mod.mda, ms::kOpOpen, 3, 1, 9,
-                                         tier::crypto::ByteSpan(body.data(), body.size()));
-  check(req.size() > 64 &&
-            tier::crypto::ed25519_verify_strict(
-                m2.public_key(), tier::crypto::ByteSpan(digest.data(), digest.size()),
-                tier::crypto::ByteSpan(req.data() + req.size() - 64, 64)),
-        "request signed over the shard's digest");
-  const auto frame = tier::client::shard_submit_frame(req);
-  check(frame.size() == req.size() + 2 &&
-            frame[0] == static_cast<tier::crypto::Byte>(tier::core::ControlType::shard_message) &&
-            frame[1] == 2,
-        "request framed as a shard kSubmit");
+  check(w1->store.spendable(mda_hex).empty(), "no multisig coins before the keepers are asked");
   check(tier::client::member_index(mod.members, m2.public_key()) == 1 &&
             !tier::client::member_index(mod.members, bob.public_key()),
         "member index");
 
+  // The registry (what the shard holds), member 0 the executor.
+  ms::RegistryModule registry_module;
+  const ms::SignerConfig signers{mod.threshold, mod.members};
+  const auto rcfg = ms::encode_registry_config({ms::GenesisInstance{mod.mda, signers}});
+  tier::state::Instance registry(registry_module,
+                                 tier::crypto::ByteSpan(rcfg.data(), rcfg.size()));
+  const auto claim =
+      ms::encode_claim(mod.mda, 0, 0, 0, sign_ms(m1, ms::claim_digest(mod.mda, 0, 0, 0)));
+  const auto frame = tier::client::shard_submit_frame(claim);
+  check(frame.size() == claim.size() + 2 &&
+            frame[0] == static_cast<tier::crypto::Byte>(tier::core::ControlType::shard_message) &&
+            frame[1] == 2,
+        "registry request framed as a shard kSubmit");
+  check(registry.submit(tier::crypto::ByteSpan(claim.data(), claim.size())).ok,
+        "member 0 claims the executor");
+  const auto cfg = ms::read_config(registry.state(), mod.mda);
+  check(cfg && cfg->executor == std::optional<std::uint16_t>(0), "executor in the registry");
+  if (!cfg) {
+    return;
+  }
+  std::map<tier::crypto::Digest256, tier::crypto::Digest256> locks;
+  struct Authority final : tier::ledger::ModuleAuthority {
+    const tier::state::StateView* state = nullptr;
+    ms::LockLookup lookup;
+    [[nodiscard]] bool authorizes(const tier::crypto::Digest256& module_id,
+                                  const tier::codec::TransferBody& body,
+                                  const tier::crypto::Digest256& tx_hash,
+                                  tier::crypto::ByteSpan auth) const override {
+      return ms::verify_spend(*state, lookup, module_id, body, tx_hash, auth);
+    }
+  } authority;
+  authority.state = &registry.state();
+  authority.lookup = [&locks](const tier::crypto::Digest256& coin) {
+    const auto it = locks.find(coin);
+    return it == locks.end() ? std::nullopt : std::optional<tier::crypto::Digest256>(it->second);
+  };
+  const tier::ledger::VectorCommitteeSet committees({c.version});
+  const tier::ledger::VectorGenesisCoins genesis_coins(gen.outputs);
+  const auto valid = [&](const tier::ledger::Transfer& t) {
+    return tier::ledger::validate_transfer(t, committees, genesis_coins, 0, c.version.network_id,
+                                           &authority)
+        .ok;
+  };
+
+  // The keepers hold the genesis coins: they become the multisig's coins.
+  std::vector<std::vector<std::uint8_t>> records;
+  for (std::uint16_t i = 0; i < 3; ++i) {
+    records.push_back(keeper_record(tier::keeper::RecordType::genesis, mod.mda,
+                                    tier::keeper::encode_genesis_data(i)));
+  }
+  auto intake = tier::client::ingest_multisig_records(*w1, mod.mda, records);
+  check(intake.added == 3 && intake.coins == 3, "genesis records become the multisig's coins");
+  intake = tier::client::ingest_multisig_records(*w1, mod.mda, records);
+  check(intake.added == 0 && intake.gone == 0 && intake.coins == 3, "a repeated intake is a no-op");
+
   // Payout lists.
   const std::string bob_addr = tier::client::address_of(bob.public_key());
   const std::string ms_addr = tier::client::module_address_of(mod.mda);
-  const auto list = tier::client::parse_payouts(
-      "# payroll\n" + bob_addr + ",100\r\n\n  " + ms_addr + " , 7 \n", err);
-  check(list && list->size() == 2 && (*list)[0].amount == 100 && (*list)[0].hint &&
+  const auto list = tier::client::parse_payments(
+      "# payroll\n" + bob_addr + ",100\r\n\n  " + ms_addr + " , 7 \n" + bob_addr + ",3,2\n", err);
+  check(list && list->size() == 3 && (*list)[0].output.amount == 100 && (*list)[0].hint &&
             *(*list)[0].hint == bob.public_key() &&
-            (*list)[0].owner.id == tier::client::owner_id_of(bob.public_key()) &&
-            (*list)[1].owner.kind == tier::codec::kOwnerKindModule &&
-            (*list)[1].owner.id == mod.mda && !(*list)[1].hint,
-        "payout list parses (comments, CRLF, blanks, spaces)");
-  check(!tier::client::parse_payouts(bob_addr + ",0\n", err) && err.find("line 1") == 0,
+            (*list)[0].output.owner.id == tier::client::owner_id_of(bob.public_key()) &&
+            (*list)[1].output.owner.kind == tier::codec::kOwnerKindModule &&
+            (*list)[1].output.owner.id == mod.mda && !(*list)[1].hint &&
+            (*list)[2].output.asset_id == 2,
+        "payout list parses (comments, CRLF, blanks, spaces, asset)");
+  check(list && tier::client::part_size_for(*list) == tier::codec::kMaxTransferOutputs - 2,
+        "part size leaves one change output per asset");
+  check(!tier::client::parse_payments(bob_addr + ",0\n", err) && err.find("line 1") == 0,
         "zero amount refused with its line");
-  check(!tier::client::parse_payouts("\n" + bob_addr + "\n", err) &&
-            err.find("line 2") == 0,
+  check(!tier::client::parse_payments("\n" + bob_addr + "\n", err) && err.find("line 2") == 0,
         "missing amount refused with its line");
-  check(!tier::client::parse_payouts(bob_addr + ",18446744073709551616\n", err),
+  check(!tier::client::parse_payments(bob_addr + ",18446744073709551616\n", err),
         "amount overflow refused");
-  check(!tier::client::parse_payouts("# nothing\n", err), "empty list refused");
+  check(!tier::client::parse_payments("# nothing\n", err), "empty list refused");
 
-  // A payout transfer of the multisig, delivered to bob as a bare commit.
-  tier::ledger::Transfer t;
-  t.body.network_id = c.version.network_id;
-  t.body.committee_hash = tier::codec::committee_version_hash(c.version);
-  tier::codec::InputRef in;
-  in.coin_id = tier::codec::compute_coin_id(c.version.network_id, 0);
-  t.body.inputs.push_back(in);
-  t.body.outputs.push_back(tier::codec::Output{
-      tier::ledger::Owner{1, tier::client::owner_id_of(bob.public_key())}, 0, 1200});
-  t.body.outputs.push_back(tier::codec::Output{
-      tier::ledger::Owner{tier::codec::kOwnerKindModule, mod.mda}, 0, 3800});
-  t.witnesses.assign(1, tier::ledger::Signature{});
-  const auto full = certify(c, t);
-  const auto msg = tier::ledger::decode_transfer_commit(
-      tier::crypto::ByteSpan(full.data(), full.size()));
-  check(msg.has_value(), "payout certified");
-  if (!msg) {
+  // A payout of 16 payments (two parts): bob 1200, 15 others 10 each.
+  std::vector<ms::Payment> pays;
+  pays.push_back(*tier::client::payment_to(bob_addr, 1200));
+  for (int i = 0; i < 15; ++i) {
+    pays.push_back(*tier::client::payment_to(
+        tier::client::address_of(NodeIdentity::generate().public_key()), 10));
+  }
+  ms::Proposal p;
+  p.kind = ms::kKindPay;
+  p.mda = mod.mda;
+  p.creator = m2.public_key();
+  p.memo = "march";
+  p.slot = 77;
+  p.part_size = tier::client::part_size_for(pays);
+  p.payments = static_cast<std::uint32_t>(pays.size());
+  const auto intent = ms::make_intent(mod.mda, p.slot,
+                                      ms::split_parts(tier::client::outputs_of(pays), p.part_size));
+  p.root = intent.root;
+  p.parts = intent.parts;
+  p.sig = sign_ms(m2, ms::proposal_digest(p));
+  check(p.parts == 2, "16 payments make two parts");
+  const auto subject = ms::proposal_subject(p);
+  const std::string subject_hex = tier::client::to_hex(subject);
+  const auto proposal = ms::encode_proposal(p);
+  const auto chunk = ms::encode_chunk(ms::Chunk{subject, 0, pays});
+  const auto vote1 = ms::encode_vote(ms::Vote{subject, 0, true, sign_ms(m1, subject)});
+  const auto vote2 = ms::encode_vote(ms::Vote{subject, 1, true, sign_ms(m2, subject)});
+  std::string what;
+  check(tier::client::store_coordination(*w1, proposal, &what) && what.find("proposal") == 0,
+        "proposal stored");
+  check(!tier::client::load_proposal(w1->store, mda_hex, subject_hex)->complete,
+        "a proposal without its payments is incomplete");
+  // The chunk and one vote arrive through the keepers (proposal records).
+  intake = tier::client::ingest_multisig_records(
+      *w1, mod.mda,
+      {records[0], records[1], records[2],
+       keeper_record(tier::keeper::RecordType::proposal, mod.mda, chunk),
+       keeper_record(tier::keeper::RecordType::proposal, mod.mda, vote2)});
+  check(intake.parcels.size() == 2, "proposal records are handed to the caller");
+  for (const auto& parcel : intake.parcels) {
+    check(tier::client::store_coordination(*w1, parcel), "coordination parcel stored");
+  }
+  check(tier::client::store_coordination(*w1, vote1), "own vote stored");
+  auto tampered_vote = vote1;
+  tampered_vote.back() ^= 1;
+  (void)tier::client::store_coordination(*w1, tampered_vote);
+  const auto full = tier::client::load_proposal(w1->store, mda_hex, subject_hex);
+  check(full && full->complete && full->payments.size() == 16 &&
+            full->payments[0].output.amount == 1200,
+        "the full proposal is assembled");
+  const auto approvals = tier::client::approvals_of(w1->store, *cfg, subject);
+  check(approvals.size() == 2, "two valid approvals collected");
+
+  // Not the executor: refused.
+  check(!tier::client::plan_multisig_part(*w2, *cfg, p, pays, 0, approvals, {}, m2, err),
+        "a non-executor cannot plan a part");
+
+  // Part 0, the anchor.
+  const auto anchor =
+      tier::client::plan_multisig_part(*w1, *cfg, p, pays, 0, approvals, {}, m1, err);
+  check(anchor.has_value(), "anchor planned");
+  if (!anchor) {
+    std::fprintf(stderr, "  %s\n", err.c_str());
     return;
   }
-  const auto bare = tier::client::encode_bare_commit(t.body, msg->cert);
-  check(!bare.empty() && bare[0] == 0xB1, "bare commit built");
-  const auto got = tier::client::ingest_parcel(*bw, bare);
+  check(valid(anchor->transfer), "anchor passes the ledger with the registry");
+  check(!tier::client::plan_multisig_part(*w1, *cfg, p, pays, 1, approvals, {}, m1, err),
+        "part 1 needs the anchor");
+  const auto anchor_parcel = certify(c, anchor->transfer);
+  const auto anchor_msg = tier::ledger::decode_transfer_commit(
+      tier::crypto::ByteSpan(anchor_parcel.data(), anchor_parcel.size()));
+  check(anchor_msg.has_value(), "anchor certified");
+  if (!anchor_msg) {
+    return;
+  }
+  const auto anchor_tx = tier::ledger::transfer_hash(anchor->transfer);
+  for (const auto& in : anchor->transfer.body.inputs) {
+    locks[in.coin_id] = anchor_tx;
+  }
+  tier::client::note_executed_part(*w1, mod.mda, anchor->transfer.body, anchor_msg->cert);
+  check(!w1->store.ms_items(mda_hex, "A", subject_hex).empty() &&
+            !w1->store.ms_items(mda_hex, "D", subject_hex).empty(),
+        "the anchor and part 0 are recorded");
+
+  // The keepers now hold the anchor (change to the multisig) and the coins it
+  // did not spend; the spent genesis coin is gone.
+  const auto bare_anchor = tier::client::encode_bare_commit(anchor->transfer.body, anchor_msg->cert);
+  std::vector<std::vector<std::uint8_t>> after;
+  for (std::uint16_t i = 0; i < 3; ++i) {
+    const auto coin = tier::client::to_hex(tier::codec::compute_coin_id(c.version.network_id, i));
+    const bool spent = std::any_of(anchor->coins.begin(), anchor->coins.end(),
+                                   [&](const tier::cli::WalletCoin& x) { return x.coin_id == coin; });
+    if (!spent) {
+      after.push_back(records[i]);
+    }
+  }
+  after.push_back(keeper_record(tier::keeper::RecordType::utxo, mod.mda, bare_anchor));
+  intake = tier::client::ingest_multisig_records(*w1, mod.mda, after);
+  const auto spendable = w1->store.spendable(mda_hex);
+  bool none_spent = intake.added == 1 && spendable.size() == 3;
+  for (const auto& x : anchor->coins) {
+    none_spent = none_spent &&
+                 std::none_of(spendable.begin(), spendable.end(),
+                              [&](const tier::cli::WalletCoin& y) { return y.coin_id == x.coin_id; });
+  }
+  check(none_spent, "the spent coin is gone, the anchor's change added");
+  // A coin the keepers stop holding (spent by a transfer this wallet never
+  // saw) is gone; held again, it is back.
+  auto without = after;
+  without.erase(without.begin());
+  intake = tier::client::ingest_multisig_records(*w1, mod.mda, without);
+  check(intake.gone == 1 && intake.coins == 2, "a coin the keepers dropped is gone");
+  intake = tier::client::ingest_multisig_records(*w1, mod.mda, after);
+  check(intake.coins == 3, "held again, it is back");
+
+  // Part 1 against the anchor.
+  const auto part = tier::client::plan_multisig_part(
+      *w1, *cfg, p, pays, 1, approvals,
+      tier::codec::encode_transfer_body(anchor->transfer.body), m1, err);
+  check(part.has_value(), "part 1 planned");
+  if (part) {
+    check(valid(part->transfer), "part 1 passes the ledger against its anchor");
+    locks.clear();
+    check(!valid(part->transfer), "part 1 refused while the slot is not bound to the anchor");
+  }
+
+  // Consolidation by the executor.
+  const auto merged = tier::client::plan_multisig_consolidation(*w1, *cfg, 0, m1, err);
+  check(merged && valid(merged->transfer), "consolidation passes the ledger");
+  check(!tier::client::plan_multisig_consolidation(*w1, *cfg, 0, m2, err),
+        "a non-executor cannot consolidate");
+
+  // Bob takes in the anchor (it pays him) and spends with it as the proof.
+  const auto got = tier::client::ingest_parcel(*bw, bare_anchor);
   check(got.size() == 1 && got[0].amount == 1200 && balance(*bw) == 1200,
         "recipient takes in a bare-commit payout");
-  auto tampered = bare;
+  auto tampered = bare_anchor;
   tampered[10] ^= 1;
   check(tier::client::ingest_parcel(*bw, tampered).empty(), "a tampered bare commit is refused");
   const auto spend = tier::client::plan_payment(
       *bw, bob, tier::client::owner_id_of(m1.public_key()), 500, 0, err);
   check(spend && spend->transfer.input_proofs.size() == 1 &&
-            tier::ledger::transfer_hash(tier::ledger::Transfer{
-                spend->transfer.input_proofs[0].parent, {}, {}}) ==
-                tier::ledger::transfer_hash(t),
+            tier::codec::transfer_tx_hash(spend->transfer.input_proofs[0].parent) == anchor_tx,
         "the received coin is spent with the payout commit as proof");
 }
 

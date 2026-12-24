@@ -126,7 +126,7 @@ bool bind_or_check_identity(sqlite3* db, const Digest256& network_id,
     }
     if (*net != want_net || get_meta(db, "committee_hash") != want_cmt ||
         get_meta(db, "module_type") != want_mod) {
-      return fail("shard log identity mismatch (log is for a different shard)");
+      return fail(ShardLog::kOtherShard);
     }
     return true;
   }

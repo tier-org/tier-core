@@ -34,4 +34,12 @@ tier::crypto::Digest256 compute_module_address(std::uint16_t module_type,
   return tagged_hash(kModuleAddressDomain, e.bytes());
 }
 
+tier::crypto::Digest256 compute_marker_coin_id(const tier::crypto::Digest256& module_id,
+                                               const tier::crypto::Digest256& marker) {
+  Encoder e;
+  e.fixed(module_id);
+  e.fixed(marker);
+  return tagged_hash(kMarkerDomain, e.bytes());
+}
+
 }  // namespace tier::codec

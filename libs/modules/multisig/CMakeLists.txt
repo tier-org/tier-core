@@ -1,8 +1,8 @@
-# Multisig module (v2): on-chain proposals (create/append/open, vote, reject,
-# withdraw, stale on rotation) over the KV shard state, with shard-side coin
-# selection and execution - it authorizes the transfers itself and settles them
-# from the payment committee's certificates. Pure transition behind the
-# libs/state Module interface; no I/O. See docs-internal/multisig-v2-design.md.
+# Multisig: the registry (signer sets, executors) as a pure transition behind
+# the libs/state Module interface, the spend authorization validators check
+# (verify_spend: intents, slots, markers, approvals), and the coordination
+# parcels the signers' wallets exchange. No I/O. See
+# docs-internal/multisig-v2-design.md.
 add_library(tier_module_multisig STATIC
   src/multisig.cpp)
 add_library(tier::module_multisig ALIAS tier_module_multisig)

@@ -461,7 +461,8 @@ bool transfer_equal(const tier::codec::TransferBody& x,
     if (a.coin_id != b.coin_id || a.owner_pub != b.owner_pub ||
         a.source != b.source || a.genesis_index != b.genesis_index ||
         a.parent_tx_hash != b.parent_tx_hash ||
-        a.output_index != b.output_index) {
+        a.output_index != b.output_index || a.module_id != b.module_id ||
+        a.marker != b.marker) {
       return false;
     }
   }
@@ -532,6 +533,24 @@ void test_transfer() {
   bad_tag[130] = 0x09;
   check(!tier::codec::decode_transfer_body(bad_tag).has_value(),
         "transfer unknown input source tag");
+
+  // A marker input (a module's one-time zero-value coin) round-trips, and its
+  // coin id is derived from (module, marker).
+  tier::codec::TransferBody marked = body;
+  tier::codec::InputRef m;
+  m.source = tier::codec::InputSource::marker;
+  m.module_id.fill(0x5A);
+  m.marker.fill(0x6B);
+  m.coin_id = tier::codec::compute_marker_coin_id(m.module_id, m.marker);
+  marked.inputs.push_back(m);
+  const auto menc = tier::codec::encode_transfer_body(marked);
+  const auto mdec = tier::codec::decode_transfer_body(menc);
+  check(mdec && transfer_equal(*mdec, marked), "marker input round-trips");
+  tier::crypto::Digest256 other{};
+  other.fill(0x6C);
+  check(tier::codec::compute_marker_coin_id(m.module_id, other) != m.coin_id &&
+            tier::codec::compute_marker_coin_id(other, m.marker) != m.coin_id,
+        "marker coin id binds module and marker");
 }
 
 }  // namespace

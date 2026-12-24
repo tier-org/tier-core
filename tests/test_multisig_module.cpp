@@ -1,27 +1,25 @@
-// The multisig module v2 (libs/modules/multisig) as a pure transition over the
-// libs/state fold - no consensus, but a real payment committee certifying the
-// transfers it authorizes (Committed reports). Covers: proposals and votes,
-// the reject rule, withdraw, stale after a signer change, the per-member quota,
-// nonces, failed-for-funds (10 tokens, 20 proposals of 1), batch payouts with
-// fan-out and consolidation, double reports, deposits, queries and the
-// transfer a validator builds. See docs-internal/multisig-v2-design.md.
+// The multisig (libs/modules/multisig): the registry as a pure transition over
+// the libs/state fold (register, rotate, claim / release / assign the
+// executor, queries), intents and their Merkle parts, the spend authorization
+// checked through the real ledger validation (anchor, later parts with the
+// lock-table anchor check, consolidation, markers as one-time coins, the
+// executor and approval rules), and the members' coordination parcels. See
+// docs-internal/multisig-v2-design.md.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <map>
 #include <optional>
-#include <set>
 #include <utility>
 #include <vector>
 
-#include "tier/codec/certificate.hpp"
 #include "tier/codec/coin.hpp"
 #include "tier/codec/committee.hpp"
 #include "tier/codec/transfer.hpp"
-#include "tier/codec/vote.hpp"
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/identity.hpp"
-#include "tier/ledger/quorum.hpp"
+#include "tier/ledger/genesis.hpp"
+#include "tier/ledger/spend.hpp"
 #include "tier/modules/multisig/multisig.hpp"
 #include "tier/state/instance.hpp"
 
@@ -37,10 +35,10 @@ void check(bool ok, const char* what) {
 
 using tier::codec::Byte;
 using tier::codec::ByteSpan;
+using tier::codec::Output;
+using tier::codec::Owner;
 using tier::crypto::Digest256;
-using tier::crypto::Ed25519PublicKey;
 using tier::crypto::NodeIdentity;
-using tier::state::ApplyResult;
 namespace ms = tier::modules::multisig;
 
 Digest256 filled(Byte b) {
@@ -49,643 +47,499 @@ Digest256 filled(Byte b) {
   return h;
 }
 
-// A key recipient: any 32 bytes work as the hint, the owner id is its hash.
-ms::PayOutput pay_to(std::uint32_t n, std::uint64_t amount) {
-  Ed25519PublicKey hint{};
-  for (std::size_t i = 0; i < 4; ++i) {
-    hint[i] = static_cast<Byte>(n >> (8 * i));
-  }
-  hint[31] = 0x77;
-  ms::PayOutput o;
-  o.owner.kind = tier::codec::kOwnerKindSingleKey;
-  o.owner.id = tier::crypto::sha256(ByteSpan(hint.data(), hint.size()));
-  o.amount = amount;
-  o.hint = hint;
-  return o;
+ms::Signature sign(const NodeIdentity& id, const Digest256& d) {
+  const auto s = id.signer().sign(ByteSpan(d.data(), d.size()));
+  ms::Signature out{};
+  std::copy_n(s.begin(), out.size(), out.begin());
+  return out;
 }
 
-// The payment committee: certifies any transfer body (the module only checks
-// the certificate, the payment layer checks the transfer itself).
-struct PaymentCommittee {
+Owner key_owner(Byte b) {
+  const Digest256 k = filled(b);
+  return Owner{tier::codec::kOwnerKindSingleKey, tier::crypto::sha256(ByteSpan(k.data(), k.size()))};
+}
+
+struct Signers {
   std::vector<NodeIdentity> ids;
-  tier::codec::CommitteeVersion version;
-
-  explicit PaymentCommittee(std::size_t n) {
-    std::vector<NodeIdentity> raw;
-    raw.reserve(n);
-    for (std::size_t i = 0; i < n; ++i) {
-      raw.push_back(NodeIdentity::generate());
-    }
-    std::vector<std::size_t> order(n);
-    for (std::size_t i = 0; i < n; ++i) {
-      order[i] = i;
-    }
-    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-      return raw[a].public_key() < raw[b].public_key();
-    });
-    version.network_id = filled(0x4E);
-    version.number = 0;
-    for (const std::size_t k : order) {
-      version.members.push_back(tier::codec::CommitteeMember{raw[k].public_key(), 1});
-      ids.push_back(raw[k]);
-    }
-  }
-
-  std::vector<Byte> certify(const tier::codec::TransferBody& body) const {
-    const Digest256 tx = tier::codec::transfer_tx_hash(body);
-    std::vector<tier::codec::Vote> votes;
-    for (const auto& id : ids) {
-      votes.push_back(tier::ledger::make_vote(id.signer(), version, tx));
-    }
-    const auto cert = tier::ledger::assemble_certificate(votes, version, tx);
-    return cert ? tier::codec::encode_certificate(*cert) : std::vector<Byte>{};
-  }
-};
-
-struct World {
-  PaymentCommittee pay{4};
-  std::vector<NodeIdentity> ids;
-  ms::SignerConfig signers;
-  Digest256 salt = filled(0x5A);
-  Digest256 mda{};
-  ms::MultisigModule module;
-  std::optional<tier::state::Instance> inst;
-  std::map<std::uint16_t, std::uint64_t> nonce;  // next nonce per member
-  std::uint64_t epoch = 0;
-  std::uint32_t deposits = 0;
-
-  World(std::size_t n, std::uint16_t threshold, const std::vector<ms::GenesisCoin>& coins)
-      : module(pay.version) {
+  ms::SignerConfig cfg;
+  Signers(std::size_t n, std::uint16_t t) {
     for (std::size_t i = 0; i < n; ++i) {
       ids.push_back(NodeIdentity::generate());
-      signers.members.push_back(ids.back().public_key());
+      cfg.members.push_back(ids.back().public_key());
     }
-    signers.threshold = threshold;
-    mda = tier::codec::compute_module_address(ms::kType, ByteSpan(salt.data(), salt.size()));
-    const auto config = ms::encode_config(signers, salt, pay.version.network_id, coins);
-    inst.emplace(module, ByteSpan(config.data(), config.size()));
+    cfg.threshold = t;
   }
-
-  const tier::state::StateView& state() const { return inst->state(); }
-
-  std::vector<Byte> signed_req(std::uint16_t member, std::uint8_t op,
-                               const std::vector<Byte>& body, std::uint64_t n,
-                               const NodeIdentity* as = nullptr) const {
-    const Digest256 d = ms::request_digest(mda, op, epoch, member, n,
-                                           ByteSpan(body.data(), body.size()));
-    const auto sig = (as != nullptr ? *as : ids[member]).signer().sign(
-        ByteSpan(d.data(), d.size()));
-    return ms::encode_signed(op, epoch, member, n, ByteSpan(body.data(), body.size()),
-                             ByteSpan(sig.data(), sig.size()));
-  }
-
-  ApplyResult raw(const std::vector<Byte>& req) {
-    return inst->submit(ByteSpan(req.data(), req.size()));
-  }
-
-  ApplyResult req(std::uint16_t member, std::uint8_t op, const std::vector<Byte>& body) {
-    const std::uint64_t n = nonce[member];
-    ApplyResult r = raw(signed_req(member, op, body, n));
-    if (r.ok) {
-      nonce[member] = n + 1;
+  [[nodiscard]] std::vector<ms::Approval> approve(const Digest256& d,
+                                                  const std::vector<std::uint16_t>& who) const {
+    std::vector<ms::Approval> out;
+    for (const auto m : who) {
+      out.push_back(ms::Approval{m, sign(ids[m], d)});
     }
-    return r;
-  }
-
-  std::uint64_t next_id() const { return ms::read_config(state())->next_id; }
-
-  // Create a spend proposal; returns its id (0 on refusal).
-  std::uint64_t propose(std::uint16_t member, const std::vector<ms::PayOutput>& outs,
-                        bool open = true) {
-    const std::uint64_t id = next_id();
-    ms::CreateSpend cs;
-    cs.outputs = outs;
-    cs.open = open;
-    return req(member, ms::kOpCreate, ms::encode_create_spend(cs)).ok ? id : 0;
-  }
-
-  bool vote(std::uint16_t member, std::uint64_t id, bool approve) {
-    const auto p = ms::read_proposal(state(), id);
-    if (!p) {
-      return false;
-    }
-    return req(member, ms::kOpVote, ms::encode_vote(id, approve, p->digest)).ok;
-  }
-
-  ms::Status status(std::uint64_t id) const {
-    const auto p = ms::read_proposal(state(), id);
-    return p ? p->status : ms::Status::stale;
-  }
-
-  ms::AssetView asset(std::uint32_t a = 0) const {
-    for (const auto& v : ms::read_assets(state())) {
-      if (v.asset_id == a) {
-        return v;
-      }
-    }
-    return ms::AssetView{};
-  }
-
-  ApplyResult report(const tier::codec::TransferBody& body) {
-    const auto b = tier::codec::encode_transfer_body(body);
-    const auto c = pay.certify(body);
-    return raw(ms::encode_committed(ByteSpan(b.data(), b.size()), ByteSpan(c.data(), c.size())));
-  }
-
-  // Commit every authorized transfer in flight (as the payment layer would)
-  // and report it, until none is left. Returns the transfers committed.
-  std::vector<tier::codec::TransferBody> settle_all(std::size_t max_rounds = 100000) {
-    std::vector<tier::codec::TransferBody> done;
-    for (std::size_t round = 0; round < max_rounds; ++round) {
-      const auto txs = ms::read_txs(state(), Digest256{}, 64);
-      if (txs.empty()) {
-        break;
-      }
-      for (const auto& t : txs) {
-        const auto body = tier::codec::decode_transfer_body(
-            ByteSpan(t.body.data(), t.body.size()));
-        if (!body || !report(*body).ok) {
-          return done;
-        }
-        done.push_back(*body);
-      }
-    }
-    return done;
-  }
-
-  // A payment to the multisig from outside (a keyed coin), committed.
-  ApplyResult deposit(std::uint64_t amount, std::uint32_t asset = 0) {
-    tier::codec::TransferBody body;
-    body.network_id = pay.version.network_id;
-    body.committee_hash = tier::codec::committee_version_hash(pay.version);
-    tier::codec::InputRef in;
-    in.coin_id = filled(static_cast<Byte>(0xA0 + (deposits & 0x1F)));
-    in.coin_id[0] = static_cast<Byte>(deposits >> 8);
-    in.coin_id[1] = static_cast<Byte>(deposits);
-    in.source = tier::codec::InputSource::genesis;
-    body.inputs.push_back(in);
-    body.outputs.push_back(tier::codec::Output{
-        tier::codec::Owner{tier::codec::kOwnerKindModule, mda}, asset, amount});
-    ++deposits;
-    return report(body);
+    return out;
   }
 };
 
-std::vector<ms::GenesisCoin> coins_of(std::size_t count, std::uint64_t each) {
-  std::vector<ms::GenesisCoin> v;
-  for (std::size_t i = 0; i < count; ++i) {
-    v.push_back(ms::GenesisCoin{static_cast<std::uint16_t>(i), 0, each});
-  }
-  return v;
-}
+// ---- Registry ----
 
-// Every payment the committed transfers made to key owners: owner id -> sum.
-std::map<Digest256, std::uint64_t> paid_out(const std::vector<tier::codec::TransferBody>& txs,
-                                            const Digest256& mda) {
-  std::map<Digest256, std::uint64_t> m;
-  for (const auto& b : txs) {
-    for (const auto& o : b.outputs) {
-      if (!(o.owner.kind == tier::codec::kOwnerKindModule && o.owner.id == mda)) {
-        m[o.owner.id] += o.amount;
-      }
-    }
-  }
-  return m;
-}
+void test_registry() {
+  Signers g(3, 2);
+  const Digest256 genesis_mda = filled(0x6D);
+  ms::RegistryModule module;
+  const auto config = ms::encode_registry_config({ms::GenesisInstance{genesis_mda, g.cfg}});
+  tier::state::Instance inst(module, ByteSpan(config.data(), config.size()));
 
-// --- Tests ------------------------------------------------------------------
+  auto c = ms::read_config(inst.state(), genesis_mda);
+  check(c && c->epoch == 0 && c->lease == 0 && !c->executor && c->signers.threshold == 2 &&
+            c->signers.members == g.cfg.members,
+        "genesis multisig is in the registry");
 
-void test_init() {
-  World w(3, 2, coins_of(2, 50));
-  const auto c = ms::read_config(w.state());
-  check(c && c->epoch == 0 && c->signers.threshold == 2 &&
-            c->signers.members.size() == 3 && c->mda == w.mda && c->next_id == 1,
-        "init: config");
-  check(w.asset().free == 100 && w.asset().change == 0 && w.asset().reserved == 0,
-        "init: genesis balance");
-  check(ms::read_coins(w.state(), Digest256{}, 10).size() == 2, "init: genesis coins");
+  // Register a new one: its address commits to the salt and initial signers.
+  Signers n(4, 3);
+  const Digest256 salt = filled(0x51);
+  const Digest256 mda = ms::address_of(salt, n.cfg);
+  const auto reg = ms::encode_register(salt, n.cfg);
+  check(inst.submit(ByteSpan(reg.data(), reg.size())).ok, "register accepted");
+  check(!inst.submit(ByteSpan(reg.data(), reg.size())).ok, "register twice refused");
+  check(ms::address_of(salt, g.cfg) != mda, "another signer set gives another address");
+  const ms::SignerConfig bad{5, n.cfg.members};
+  const auto bad_reg = ms::encode_register(filled(0x52), bad);
+  check(!inst.submit(ByteSpan(bad_reg.data(), bad_reg.size())).ok,
+        "register with threshold above members refused");
 
-  ms::MultisigModule m;
-  ms::SignerConfig bad;
-  bad.threshold = 3;
-  bad.members = w.signers.members;
-  bad.members.pop_back();  // 3-of-2
-  const auto cfg = ms::encode_config(bad, w.salt, w.pay.version.network_id, {});
-  bool threw = false;
-  try {
-    (void)m.init(ByteSpan(cfg.data(), cfg.size()));
-  } catch (const tier::codec::CodecError&) {
-    threw = true;
-  }
-  check(threw, "init: threshold above members refused");
-}
-
-// 10 tokens, 20 approved proposals of 1: the first 10 execute, the other 10
-// fail for funds - nothing is paid twice, nothing hangs.
-void test_ten_of_twenty() {
-  World w(3, 2, coins_of(1, 10));
-  std::vector<std::uint64_t> ids;
-  for (std::uint32_t i = 0; i < 20; ++i) {
-    ids.push_back(w.propose(0, {pay_to(i, 1)}));
-  }
-  bool created = std::all_of(ids.begin(), ids.end(), [](std::uint64_t id) { return id != 0; });
-  check(created, "10/20: twenty proposals created");
-  for (const auto id : ids) {
-    check(w.vote(1, id, true), "10/20: second approval accepted");
-  }
-  std::size_t executing = 0;
-  std::size_t failed = 0;
-  for (const auto id : ids) {
-    const auto p = ms::read_proposal(w.state(), id);
-    executing += p->status == ms::Status::executing ? 1 : 0;
-    if (p->status == ms::Status::failed && p->fail == ms::FailReason::insufficient_funds) {
-      ++failed;
-    }
-  }
-  check(executing == 10 && failed == 10, "10/20: ten executing, ten failed for funds");
-  check(w.asset().reserved == 10 - 1, "10/20: reserved for the rest of the ten");
-
-  const auto txs = w.settle_all();
-  std::size_t executed = 0;
-  for (std::size_t i = 0; i < 10; ++i) {
-    executed += w.status(ids[i]) == ms::Status::executed ? 1 : 0;
-  }
-  check(executed == 10, "10/20: the first ten executed");
-  const auto paid = paid_out(txs, w.mda);
-  bool exact = paid.size() == 10;
-  for (std::uint32_t i = 0; i < 10; ++i) {
-    const auto it = paid.find(pay_to(i, 1).owner.id);
-    exact = exact && it != paid.end() && it->second == 1;
-  }
-  check(exact, "10/20: each of the ten recipients paid exactly once");
-  const auto a = w.asset();
-  check(a.free == 0 && a.change == 0 && a.reserved == 0, "10/20: balance drained to zero");
-  check(ms::read_txs(w.state(), Digest256{}, 10).empty(), "10/20: nothing left in flight");
-  // A failed proposal cannot be revived.
-  check(!w.vote(2, ids[15], true), "10/20: no vote on a failed proposal");
-}
-
-void test_reject_rule() {
-  World w(5, 3, coins_of(1, 100));  // n - t = 2
-  const auto id = w.propose(0, {pay_to(1, 5)});
-  check(w.vote(1, id, false) && w.vote(2, id, false), "reject: two against accepted");
-  check(w.status(id) == ms::Status::active, "reject: still reachable at n - t against");
-  check(w.vote(3, id, false), "reject: third against accepted");
-  check(w.status(id) == ms::Status::rejected, "reject: unreachable threshold rejects");
-  check(!w.vote(4, id, true), "reject: no vote after the end");
-  check(w.asset().reserved == 0, "reject: nothing reserved");
-
-  // A member votes once, either way.
-  const auto id2 = w.propose(0, {pay_to(2, 5)});
-  check(w.vote(1, id2, true), "vote: first vote");
-  check(!w.vote(1, id2, true) && !w.vote(1, id2, false), "vote: no second vote");
-  check(!w.vote(0, id2, false), "vote: the creator already voted yes");
-  // A vote must bind the content the voter saw.
-  const auto bad = ms::encode_vote(id2, true, filled(0x01));
-  check(!w.req(2, ms::kOpVote, bad).ok, "vote: wrong content digest refused");
-}
-
-void test_withdraw() {
-  World w(3, 2, coins_of(1, 100));
-  const auto draft = w.propose(0, {pay_to(1, 5)}, /*open=*/false);
-  const auto active = w.propose(0, {pay_to(2, 5)});
-  check(w.status(draft) == ms::Status::draft && w.status(active) == ms::Status::active,
-        "withdraw: draft and active");
-  check(!w.vote(1, draft, true), "withdraw: no vote on a draft");
-  check(ms::read_member(w.state(), 0, 0)->open == 2, "withdraw: two in the quota");
-  check(!w.req(1, ms::kOpWithdraw, ms::encode_withdraw(active)).ok,
-        "withdraw: only the creator");
-  check(w.req(0, ms::kOpWithdraw, ms::encode_withdraw(draft)).ok &&
-            w.req(0, ms::kOpWithdraw, ms::encode_withdraw(active)).ok,
-        "withdraw: creator withdraws draft and active");
-  check(w.status(draft) == ms::Status::withdrawn && w.status(active) == ms::Status::withdrawn,
-        "withdraw: withdrawn");
-  check(ms::read_member(w.state(), 0, 0)->open == 0 &&
-            ms::read_member(w.state(), 0, 0)->open_bytes == 0,
-        "withdraw: quota released");
-  check(!w.vote(1, active, true), "withdraw: no vote after withdraw");
-  check(!w.req(0, ms::kOpWithdraw, ms::encode_withdraw(active)).ok,
-        "withdraw: not twice");
-
-  // Draft -> append -> open: votes bind the full content.
-  const auto id = w.propose(1, {pay_to(3, 1)}, false);
-  check(w.req(1, ms::kOpAppend, ms::encode_append(id, {pay_to(4, 2)})).ok,
-        "draft: creator appends");
-  check(!w.req(0, ms::kOpAppend, ms::encode_append(id, {pay_to(5, 2)})).ok,
-        "draft: only the creator appends");
-  check(w.req(1, ms::kOpOpen, ms::encode_open(id)).ok, "draft: open");
-  check(!w.req(1, ms::kOpAppend, ms::encode_append(id, {pay_to(6, 2)})).ok,
-        "draft: no append once open");
-  const auto p = ms::read_proposal(w.state(), id);
-  check(p && p->outputs == 2 && p->total == 3 &&
-            p->digest == ms::spend_digest({pay_to(3, 1), pay_to(4, 2)}),
-        "draft: content digest over all outputs");
-}
-
-void test_stale_after_rotation() {
-  World w(3, 2, coins_of(1, 100));
-  const auto spend = w.propose(0, {pay_to(1, 5)});
-  std::vector<NodeIdentity> fresh;
-  ms::SignerConfig next;
-  next.threshold = 1;
-  for (int i = 0; i < 2; ++i) {
-    fresh.push_back(NodeIdentity::generate());
-    next.members.push_back(fresh.back().public_key());
-  }
-  const auto cfg_id = w.next_id();
-  check(w.req(1, ms::kOpCreate, ms::encode_create_config(next, true)).ok,
-        "rotate: config proposal");
-  const auto cp = ms::read_proposal(w.state(), cfg_id);
-  check(cp && cp->config && cp->digest == ms::config_digest(next),
-        "rotate: proposal shows the new signers");
-  check(w.vote(2, cfg_id, true), "rotate: approved");
-  const auto c = ms::read_config(w.state());
-  check(c && c->epoch == 1 && c->signers.members == next.members && c->signers.threshold == 1,
-        "rotate: new signer set, next epoch");
-  check(w.status(spend) == ms::Status::stale, "rotate: open proposal is stale");
-  check(!w.vote(2, spend, true), "rotate: old-epoch vote refused");
-
-  // The new signers act in epoch 1; the address and the coins stay.
-  w.epoch = 1;
-  w.ids = std::move(fresh);
-  w.nonce.clear();
-  const auto id = w.propose(0, {pay_to(9, 7)});
-  check(id != 0 && w.status(id) == ms::Status::executing, "rotate: 1-of-2 executes at once");
-  w.settle_all();
-  check(w.status(id) == ms::Status::executed && w.asset().free == 93,
-        "rotate: paid from the same address");
-}
-
-void test_nonces_and_signatures() {
-  World w(3, 2, coins_of(1, 100));
-  ms::CreateSpend cs;
-  cs.outputs = {pay_to(1, 1)};
-  const auto body = ms::encode_create_spend(cs);
-  const auto r0 = w.signed_req(0, ms::kOpCreate, body, 0);
-  check(w.raw(r0).ok, "nonce: first");
-  check(!w.raw(r0).ok, "nonce: replay refused");
-  check(w.raw(w.signed_req(0, ms::kOpCreate, body, 5)).ok, "nonce: out of order in window");
-  check(w.raw(w.signed_req(0, ms::kOpCreate, body, 1)).ok, "nonce: a gap filled later");
-  check(!w.raw(w.signed_req(0, ms::kOpCreate, body, 5)).ok, "nonce: used one refused");
-  check(!w.raw(w.signed_req(0, ms::kOpCreate, body, 2 + ms::kNonceWindow)).ok,
-        "nonce: beyond the window refused");
-  const auto m = ms::read_member(w.state(), 0, 0);
-  check(m && m->nonce_floor == 2 && (m->nonce_bits & (1U << 3U)) != 0,
-        "nonce: floor and bitmap");
-
-  const NodeIdentity stranger = NodeIdentity::generate();
-  check(!w.raw(w.signed_req(1, ms::kOpCreate, body, 0, &stranger)).ok,
-        "sig: forged signature refused");
-  check(!w.raw(w.signed_req(7, ms::kOpCreate, body, 0, &stranger)).ok,
-        "sig: non-member refused");
-  w.epoch = 3;
-  check(!w.req(1, ms::kOpCreate, body).ok, "sig: wrong epoch refused");
-  w.epoch = 0;
-  auto mangled = w.signed_req(1, ms::kOpCreate, body, 0);
-  mangled.back() ^= 1;
-  check(!w.raw(mangled).ok, "sig: mangled signature refused");
-  // Requests for another instance do not replay here.
-  World other(3, 2, coins_of(1, 100));
-  check(!w.raw(other.signed_req(0, ms::kOpCreate, body, 9)).ok,
-        "sig: another instance's request refused");
-}
-
-void test_invalid_outputs() {
-  World w(3, 2, coins_of(1, 100));
-  auto zero = pay_to(1, 0);
-  check(w.propose(0, {zero}) == 0, "outputs: zero amount refused");
-  auto nohint = pay_to(1, 1);
-  nohint.hint.reset();
-  check(w.propose(0, {nohint}) == 0, "outputs: key owner without hint refused");
-  auto badhint = pay_to(1, 1);
-  (*badhint.hint)[0] ^= 1;
-  check(w.propose(0, {badhint}) == 0, "outputs: hint not matching owner refused");
-  ms::PayOutput self;
-  self.owner = tier::codec::Owner{tier::codec::kOwnerKindModule, filled(0x33)};
-  self.amount = 1;
-  check(w.propose(0, {self}) != 0, "outputs: module recipient accepted");
-  check(w.propose(0, {pay_to(1, UINT64_MAX), pay_to(2, 1)}) == 0,
-        "outputs: total overflow refused");
-  check(w.propose(0, {}) == 0, "outputs: empty spend refused");
-  // More than the multisig has: approved, then failed - never hangs.
-  const auto big = w.propose(0, {pay_to(3, 101)});
-  check(w.vote(1, big, true) && w.status(big) == ms::Status::failed,
-        "outputs: approved over balance fails");
-}
-
-// The anti-DoS quota: kMaxOpenPerMember open proposals per member, others
-// unaffected, released as proposals end.
-void test_quota() {
-  World w(3, 2, coins_of(1, 100));
-  ms::CreateSpend cs;
-  cs.outputs = {pay_to(1, 1)};
-  const auto body = ms::encode_create_spend(cs);
-  std::uint32_t made = 0;
-  for (std::uint32_t i = 0; i < ms::kMaxOpenPerMember; ++i) {
-    made += w.req(0, ms::kOpCreate, body).ok ? 1 : 0;
-  }
-  check(made == ms::kMaxOpenPerMember, "quota: up to the limit accepted");
-  check(!w.req(0, ms::kOpCreate, body).ok, "quota: one more refused");
-  check(w.req(1, ms::kOpCreate, body).ok, "quota: another member unaffected");
-  check(w.req(0, ms::kOpWithdraw, ms::encode_withdraw(1)).ok, "quota: withdraw one");
-  check(w.req(0, ms::kOpCreate, body).ok, "quota: room again");
-  check(ms::read_proposals(w.state(), 1, 50, true).size() == 50, "quota: paged listing");
-}
-
-// One proposal, 1000 payments (Create 500 + Append 500): fan-out from a single
-// coin, every transfer within the payment layer's limits, every recipient
-// paid exactly once.
-void test_large_payout() {
-  World w(1, 1, coins_of(1, 10'000'000));
-  std::vector<ms::PayOutput> all;
-  std::uint64_t total = 0;
-  for (std::uint32_t i = 0; i < 1000; ++i) {
-    all.push_back(pay_to(i, 1000 + i));
-    total += 1000 + i;
-  }
-  const std::vector<ms::PayOutput> first(all.begin(), all.begin() + 500);
-  const std::vector<ms::PayOutput> second(all.begin() + 500, all.end());
-  const auto id = w.propose(0, first, /*open=*/false);
-  check(id != 0, "payout: create with 500 outputs");
-  check(w.req(0, ms::kOpAppend, ms::encode_append(id, second)).ok, "payout: append 500");
-  check(w.req(0, ms::kOpOpen, ms::encode_open(id)).ok, "payout: open (1-of-1 approves)");
-  check(w.status(id) == ms::Status::executing, "payout: executing");
-
-  const auto txs = w.settle_all();
-  check(w.status(id) == ms::Status::executed, "payout: executed");
-  bool limits = true;
-  for (const auto& b : txs) {
-    limits = limits && !b.inputs.empty() && b.inputs.size() <= 16 && !b.outputs.empty() &&
-             b.outputs.size() <= 16 && b.fee == 0;
-  }
-  check(limits, "payout: every transfer within 16 inputs / 16 outputs");
-  const auto paid = paid_out(txs, w.mda);
-  bool exact = paid.size() == 1000;
-  for (const auto& o : all) {
-    const auto it = paid.find(o.owner.id);
-    exact = exact && it != paid.end() && it->second == o.amount;
-  }
-  check(exact, "payout: all 1000 recipients paid exactly");
-  const auto a = w.asset();
-  check(a.free == 10'000'000 - total && a.change == 0 && a.reserved == 0,
-        "payout: remaining balance exact");
-  const auto p = ms::read_proposal(w.state(), id);
-  check(p && p->paid > 0 && p->paid <= txs.size(), "payout: committed transfers kept");
-  std::size_t kept = 0;
-  for (std::uint32_t from = 0;;) {
-    const auto page = ms::read_paid(w.state(), id, from, 64);
-    if (page.empty()) {
-      break;
-    }
-    kept += page.size();
-    from += static_cast<std::uint32_t>(page.size());
-  }
-  check(kept == p->paid, "payout: delivery records readable in pages");
-  std::printf("  payout: 1000 payments in %zu transfers\n", txs.size());
-}
-
-// Many small coins: consolidation when sixteen coins do not cover a transfer.
-void test_consolidation() {
-  World w(1, 1, coins_of(40, 1));
-  const auto id = w.propose(0, {pay_to(1, 30)});
-  check(w.status(id) == ms::Status::executing, "consolidate: executing");
-  const auto txs = w.settle_all();
-  check(w.status(id) == ms::Status::executed, "consolidate: executed");
-  const auto paid = paid_out(txs, w.mda);
-  check(paid.size() == 1 && paid.begin()->second == 30, "consolidate: paid 30");
-  check(w.asset().free == 10 && w.asset().change == 0, "consolidate: 10 left");
-  check(txs.size() >= 3, "consolidate: consolidated first");
-}
-
-void test_reports() {
-  World w(3, 2, coins_of(1, 100));
-  check(w.deposit(25).ok, "deposit: credited");
-  check(w.asset().free == 125, "deposit: balance");
-  // The same commit reported twice is taken in once.
-  tier::codec::TransferBody body;
-  body.network_id = w.pay.version.network_id;
-  body.committee_hash = tier::codec::committee_version_hash(w.pay.version);
-  tier::codec::InputRef in;
-  in.coin_id = filled(0xEE);
-  body.inputs.push_back(in);
-  body.outputs.push_back(tier::codec::Output{
-      tier::codec::Owner{tier::codec::kOwnerKindModule, w.mda}, 0, 5});
-  check(w.report(body).ok, "report: first");
-  check(!w.report(body).ok, "report: repeat refused");
-  check(w.asset().free == 130, "report: credited once");
-  // A transfer that neither pays nor spends the multisig is refused.
-  body.outputs[0].owner = pay_to(1, 1).owner;
-  body.memo_hash = filled(0x01);
-  check(!w.report(body).ok, "report: unrelated refused");
-  // A certificate from another committee is refused.
-  PaymentCommittee rogue(4);
-  body.outputs[0].owner = tier::codec::Owner{tier::codec::kOwnerKindModule, w.mda};
-  body.memo_hash = filled(0x02);
-  const auto b = tier::codec::encode_transfer_body(body);
-  const auto c = rogue.certify(body);
-  check(!w.raw(ms::encode_committed(ByteSpan(b.data(), b.size()), ByteSpan(c.data(), c.size())))
-             .ok,
-        "report: foreign certificate refused");
-  // Without a committee no report is taken.
-  ms::MultisigModule bare;
-  const auto cfg = ms::encode_config(w.signers, w.salt, w.pay.version.network_id, {});
-  tier::state::Instance inst(bare, ByteSpan(cfg.data(), cfg.size()));
-  const auto good = w.pay.certify(body);
-  const auto bare_req = ms::encode_committed(ByteSpan(b.data(), b.size()),
-                                             ByteSpan(good.data(), good.size()));
-  check(!inst.submit(ByteSpan(bare_req.data(), bare_req.size())).ok,
-        "report: refused without a committee");
-}
-
-// What a validator submits: the authorized transfer with its input proofs, and
-// the authority check the payment layer runs.
-void test_build_transfer() {
-  World w(1, 1, coins_of(1, 100));
-  w.propose(0, {pay_to(1, 10)});
-  const auto in_flight = ms::read_txs(w.state(), Digest256{}, 10);
-  check(in_flight.size() == 1, "transfer: one in flight");
-  const Digest256 tx = in_flight.front().tx_hash;
-  check(ms::authorizes(w.state(), tx), "transfer: authorized");
-  const auto t = ms::build_transfer(w.state(), tx);
-  check(t && tier::codec::transfer_tx_hash(t->body) == tx && t->input_proofs.empty() &&
-            t->witnesses.size() == t->body.inputs.size(),
-        "transfer: genesis input needs no proof");
-  bool locked = true;
-  for (const auto& k : ms::read_coins(w.state(), Digest256{}, 10)) {
-    locked = locked && k.locked;
-  }
-  check(locked, "transfer: its coin is locked");
-  w.settle_all();
-  check(!ms::authorizes(w.state(), tx), "transfer: settled, no longer authorized");
-
-  // The change coin came from a transaction: the next spend carries its proof.
-  w.propose(0, {pay_to(2, 10)});
-  const auto next = ms::read_txs(w.state(), Digest256{}, 10);
-  check(next.size() == 1, "transfer: second in flight");
-  const auto t2 = ms::build_transfer(w.state(), next.front().tx_hash);
-  check(t2 && t2->input_proofs.size() == 1 &&
-            tier::codec::transfer_tx_hash(t2->input_proofs[0].parent) == tx,
-        "transfer: input proof is the parent commit");
-}
-
-void test_queries() {
-  World w(3, 2, coins_of(1, 100));
-  const auto id = w.propose(0, {pay_to(1, 5), pay_to(2, 6)});
-  auto ask = [&](const std::vector<Byte>& q) -> std::optional<std::vector<Byte>> {
-    return ms::answer_query(w.state(), ByteSpan(q.data(), q.size()));
+  // Claim: a member, when nobody is the executor, at the current lease.
+  const auto claim = [&](std::uint16_t m, std::uint64_t lease, const NodeIdentity& as) {
+    const auto req =
+        ms::encode_claim(mda, 0, lease, m, sign(as, ms::claim_digest(mda, 0, lease, m)));
+    return inst.submit(ByteSpan(req.data(), req.size())).ok;
   };
-  const auto cfg = ask(ms::query_config());
-  const auto cv = cfg ? ms::decode_config_view(ByteSpan(cfg->data(), cfg->size()))
-                      : std::nullopt;
-  check(cv && cv->mda == w.mda && cv->signers.members == w.signers.members,
-        "query: config");
-  const auto pr = ask(ms::query_proposal(id));
-  const auto pv = pr ? ms::decode_proposal_view(ByteSpan(pr->data(), pr->size()))
-                     : std::nullopt;
-  check(pv && *pv && (*pv)->id == id && (*pv)->total == 11 && (*pv)->yes.size() == 1,
-        "query: proposal");
-  const auto missing = ask(ms::query_proposal(999));
-  const auto mv = missing ? ms::decode_proposal_view(ByteSpan(missing->data(), missing->size()))
-                          : std::nullopt;
-  check(mv && !*mv, "query: missing proposal");
-  const auto outs = ask(ms::query_outputs(id, 1, 10));
-  const auto ov = outs ? ms::decode_outputs_view(ByteSpan(outs->data(), outs->size()))
-                       : std::nullopt;
-  check(ov && ov->size() == 1 && (*ov)[0].amount == 6, "query: outputs page");
-  const auto list = ask(ms::query_proposals(1, 10, true));
-  const auto lv = list ? ms::decode_proposals_view(ByteSpan(list->data(), list->size()))
-                       : std::nullopt;
-  check(lv && lv->size() == 1, "query: open proposals");
-  const auto as = ask(ms::query_assets());
-  const auto av = as ? ms::decode_assets_view(ByteSpan(as->data(), as->size())) : std::nullopt;
-  check(av && av->size() == 1 && (*av)[0].free == 100, "query: assets");
-  const auto mem = ask(ms::query_member(0, 0));
-  const auto memv = mem ? ms::decode_member_view(ByteSpan(mem->data(), mem->size()))
-                        : std::nullopt;
-  check(memv && memv->open == 1 && memv->nonce_floor == 1, "query: member");
-  const std::vector<Byte> junk{0xFF, 1, 2};
-  check(!ask(junk), "query: unknown kind refused");
-  check(!ask(std::vector<Byte>{}), "query: empty refused");
+  check(!claim(1, 0, n.ids[2]), "claim signed by another member refused");
+  check(claim(1, 0, n.ids[1]), "member 1 claims the executor");
+  c = ms::read_config(inst.state(), mda);
+  check(c && c->executor == std::optional<std::uint16_t>(1) && c->lease == 1,
+        "executor set, lease bumped");
+  check(!claim(2, 1, n.ids[2]), "a second claim while one holds it refused");
+
+  // Release by the executor only.
+  const auto rel_bad =
+      ms::encode_release(mda, 0, 1, sign(n.ids[2], ms::release_digest(mda, 0, 1)));
+  check(!inst.submit(ByteSpan(rel_bad.data(), rel_bad.size())).ok,
+        "release by a non-executor refused");
+  const auto rel = ms::encode_release(mda, 0, 1, sign(n.ids[1], ms::release_digest(mda, 0, 1)));
+  check(inst.submit(ByteSpan(rel.data(), rel.size())).ok, "executor releases");
+  check(!inst.submit(ByteSpan(rel.data(), rel.size())).ok, "release replay refused (lease moved)");
+
+  // Assign needs the threshold.
+  const auto assign = [&](std::optional<std::uint16_t> e, std::uint64_t lease,
+                          const std::vector<std::uint16_t>& who) {
+    const auto d = ms::assign_digest(mda, 0, lease, e);
+    const auto req = ms::encode_assign(mda, 0, lease, e, n.approve(d, who));
+    return inst.submit(ByteSpan(req.data(), req.size())).ok;
+  };
+  check(!assign(3, 2, {0, 1}), "assign with 2 of 3 approvals refused");
+  check(!assign(3, 2, {0, 0, 1}), "assign with a duplicated approval refused");
+  check(assign(3, 2, {0, 1, 2}), "assign with 3 approvals");
+  c = ms::read_config(inst.state(), mda);
+  check(c && c->executor == std::optional<std::uint16_t>(3), "member 3 is the executor");
+
+  // Rotate: new signers, the executor keeps its key's place, address unchanged.
+  const Signers next(2, 2);
+  ms::SignerConfig rot = next.cfg;
+  rot.members.push_back(n.cfg.members[3]);  // the executor stays, now index 2
+  const auto rd = ms::rotate_digest(mda, 0, rot);
+  const auto rot_req = ms::encode_rotate(mda, 0, rot, n.approve(rd, {0, 1, 2}));
+  check(inst.submit(ByteSpan(rot_req.data(), rot_req.size())).ok, "rotation with 3 approvals");
+  c = ms::read_config(inst.state(), mda);
+  check(c && c->epoch == 1 && c->signers.members == rot.members &&
+            c->executor == std::optional<std::uint16_t>(2),
+        "rotated: epoch 1, executor follows its key");
+  check(!inst.submit(ByteSpan(rot_req.data(), rot_req.size())).ok, "rotation replay refused");
+  const std::uint64_t lease_now = c ? c->lease : 0;
+  const auto old_claim = ms::encode_claim(
+      mda, 0, lease_now, 0, sign(n.ids[0], ms::claim_digest(mda, 0, lease_now, 0)));
+  check(!inst.submit(ByteSpan(old_claim.data(), old_claim.size())).ok,
+        "an old-epoch request refused");
+
+  // Queries.
+  const auto ans = ms::answer_query(inst.state(), ms::query_config(mda));
+  const auto view =
+      ans ? ms::decode_config_view(ByteSpan(ans->data(), ans->size())) : std::nullopt;
+  check(view && *view && (*view)->epoch == 1 && (*view)->mda == mda, "query_config answers");
+  const auto none = ms::answer_query(inst.state(), ms::query_config(filled(0x01)));
+  const auto none_view =
+      none ? ms::decode_config_view(ByteSpan(none->data(), none->size())) : std::nullopt;
+  check(none_view && !*none_view, "query for an unknown multisig: not found");
+  check(!ms::answer_query(inst.state(), std::vector<Byte>{9}).has_value(), "bad query refused");
+
+  const std::vector<Byte> junk{0x02, 0x01};
+  check(!inst.submit(ByteSpan(junk.data(), junk.size())).ok, "malformed request refused");
+}
+
+// ---- Intents ----
+
+void test_intents() {
+  std::vector<Output> outs;
+  for (Byte i = 1; i <= 40; ++i) {
+    outs.push_back(Output{key_owner(i), 0, i});
+  }
+  const auto parts = ms::split_parts(outs, 15);
+  check(parts.size() == 3 && parts[0].size() == 15 && parts[2].size() == 10,
+        "40 payments in 3 parts");
+  check(ms::split_parts({}, 15).size() == 1, "no payments: one empty part (a cancel)");
+  std::vector<Digest256> leaves;
+  for (std::uint32_t i = 0; i < parts.size(); ++i) {
+    leaves.push_back(ms::part_leaf(i, 3, parts[i]));
+  }
+  const auto root = ms::merkle_root(leaves);
+  bool all = true;
+  for (std::size_t i = 0; i < leaves.size(); ++i) {
+    all = all && ms::merkle_verify(leaves[i], i, leaves.size(), ms::merkle_path(leaves, i), root);
+  }
+  check(all, "every part verifies at the root");
+  check(!ms::merkle_verify(leaves[0], 1, leaves.size(), ms::merkle_path(leaves, 0), root),
+        "a part at the wrong index does not verify");
+  std::vector<Digest256> many;
+  for (Byte i = 0; i < 77; ++i) {
+    many.push_back(filled(i));
+  }
+  const auto mroot = ms::merkle_root(many);
+  bool ok = true;
+  for (std::size_t i = 0; i < many.size(); ++i) {
+    ok = ok && ms::merkle_verify(many[i], i, many.size(), ms::merkle_path(many, i), mroot);
+  }
+  check(ok, "77-leaf tree: every leaf verifies");
+  const auto a = ms::make_intent(filled(1), 7, parts);
+  const auto b = ms::make_intent(filled(1), 8, parts);
+  check(a.root == root && a.parts == 3 && ms::intent_id(a) != ms::intent_id(b),
+        "the intent binds the slot");
+  check(ms::slot_marker(7) != ms::slot_marker(8) &&
+            ms::part_marker(ms::intent_id(a), 1) != ms::part_marker(ms::intent_id(b), 1),
+        "markers are per slot and per intent");
+}
+
+// ---- Spend authorization through the ledger ----
+
+struct Committee {
+  std::vector<NodeIdentity> ids;
+  tier::codec::CommitteeVersion version;
+  Committee() {
+    std::vector<NodeIdentity> raw;
+    for (int i = 0; i < 4; ++i) {
+      raw.push_back(NodeIdentity::generate());
+    }
+    std::sort(raw.begin(), raw.end(), [](const NodeIdentity& x, const NodeIdentity& y) {
+      return x.public_key() < y.public_key();
+    });
+    version.network_id = filled(0x4E);
+    for (const auto& id : raw) {
+      version.members.push_back(tier::codec::CommitteeMember{id.public_key(), 1});
+      ids.push_back(id);
+    }
+  }
+};
+
+struct Authority final : tier::ledger::ModuleAuthority {
+  const tier::state::StateView* state = nullptr;
+  ms::LockLookup locks;
+  [[nodiscard]] bool authorizes(const Digest256& module_id, const tier::codec::TransferBody& body,
+                                const Digest256& tx_hash, ByteSpan auth) const override {
+    return ms::verify_spend(*state, locks, module_id, body, tx_hash, auth);
+  }
+};
+
+struct SpendWorld {
+  Committee committee;
+  Signers s{3, 2};
+  Digest256 mda = filled(0x6D);
+  ms::RegistryModule module;
+  std::optional<tier::state::Instance> inst;
+  std::vector<Output> genesis;
+  std::optional<tier::ledger::VectorCommitteeSet> committees;
+  std::optional<tier::ledger::VectorGenesisCoins> coins;
+  std::map<Digest256, Digest256> lock_table;  // coin -> tx it is bound to
+  Authority authority;
+
+  SpendWorld() {
+    const auto config = ms::encode_registry_config({ms::GenesisInstance{mda, s.cfg}});
+    inst.emplace(module, ByteSpan(config.data(), config.size()));
+    const Owner self{tier::codec::kOwnerKindModule, mda};
+    genesis = {Output{self, 0, 1000}, Output{self, 0, 500}, Output{self, 0, 30},
+               Output{self, 0, 20}};
+    committees.emplace(std::vector<tier::codec::CommitteeVersion>{committee.version});
+    coins.emplace(genesis);
+    authority.state = &inst->state();
+    authority.locks = [this](const Digest256& c) -> std::optional<Digest256> {
+      const auto it = lock_table.find(c);
+      return it == lock_table.end() ? std::nullopt : std::optional<Digest256>(it->second);
+    };
+    // Member 0 claims the executor.
+    const auto req =
+        ms::encode_claim(mda, 0, 0, 0, sign(s.ids[0], ms::claim_digest(mda, 0, 0, 0)));
+    (void)inst->submit(ByteSpan(req.data(), req.size()));
+  }
+  SpendWorld(const SpendWorld&) = delete;
+  SpendWorld& operator=(const SpendWorld&) = delete;
+  SpendWorld(SpendWorld&&) = delete;
+  SpendWorld& operator=(SpendWorld&&) = delete;
+  ~SpendWorld() = default;
+
+  [[nodiscard]] tier::codec::InputRef genesis_input(std::uint16_t i) const {
+    tier::codec::InputRef in;
+    in.source = tier::codec::InputSource::genesis;
+    in.genesis_index = i;
+    in.coin_id = tier::codec::compute_coin_id(committee.version.network_id, i);
+    return in;
+  }
+  [[nodiscard]] tier::codec::InputRef marker_input(const Digest256& marker) const {
+    tier::codec::InputRef in;
+    in.source = tier::codec::InputSource::marker;
+    in.module_id = mda;
+    in.marker = marker;
+    in.coin_id = tier::codec::compute_marker_coin_id(mda, marker);
+    return in;
+  }
+
+  [[nodiscard]] tier::ledger::Transfer transfer(std::vector<tier::codec::InputRef> inputs,
+                                                std::vector<Output> outputs, const Digest256& memo,
+                                                ms::SpendAuth a, const NodeIdentity& executor) const {
+    tier::ledger::Transfer t;
+    t.body.network_id = committee.version.network_id;
+    t.body.committee_hash = tier::codec::committee_version_hash(committee.version);
+    t.body.inputs = std::move(inputs);
+    t.body.outputs = std::move(outputs);
+    t.body.memo_hash = memo;
+    t.witnesses.assign(t.body.inputs.size(), tier::codec::Signature{});
+    a.executor_sig = sign(executor, ms::executor_digest(tier::codec::transfer_tx_hash(t.body)));
+    t.module_auths.push_back(tier::ledger::ModuleAuth{mda, ms::encode_spend_auth(a)});
+    return t;
+  }
+
+  [[nodiscard]] bool valid(const tier::ledger::Transfer& t) const {
+    return tier::ledger::validate_transfer(t, *committees, *coins, 0,
+                                           committee.version.network_id, &authority)
+        .ok;
+  }
+};
+
+void test_spend() {
+  SpendWorld w;
+  const Owner self{tier::codec::kOwnerKindModule, w.mda};
+  // A payout of 20 payments of 10 in two parts (15 + 5).
+  std::vector<Output> pays;
+  for (Byte i = 1; i <= 20; ++i) {
+    pays.push_back(Output{key_owner(i), 0, 10});
+  }
+  const auto parts = ms::split_parts(pays, 15);
+  const auto intent = ms::make_intent(w.mda, 42, parts);
+  const auto iid = ms::intent_id(intent);
+  std::vector<Digest256> leaves;
+  for (std::uint32_t i = 0; i < parts.size(); ++i) {
+    leaves.push_back(ms::part_leaf(i, intent.parts, parts[i]));
+  }
+  const auto approvals = w.s.approve(ms::approve_digest(w.mda, 0, iid), {1, 2});
+
+  ms::SpendAuth anchor_auth;
+  anchor_auth.kind = ms::kAuthAnchor;
+  anchor_auth.slot = 42;
+  anchor_auth.root = intent.root;
+  anchor_auth.parts = intent.parts;
+  anchor_auth.paid = 15;
+  anchor_auth.path = ms::merkle_path(leaves, 0);
+  anchor_auth.approvals = approvals;
+  std::vector<Output> anchor_outs = parts[0];
+  anchor_outs.push_back(Output{self, 0, 1000 - 150});
+  const auto slot_in = w.marker_input(ms::slot_marker(42));
+  const auto anchor = w.transfer({slot_in, w.genesis_input(0)}, anchor_outs, ms::anchor_memo(iid),
+                                 anchor_auth, w.s.ids[0]);
+  check(w.valid(anchor), "anchor validates");
+
+  check(!w.valid(w.transfer({slot_in, w.genesis_input(0)}, anchor_outs, ms::anchor_memo(iid),
+                            anchor_auth, w.s.ids[1])),
+        "anchor signed by a non-executor refused");
+  {
+    auto a = anchor_auth;
+    a.approvals = w.s.approve(ms::approve_digest(w.mda, 0, iid), {1});
+    check(!w.valid(w.transfer({slot_in, w.genesis_input(0)}, anchor_outs, ms::anchor_memo(iid), a,
+                              w.s.ids[0])),
+          "anchor below the threshold refused");
+  }
+  check(!w.valid(w.transfer({w.marker_input(ms::slot_marker(43)), w.genesis_input(0)},
+                            anchor_outs, ms::anchor_memo(iid), anchor_auth, w.s.ids[0])),
+        "anchor spending another slot's marker refused");
+  check(!w.valid(w.transfer({w.genesis_input(0)}, anchor_outs, ms::anchor_memo(iid), anchor_auth,
+                            w.s.ids[0])),
+        "anchor without its marker refused");
+  {
+    auto stolen = anchor_outs;
+    stolen.back().owner = key_owner(0x99);
+    check(!w.valid(w.transfer({slot_in, w.genesis_input(0)}, stolen, ms::anchor_memo(iid),
+                              anchor_auth, w.s.ids[0])),
+          "change not back to the multisig refused");
+    auto changed = anchor_outs;
+    changed[0].amount = 11;
+    changed.back().amount -= 1;
+    check(!w.valid(w.transfer({slot_in, w.genesis_input(0)}, changed, ms::anchor_memo(iid),
+                              anchor_auth, w.s.ids[0])),
+          "a payment not in the approved part refused");
+  }
+  check(!w.valid(w.transfer({slot_in, w.genesis_input(0)}, anchor_outs, Digest256{}, anchor_auth,
+                            w.s.ids[0])),
+        "anchor without the intent's memo refused");
+  {
+    auto t = anchor;
+    t.module_auths.clear();
+    check(!w.valid(t), "marker spend without the module's authorization refused");
+  }
+
+  // The anchor commits: validators bind the slot marker to it.
+  const auto anchor_tx = tier::ledger::transfer_hash(anchor);
+  const auto slot_coin = tier::codec::compute_marker_coin_id(w.mda, ms::slot_marker(42));
+  w.lock_table[slot_coin] = anchor_tx;
+  const auto anchor_body = tier::codec::encode_transfer_body(anchor.body);
+
+  ms::SpendAuth part_auth = anchor_auth;
+  part_auth.kind = ms::kAuthPart;
+  part_auth.part = 1;
+  part_auth.paid = 5;
+  part_auth.path = ms::merkle_path(leaves, 1);
+  part_auth.anchor_body = anchor_body;
+  std::vector<Output> part_outs = parts[1];
+  part_outs.push_back(Output{self, 0, 500 - 50});
+  const auto part = w.transfer({w.marker_input(ms::part_marker(iid, 1)), w.genesis_input(1)},
+                               part_outs, Digest256{}, part_auth, w.s.ids[0]);
+  check(w.valid(part), "part 1 validates against its committed anchor");
+  w.lock_table[slot_coin] = filled(0x77);
+  check(!w.valid(part), "part refused when the slot went to another transfer");
+  w.lock_table.clear();
+  check(!w.valid(part), "part refused before its anchor is known");
+  w.lock_table[slot_coin] = anchor_tx;
+  check(!w.valid(w.transfer({w.marker_input(ms::part_marker(iid, 0)), w.genesis_input(1)},
+                            part_outs, Digest256{}, part_auth, w.s.ids[0])),
+        "part spending the wrong part marker refused");
+
+  // A rotation stops the rest: the epoch moved, the approvals are stale.
+  {
+    SpendWorld w2;
+    const auto rd = ms::rotate_digest(w2.mda, 0, w2.s.cfg);
+    const auto req = ms::encode_rotate(w2.mda, 0, w2.s.cfg, w2.s.approve(rd, {0, 1}));
+    check(w2.inst->submit(ByteSpan(req.data(), req.size())).ok, "rotation (same signers)");
+    auto a = anchor_auth;
+    a.approvals = w2.s.approve(ms::approve_digest(w2.mda, 0, iid), {1, 2});
+    a.epoch = 0;
+    check(!w2.valid(w2.transfer({w2.marker_input(ms::slot_marker(42)), w2.genesis_input(0)},
+                                anchor_outs, ms::anchor_memo(iid), a, w2.s.ids[0])),
+          "approvals of an old epoch refused after a rotation");
+  }
+
+  // Consolidation: executor only, everything back to the multisig, no markers.
+  ms::SpendAuth cons;
+  cons.kind = ms::kAuthConsolidate;
+  check(w.valid(w.transfer({w.genesis_input(2), w.genesis_input(3)}, {Output{self, 0, 50}},
+                           Digest256{}, cons, w.s.ids[0])),
+        "consolidation validates");
+  check(!w.valid(w.transfer({w.genesis_input(2), w.genesis_input(3)},
+                            {Output{self, 0, 40}, Output{key_owner(5), 0, 10}}, Digest256{}, cons,
+                            w.s.ids[0])),
+        "consolidation paying out refused");
+  check(!w.valid(w.transfer({w.genesis_input(2), w.genesis_input(3),
+                             w.marker_input(ms::slot_marker(9))},
+                            {Output{self, 0, 50}}, Digest256{}, cons, w.s.ids[0])),
+        "consolidation spending a marker refused");
+  check(!w.valid(w.transfer({w.genesis_input(2), w.genesis_input(3)}, {Output{self, 0, 50}},
+                            Digest256{}, cons, w.s.ids[2])),
+        "consolidation by a non-executor refused");
+
+  const auto enc = ms::encode_spend_auth(part_auth);
+  const auto dec = ms::decode_spend_auth(ByteSpan(enc.data(), enc.size()));
+  check(dec && dec->kind == ms::kAuthPart && dec->part == 1 && dec->anchor_body == anchor_body &&
+            dec->approvals.size() == 2 && dec->path == part_auth.path,
+        "spend auth round-trips");
+  auto trunc = enc;
+  trunc.pop_back();
+  check(!ms::decode_spend_auth(ByteSpan(trunc.data(), trunc.size())), "truncated auth refused");
+}
+
+// ---- Coordination ----
+
+void test_coordination() {
+  const Signers s(3, 2);
+  const Digest256 mda = filled(0x6D);
+  std::vector<ms::Payment> pays;
+  for (Byte i = 1; i <= 30; ++i) {
+    pays.push_back(ms::Payment{Output{key_owner(i), 0, 5}, std::nullopt});
+  }
+  ms::Proposal p;
+  p.kind = ms::kKindPay;
+  p.mda = mda;
+  p.creator = s.ids[0].public_key();
+  p.created = 1000;
+  p.memo = "salaries";
+  p.slot = 99;
+  p.part_size = 15;
+  p.payments = 30;
+  std::vector<Output> outs;
+  outs.reserve(pays.size());
+  for (const auto& x : pays) {
+    outs.push_back(x.output);
+  }
+  const auto intent = ms::make_intent(mda, p.slot, ms::split_parts(outs, p.part_size));
+  p.root = intent.root;
+  p.parts = intent.parts;
+  p.sig = sign(s.ids[0], ms::proposal_digest(p));
+  const auto enc = ms::encode_proposal(p);
+  const auto dec = ms::decode_proposal(ByteSpan(enc.data(), enc.size()));
+  check(dec && dec->memo == "salaries" && dec->parts == 2 && ms::payments_match(*dec, pays),
+        "proposal round-trips and its payments match");
+  auto forged = enc;
+  forged[forged.size() - 70] ^= 1;
+  check(!ms::decode_proposal(ByteSpan(forged.data(), forged.size())), "tampered proposal refused");
+  auto other = pays;
+  other[3].output.amount = 6;
+  check(!ms::payments_match(p, other), "other payments do not match the root");
+
+  const ms::Chunk c{ms::proposal_subject(p), 0, pays};
+  const auto cenc = ms::encode_chunk(c);
+  const auto cdec = ms::decode_chunk(ByteSpan(cenc.data(), cenc.size()));
+  check(cdec && cdec->payments.size() == 30 && cdec->subject == c.subject, "chunk round-trips");
+
+  const auto subject = ms::proposal_subject(p);
+  check(subject == ms::approve_digest(mda, 0, ms::intent_id(intent)),
+        "a payout's subject is what approvals sign");
+  const ms::Vote v{subject, 1, true, sign(s.ids[1], subject)};
+  const auto venc = ms::encode_vote(v);
+  const auto vdec = ms::decode_vote(ByteSpan(venc.data(), venc.size()));
+  check(vdec && ms::vote_valid(*vdec, s.cfg), "vote round-trips and verifies");
+  const ms::Vote r{subject, 2, false, sign(s.ids[2], ms::reject_digest(subject))};
+  check(ms::vote_valid(r, s.cfg), "rejection verifies");
+  const ms::Vote wrong{subject, 2, true, sign(s.ids[1], subject)};
+  check(!ms::vote_valid(wrong, s.cfg), "vote signed by another member refused");
+
+  const ms::Withdraw x{subject, s.ids[0].public_key(),
+                       sign(s.ids[0], ms::withdraw_digest(subject))};
+  const auto xenc = ms::encode_withdraw(x);
+  check(ms::decode_withdraw(ByteSpan(xenc.data(), xenc.size())).has_value(),
+        "withdraw round-trips");
+
+  ms::Proposal rot;
+  rot.kind = ms::kKindRotate;
+  rot.mda = mda;
+  rot.creator = s.ids[1].public_key();
+  rot.next = s.cfg;
+  rot.sig = sign(s.ids[1], ms::proposal_digest(rot));
+  const auto renc = ms::encode_proposal(rot);
+  const auto rdec = ms::decode_proposal(ByteSpan(renc.data(), renc.size()));
+  check(rdec && ms::proposal_subject(*rdec) == ms::rotate_digest(mda, 0, s.cfg),
+        "rotation proposal: its subject is the registry's rotate digest");
 }
 
 }  // namespace
 
 int main() {
-  test_init();
-  test_ten_of_twenty();
-  test_reject_rule();
-  test_withdraw();
-  test_stale_after_rotation();
-  test_nonces_and_signatures();
-  test_invalid_outputs();
-  test_quota();
-  test_large_payout();
-  test_consolidation();
-  test_reports();
-  test_build_transfer();
-  test_queries();
+  test_registry();
+  test_intents();
+  test_spend();
+  test_coordination();
   if (g_failures == 0) {
-    std::puts("all multisig module tests passed");
+    std::puts("multisig_module: all checks passed");
   }
   return g_failures == 0 ? 0 : 1;
 }

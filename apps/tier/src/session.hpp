@@ -127,6 +127,24 @@ class Session {
                                                  const std::vector<std::uint8_t>& query,
                                                  int timeout_ms = 10000);
 
+  // Keeper storage (libs/keeper) through tierd. keeper_put stores a record
+  // with every keeper responsible for its recipient; keeper_fetch reads all of
+  // `recipient`'s records from every responsible keeper (signed with our key:
+  // the recipient's own key or a member of the multisig it is), merged by
+  // record id; keeper_ack deletes the given records everywhere. ok=false /
+  // nullopt with the reason in `err`.
+  struct KeeperOutcome {
+    bool ok = false;
+    std::string text;
+  };
+  std::optional<KeeperOutcome> keeper_put(const std::vector<std::uint8_t>& record,
+                                          int timeout_ms = 15000);
+  std::optional<std::vector<std::vector<std::uint8_t>>> keeper_fetch(
+      const tier::crypto::Digest256& recipient, std::string& err, int timeout_ms = 15000);
+  std::optional<KeeperOutcome> keeper_ack(const tier::crypto::Digest256& recipient,
+                                          const std::vector<tier::crypto::Digest256>& ids,
+                                          int timeout_ms = 15000);
+
   [[nodiscard]] bool connected() const noexcept { return !client_.closed(); }
   [[nodiscard]] std::size_t dropped() const noexcept { return dropped_; }
 
@@ -150,6 +168,12 @@ class Session {
   std::deque<gateway::Deliver> backlog_;
   std::optional<gateway::Error> last_error_;
   std::size_t dropped_ = 0;
+  std::uint32_t keeper_tag_ = 0;
+
+  // One keeper round trip; nullopt if tierd did not answer.
+  std::optional<gateway::KeeperReply> keeper_call(std::uint8_t op, std::uint8_t replica,
+                                                  std::vector<std::uint8_t> body,
+                                                  int timeout_ms);
 };
 
 // Lowercase hex of `bytes`, and its inverse for exactly 32 bytes.

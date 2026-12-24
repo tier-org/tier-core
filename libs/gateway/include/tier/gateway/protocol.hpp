@@ -51,6 +51,8 @@ enum class MsgType : std::uint8_t {
   kDelegate = 17,            // client -> node: authorize the node to enroll us
   kModuleQuery = 18,         // client -> node: current state of a module (MDA)
   kModuleState = 19,         // node -> client: that state, agreed by > f members
+  kKeeperRequest = 20,       // client -> node: store / read / delete keeper records
+  kKeeperReply = 21,         // node -> client: the answer to a KeeperRequest
 };
 
 inline constexpr std::size_t kMsgIdLen = 16;
@@ -151,11 +153,38 @@ struct ModuleState {
   std::vector<Byte> state;
 };
 
+// Keeper storage (libs/keeper): the node carries the request to the keepers
+// responsible for the record's recipient. op 1 = put (body: an encoded
+// keeper::Record; sent to every responsible keeper), 2 = get (body: a signed
+// keeper::Access; asks responsible keeper number `replica`, so a client walks
+// them one by one), 3 = ack (body: a signed keeper::Access; sent to every
+// responsible keeper). `tag` is the client's own, echoed in the reply.
+inline constexpr std::uint8_t kKeeperPut = 1;
+inline constexpr std::uint8_t kKeeperGet = 2;
+inline constexpr std::uint8_t kKeeperAck = 3;
+struct KeeperRequest {
+  std::uint32_t tag = 0;
+  std::uint8_t op = kKeeperPut;
+  std::uint8_t replica = 0;
+  std::vector<Byte> body;
+};
+// ok: put/ack - `data` is a text ("stored by 3 of 5 keepers"); get - an
+// encoded keeper::Page. !ok: `data` is a short error text. `replicas` is how
+// many keepers are responsible (a get walks replica 0..replicas-1).
+struct KeeperReply {
+  std::uint32_t tag = 0;
+  std::uint8_t op = kKeeperPut;
+  bool ok = false;
+  std::uint8_t replica = 0;
+  std::uint8_t replicas = 0;
+  std::vector<Byte> data;
+};
+
 using Message =
     std::variant<Hello, Challenge, Auth, AuthOk, Register, SendSealed, Subscribe,
                  Deliver, Ack, SubmitTransfer, SubmitShardEnvelope, SubmitResult,
                  Error, Lookup, LookupResult, NodeInfo, Delegate, ModuleQuery,
-                 ModuleState>;
+                 ModuleState, KeeperRequest, KeeperReply>;
 
 // Encode exactly one message to its canonical bytes ([type:u8][body]).
 [[nodiscard]] std::vector<Byte> encode(const Message& m);

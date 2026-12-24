@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <ctime>
+#include <map>
+#include <set>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -18,6 +21,7 @@
 #include "tier/core/control.hpp"
 #include "tier/core/genesis_path.hpp"
 #include "tier/crypto/hash.hpp"
+#include "tier/keeper/keeper.hpp"
 #include "tier/ledger/genesis_json.hpp"
 #include "tier/ledger/payment_client.hpp"
 #include "tier/ledger/quorum.hpp"
@@ -28,12 +32,12 @@ namespace {
 
 std::string hex_of(tier::crypto::ByteSpan b) { return to_hex(b); }
 
-tier::cli::WalletCoin owned_coin(const Wallet& w,
+tier::cli::WalletCoin owned_coin(const std::string& owner_hex,
                                  const tier::ledger::OwnedOutput& owned,
                                  const std::vector<std::uint8_t>& parcel) {
   tier::cli::WalletCoin c;
   c.coin_id = hex_of(owned.coin_id);
-  c.owner_id = w.owner_hex;
+  c.owner_id = owner_hex;
   c.asset_id = owned.output.asset_id;
   c.amount = owned.output.amount;
   c.source = 1;
@@ -41,6 +45,21 @@ tier::cli::WalletCoin owned_coin(const Wallet& w,
   c.proof = parcel;
   c.status = 0;
   return c;
+}
+
+// The outputs of `body` owned by `owner` (any owner kind), with their coin ids.
+std::vector<tier::ledger::OwnedOutput> owned_outputs(const tier::ledger::TransferBody& body,
+                                                     const tier::ledger::Owner& owner) {
+  std::vector<tier::ledger::OwnedOutput> out;
+  const auto tx = tier::codec::transfer_tx_hash(body);
+  for (std::size_t i = 0; i < body.outputs.size(); ++i) {
+    const auto& o = body.outputs[i];
+    if (o.owner.kind == owner.kind && o.owner.id == owner.id) {
+      const auto idx = static_cast<std::uint16_t>(i);
+      out.push_back(tier::ledger::OwnedOutput{idx, o, tier::codec::compute_coin_id(tx, idx)});
+    }
+  }
+  return out;
 }
 
 // The ledger's view of a stored coin owned by `owner`: its genesis index, or
@@ -102,8 +121,6 @@ std::optional<PlannedSpend> build_planned(const Wallet& w,
 bool coin_less(const tier::cli::WalletCoin& a, const tier::cli::WalletCoin& b) {
   return a.amount != b.amount ? a.amount < b.amount : a.coin_id < b.coin_id;
 }
-
-constexpr std::uint8_t kBareCommitTag = 0xB1;
 
 }  // namespace
 
@@ -175,7 +192,7 @@ std::optional<Wallet> open_wallet(const std::string& db_path,
     c.status = 0;
     w.store.add_coin(c);
   }
-  // The genesis multisig is tracked by label; its coins live in its shard.
+  // The genesis multisigs are tracked by label; their coins come from keepers.
   register_genesis_multisig(w.store, w.genesis);
   return w;
 }
@@ -298,34 +315,21 @@ std::optional<PlannedSpend> plan_consolidation(const Wallet& w,
 
 std::vector<std::uint8_t> encode_bare_commit(const tier::ledger::TransferBody& body,
                                              const tier::codec::Certificate& cert) {
-  tier::codec::Encoder e;
-  e.u8(kBareCommitTag);
-  e.bytes_u32(tier::codec::encode_transfer_body(body));
-  e.bytes_u32(tier::codec::encode_certificate(cert));
-  return e.take();
+  return tier::keeper::encode_bare_commit(body, cert);
 }
 
 std::optional<tier::ledger::CommitMessage> decode_commit_any(tier::crypto::ByteSpan in) {
-  if (in.empty() || in[0] != kBareCommitTag) {
+  if (in.empty() || in[0] != tier::keeper::kBareCommitTag) {
     return tier::ledger::decode_transfer_commit(in);
   }
-  try {
-    tier::codec::Decoder d(in.subspan(1));
-    const auto body_bytes = d.bytes_u32(std::size_t{64} * 1024);
-    const auto cert_bytes = d.bytes_u32(std::size_t{64} * 1024);
-    d.expect_end();
-    auto body = tier::codec::decode_transfer_body(body_bytes);
-    auto cert = tier::codec::decode_certificate(cert_bytes);
-    if (!body || !cert) {
-      return std::nullopt;
-    }
-    tier::ledger::CommitMessage m;
-    m.transfer.body = std::move(*body);
-    m.cert = std::move(*cert);
-    return m;
-  } catch (const tier::codec::CodecError&) {
+  auto c = tier::keeper::decode_bare_commit(in);
+  if (!c) {
     return std::nullopt;
   }
+  tier::ledger::CommitMessage m;
+  m.transfer.body = std::move(c->body);
+  m.cert = std::move(c->cert);
+  return m;
 }
 
 std::optional<tier::ledger::CommitMessage> verify_parcel(
@@ -354,12 +358,14 @@ void apply_own_spend(Wallet& w, const PlannedSpend& spend,
   w.store.drop_pending(hex_of(tx_hash));
   for (const auto& owned :
        tier::ledger::scan_owned_outputs(spend.transfer.body, w.owner_id)) {
-    w.store.add_coin(owned_coin(w, owned, parcel));
+    w.store.add_coin(owned_coin(w.owner_hex, owned, parcel));
   }
 }
 
-std::vector<tier::cli::WalletCoin> ingest_parcel(
-    Wallet& w, const std::vector<std::uint8_t>& parcel) {
+
+std::vector<tier::cli::WalletCoin> ingest_parcel_for(Wallet& w,
+                                                     const std::vector<std::uint8_t>& parcel,
+                                                     const tier::ledger::Owner& owner) {
   std::vector<tier::cli::WalletCoin> added;
   const auto msg = verify_parcel(
       w.genesis, tier::crypto::ByteSpan(parcel.data(), parcel.size()));
@@ -370,21 +376,24 @@ std::vector<tier::cli::WalletCoin> ingest_parcel(
   // later spend carries (the payer's own input proofs are not needed).
   const auto proof = encode_bare_commit(msg->transfer.body, msg->cert);
   const auto& body = msg->transfer.body;
-  for (const auto& owned : tier::ledger::scan_owned_outputs(body, w.owner_id)) {
-    auto c = owned_coin(w, owned, proof);
-    w.store.add_coin(c);
-    added.push_back(std::move(c));
+  const std::string owner_hex = hex_of(owner.id);
+  for (const auto& owned : owned_outputs(body, owner)) {
+    auto c = owned_coin(owner_hex, owned, proof);
+    if (!w.store.coin(c.coin_id)) {
+      w.store.add_coin(c);
+      added.push_back(std::move(c));
+    }
   }
   const auto tx_hash = tier::ledger::transfer_hash(msg->transfer);
-  // Coins of ours this transfer consumed (a multisig spend another member
-  // submitted, or our own spend from another device) are spent now.
-  // A coin in one of our pending spends is spent now too: in that spend (it
-  // committed), or in another one (that pending spend can never commit; its
-  // other coins are free again).
+  // Coins this transfer consumed (our own spend from another device, or a
+  // multisig's spend another member executed) are spent now. A coin in one of
+  // our pending spends is spent now too: in that spend (it committed), or in
+  // another one (that pending spend can never commit; its other coins are free
+  // again).
   const std::string tx_hex = hex_of(tx_hash);
   for (const auto& in : body.inputs) {
     const auto c = w.store.coin(hex_of(in.coin_id));
-    if (!c || c->status == 2) {
+    if (!c || (c->status == 2 && !c->spent_tx.empty())) {
       continue;
     }
     if (c->status == 1 && c->spent_tx != tx_hex) {
@@ -396,73 +405,185 @@ std::vector<tier::cli::WalletCoin> ingest_parcel(
   return added;
 }
 
-std::optional<tier::ledger::GenesisModule> genesis_multisig(
-    const tier::ledger::GenesisFile& genesis, std::string& err) {
-  std::optional<tier::ledger::GenesisModule> found;
-  for (const auto& m : genesis.modules) {
-    if (m.type != tier::modules::multisig::kType) {
-      continue;
-    }
-    if (found) {
-      err = "genesis declares more than one multisig module";
+std::vector<tier::cli::WalletCoin> ingest_parcel(Wallet& w,
+                                                 const std::vector<std::uint8_t>& parcel) {
+  return ingest_parcel_for(w, parcel,
+                           tier::ledger::Owner{tier::codec::kOwnerKindSingleKey, w.owner_id});
+}
+
+// ---- Multisig ----
+
+namespace {
+namespace ms = tier::modules::multisig;
+
+std::string chunk_key(std::uint32_t index) {
+  std::string k = std::to_string(index);
+  return std::string(10 - std::min<std::size_t>(k.size(), 10), '0') + k;
+}
+
+std::optional<std::uint64_t> parse_amount(const std::string& s) {
+  if (s.empty() || s.size() > 20) {
+    return std::nullopt;
+  }
+  std::uint64_t v = 0;
+  for (const char ch : s) {
+    if (ch < '0' || ch > '9') {
       return std::nullopt;
     }
-    found = m;
+    const auto digit = static_cast<std::uint64_t>(ch - '0');
+    if (v > (std::numeric_limits<std::uint64_t>::max() - digit) / 10) {
+      return std::nullopt;
+    }
+    v = v * 10 + digit;
   }
-  if (!found) {
-    err = "genesis declares no multisig module";
+  return v;
+}
+
+std::string trim(const std::string& v) {
+  const auto b = v.find_first_not_of(" \t");
+  const auto e = v.find_last_not_of(" \t");
+  return b == std::string::npos ? std::string() : v.substr(b, e - b + 1);
+}
+
+// An input spending coin `c` of the multisig `self` (keyless), with its proof
+// appended to `t` when it is a transaction coin.
+bool add_module_input(tier::ledger::Transfer& t, const tier::cli::WalletCoin& c,
+                      const tier::ledger::Owner& self, const tier::crypto::Digest256& network_id,
+                      std::string& err) {
+  auto s = spend_coin_of(c, self, err);
+  if (!s) {
+    return false;
   }
-  return found;
+  tier::codec::InputRef in;
+  in.source = s->source;
+  if (s->source == tier::codec::InputSource::genesis) {
+    in.genesis_index = s->genesis_index;
+    in.coin_id = tier::codec::compute_coin_id(network_id, s->genesis_index);
+  } else {
+    in.parent_tx_hash = tier::codec::transfer_tx_hash(s->parent_body);
+    in.output_index = s->output_index;
+    in.coin_id = tier::codec::compute_coin_id(in.parent_tx_hash, s->output_index);
+    t.input_proofs.push_back(tier::ledger::InputProof{s->parent_body, s->parent_cert});
+  }
+  t.body.inputs.push_back(in);
+  return true;
+}
+
+ms::Signature sign_digest(const tier::crypto::NodeIdentity& id, const tier::crypto::Digest256& d) {
+  const auto sig = id.signer().sign(tier::crypto::ByteSpan(d.data(), d.size()));
+  ms::Signature out{};
+  std::copy_n(sig.begin(), std::min(sig.size(), out.size()), out.begin());
+  return out;
+}
+
+// The executor's index in `cfg`, when `executor` holds the registry lease.
+std::optional<std::uint16_t> executor_check(const ms::ConfigView& cfg,
+                                            const tier::crypto::NodeIdentity& executor,
+                                            std::string& err) {
+  const auto me = member_index(cfg.signers.members, executor.public_key());
+  if (!me || !cfg.executor || *cfg.executor != *me) {
+    err = "this identity is not the multisig's executor (claim it first)";
+    return std::nullopt;
+  }
+  return me;
+}
+
+// A committed transfer of the multisig `mda_hex` that executed a part of one
+// of its payouts the wallet knows: record the part as done ("D") and, for the
+// first part, keep the transfer as the payout's anchor ("A"). Returns whether
+// it was one.
+bool note_parts(tier::cli::WalletStore& store, const std::string& mda_hex,
+                const tier::ledger::TransferBody& body, const std::vector<std::uint8_t>& bare) {
+  std::vector<tier::crypto::Digest256> markers;
+  for (const auto& in : body.inputs) {
+    if (in.source == tier::codec::InputSource::marker && hex_of(in.module_id) == mda_hex) {
+      markers.push_back(in.marker);
+    }
+  }
+  if (markers.empty()) {
+    return false;
+  }
+  const auto tx = hex_of(tier::codec::transfer_tx_hash(body));
+  const auto now = static_cast<std::int64_t>(std::time(nullptr));
+  for (const auto& pi : store.ms_items(mda_hex, "P")) {
+    const auto decoded = ms::decode_proposal(pi.data);
+    if (!decoded || decoded->kind != ms::kKindPay) {
+      continue;
+    }
+    const ms::Proposal& p = *decoded;
+    const auto iid = ms::intent_id(ms::Intent{p.mda, p.slot, p.root, p.parts});
+    std::uint32_t part = p.parts;  // p.parts: none of its parts
+    if (markers.front() == ms::slot_marker(p.slot) && body.memo_hash == ms::anchor_memo(iid)) {
+      part = 0;
+      (void)store.put_ms_item(tier::cli::MultisigItem{mda_hex, "A", pi.subject, "", bare, now});
+    } else {
+      for (std::uint32_t i = 1; i < p.parts && part == p.parts; ++i) {
+        if (markers.front() == ms::part_marker(iid, i)) {
+          part = i;
+        }
+      }
+    }
+    if (part < p.parts) {
+      (void)store.put_ms_item(tier::cli::MultisigItem{
+          mda_hex, "D", pi.subject, chunk_key(part), std::vector<std::uint8_t>(tx.begin(), tx.end()),
+          now});
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+void note_executed_part(Wallet& w, const tier::crypto::Digest256& mda,
+                        const tier::ledger::TransferBody& body, const tier::codec::Certificate& cert) {
+  (void)note_parts(w.store, hex_of(mda), body, encode_bare_commit(body, cert));
+}
+
+std::vector<tier::ledger::GenesisModule> genesis_multisigs(
+    const tier::ledger::GenesisFile& genesis) {
+  std::vector<tier::ledger::GenesisModule> out;
+  for (const auto& m : genesis.modules) {
+    if (m.type == ms::kType) {
+      out.push_back(m);
+    }
+  }
+  return out;
 }
 
 void register_genesis_multisig(tier::cli::WalletStore& store,
                                const tier::ledger::GenesisFile& genesis) {
-  std::string err;
-  const auto mod = genesis_multisig(genesis, err);
-  if (!mod) {
-    return;
+  bool first = true;
+  for (const auto& mod : genesis_multisigs(genesis)) {
+    const std::string mda = hex_of(mod.mda);
+    const bool was_first = first;
+    first = false;
+    if (store.multisig_by_mda(mda)) {
+      continue;
+    }
+    tier::cli::WalletMultisig m;
+    m.label = was_first ? "foundation" : "genesis-" + mda.substr(0, 8);
+    if (store.multisig(m.label)) {
+      m.label += "-" + mda.substr(0, 8);
+    }
+    m.salt = hex_of(mod.salt);
+    m.threshold = mod.threshold;
+    for (const auto& k : mod.members) {
+      m.members.push_back(hex_of(k));
+    }
+    m.mda = mda;
+    (void)store.add_multisig(m);
   }
-  const std::string mda = hex_of(mod->mda);
-  if (store.multisig_by_mda(mda)) {
-    return;
-  }
-  tier::cli::WalletMultisig m;
-  m.label = "foundation";
-  if (store.multisig(m.label)) {
-    m.label += "-" + mda.substr(0, 8);
-  }
-  m.salt = hex_of(mod->salt);
-  m.threshold = mod->threshold;
-  for (const auto& k : mod->members) {
-    m.members.push_back(hex_of(k));
-  }
-  m.mda = mda;
-  (void)store.add_multisig(m);
 }
 
-std::vector<std::uint8_t> shard_submit_frame(
-    const std::vector<std::uint8_t>& request) {
+std::vector<std::uint8_t> shard_submit_frame(const std::vector<std::uint8_t>& request) {
   constexpr std::uint8_t kSubmit = 2;  // ShardService::Kind::kSubmit
   std::vector<std::uint8_t> frame;
   frame.reserve(request.size() + 2);
-  frame.push_back(
-      static_cast<std::uint8_t>(tier::core::ControlType::shard_message));
+  frame.push_back(static_cast<std::uint8_t>(tier::core::ControlType::shard_message));
   frame.push_back(kSubmit);
   frame.insert(frame.end(), request.begin(), request.end());
   return frame;
-}
-
-std::vector<std::uint8_t> multisig_request(const tier::crypto::Digest256& mda,
-                                           std::uint64_t epoch, std::uint16_t member,
-                                           std::uint64_t nonce, std::uint8_t op,
-                                           const std::vector<std::uint8_t>& body,
-                                           const tier::crypto::NodeIdentity& signer) {
-  namespace ms = tier::modules::multisig;
-  const tier::crypto::ByteSpan b(body.data(), body.size());
-  const auto digest = ms::request_digest(mda, op, epoch, member, nonce, b);
-  const auto sig = signer.signer().sign(tier::crypto::ByteSpan(digest.data(), digest.size()));
-  return ms::encode_signed(op, epoch, member, nonce, b,
-                           tier::crypto::ByteSpan(sig.data(), sig.size()));
 }
 
 std::optional<std::uint16_t> member_index(
@@ -476,26 +597,27 @@ std::optional<std::uint16_t> member_index(
   return std::nullopt;
 }
 
-std::optional<tier::modules::multisig::PayOutput> payout_to(const std::string& address,
-                                                           std::uint64_t amount) {
+std::optional<ms::Payment> payment_to(const std::string& address, std::uint64_t amount,
+                                      std::uint32_t asset_id) {
   const auto r = parse_recipient(address);
   if (!r || amount == 0) {
     return std::nullopt;
   }
-  tier::modules::multisig::PayOutput o;
-  o.amount = amount;
+  ms::Payment p;
+  p.output.asset_id = asset_id;
+  p.output.amount = amount;
   if (r->module) {
-    o.owner = tier::ledger::Owner{tier::codec::kOwnerKindModule, r->mda};
+    p.output.owner = tier::ledger::Owner{tier::codec::kOwnerKindModule, r->mda};
   } else {
-    o.owner = tier::ledger::Owner{tier::codec::kOwnerKindSingleKey, owner_id_of(r->key)};
-    o.hint = r->key;
+    p.output.owner = tier::ledger::Owner{tier::codec::kOwnerKindSingleKey, owner_id_of(r->key)};
+    p.hint = r->key;
   }
-  return o;
+  return p;
 }
 
-std::optional<std::vector<tier::modules::multisig::PayOutput>> parse_payouts(
-    const std::string& text, std::string& err) {
-  std::vector<tier::modules::multisig::PayOutput> out;
+std::optional<std::vector<ms::Payment>> parse_payments(const std::string& text,
+                                                       std::string& err) {
+  std::vector<ms::Payment> out;
   std::size_t line_no = 0;
   std::size_t at = 0;
   while (at <= text.size()) {
@@ -510,41 +632,468 @@ std::optional<std::vector<tier::modules::multisig::PayOutput>> parse_payouts(
     if (first == std::string::npos || line[first] == '#') {
       continue;
     }
-    const auto comma = line.find(',');
-    const auto trim = [](const std::string& v) {
-      const auto b = v.find_first_not_of(" \t");
-      const auto e = v.find_last_not_of(" \t");
-      return b == std::string::npos ? std::string() : v.substr(b, e - b + 1);
-    };
-    const std::string addr = comma == std::string::npos ? "" : trim(line.substr(0, comma));
-    const std::string amt = comma == std::string::npos ? "" : trim(line.substr(comma + 1));
-    std::uint64_t amount = 0;
-    bool num = !amt.empty() && amt.size() <= 20;
-    for (const char ch : amt) {
-      if (ch < '0' || ch > '9') {
-        num = false;
+    std::vector<std::string> fields;
+    std::size_t from = 0;
+    for (;;) {
+      const auto comma = line.find(',', from);
+      fields.push_back(trim(line.substr(from, comma == std::string::npos ? std::string::npos
+                                                                         : comma - from)));
+      if (comma == std::string::npos) {
         break;
       }
-      const auto digit = static_cast<std::uint64_t>(ch - '0');
-      if (amount > (std::numeric_limits<std::uint64_t>::max() - digit) / 10) {
-        num = false;
-        break;
-      }
-      amount = amount * 10 + digit;
+      from = comma + 1;
     }
-    const auto o = num ? payout_to(addr, amount) : std::nullopt;
-    if (!o) {
+    const auto amount = fields.size() >= 2 ? parse_amount(fields[1]) : std::nullopt;
+    const auto asset = fields.size() == 3 ? parse_amount(fields[2]) : std::optional<std::uint64_t>(0);
+    const bool shape = fields.size() == 2 || fields.size() == 3;
+    const auto p = shape && amount && asset && *asset <= 0xffffffffULL
+                       ? payment_to(fields[0], *amount, static_cast<std::uint32_t>(*asset))
+                       : std::nullopt;
+    if (!p) {
       err = "line " + std::to_string(line_no) +
-            ": expected <tier address>,<amount> with a positive whole amount";
+            ": expected <tier address>,<amount>[,<asset>] with a positive whole amount";
       return std::nullopt;
     }
-    out.push_back(*o);
+    out.push_back(*p);
   }
   if (out.empty()) {
     err = "no payments in the list";
     return std::nullopt;
   }
   return out;
+}
+
+std::vector<tier::codec::Output> outputs_of(const std::vector<ms::Payment>& payments) {
+  std::vector<tier::codec::Output> out;
+  out.reserve(payments.size());
+  for (const auto& p : payments) {
+    out.push_back(p.output);
+  }
+  return out;
+}
+
+std::uint32_t part_size_for(const std::vector<ms::Payment>& payments) {
+  std::set<std::uint32_t> assets;
+  for (const auto& p : payments) {
+    assets.insert(p.output.asset_id);
+  }
+  const std::size_t room = tier::codec::kMaxTransferOutputs -
+                           std::min(assets.size(), tier::codec::kMaxTransferOutputs - 1);
+  return static_cast<std::uint32_t>(std::clamp<std::size_t>(room, 1, ms::kMaxPartOutputs));
+}
+
+MultisigIntake ingest_multisig_records(Wallet& w, const tier::crypto::Digest256& mda,
+                                       const std::vector<std::vector<std::uint8_t>>& records) {
+  MultisigIntake in;
+  const tier::ledger::Owner self{tier::codec::kOwnerKindModule, mda};
+  const std::string mda_hex = hex_of(mda);
+  std::set<std::string> held;
+  for (const auto& bytes : records) {
+    const auto r = tier::keeper::decode_record(tier::crypto::ByteSpan(bytes.data(), bytes.size()));
+    if (!r || r->recipient != mda) {
+      continue;
+    }
+    switch (r->type) {
+      case tier::keeper::RecordType::utxo: {
+        in.added += ingest_parcel_for(w, r->data, self).size();
+        const auto msg = verify_parcel(w.genesis, r->data);
+        if (msg) {
+          const tier::ledger::TransferBody& body = msg->transfer.body;
+          const auto bare = encode_bare_commit(body, msg->cert);
+          for (const auto& o : owned_outputs(body, self)) {
+            held.insert(hex_of(o.coin_id));
+          }
+          (void)note_parts(w.store, mda_hex, body, bare);
+        }
+        break;
+      }
+      case tier::keeper::RecordType::genesis: {
+        const auto index = tier::keeper::decode_genesis_data(r->data);
+        if (!index || *index >= w.genesis.outputs.size()) {
+          break;
+        }
+        const auto& out = w.genesis.outputs[*index];
+        if (out.owner.kind != self.kind || out.owner.id != mda) {
+          break;
+        }
+        tier::cli::WalletCoin c;
+        c.coin_id = hex_of(tier::codec::compute_coin_id(w.genesis.committee.network_id, *index));
+        c.owner_id = mda_hex;
+        c.asset_id = out.asset_id;
+        c.amount = out.amount;
+        c.source = 0;
+        c.genesis_index = index;
+        if (!w.store.coin(c.coin_id)) {
+          w.store.add_coin(c);
+          ++in.added;
+        }
+        held.insert(c.coin_id);
+        break;
+      }
+      case tier::keeper::RecordType::proposal:
+      case tier::keeper::RecordType::message:
+        in.parcels.push_back(r->data);
+        break;
+    }
+  }
+  for (const auto& c : w.store.coins()) {
+    if (c.owner_id != mda_hex) {
+      continue;
+    }
+    const bool kept = held.count(c.coin_id) != 0;
+    if (c.status == 0 && !kept) {
+      w.store.set_coin_status(c.coin_id, 2, "");
+      ++in.gone;
+    } else if (c.status == 2 && c.spent_tx.empty() && kept) {
+      w.store.set_coin_status(c.coin_id, 0, "");
+    }
+  }
+  in.coins = w.store.spendable(mda_hex).size();
+  return in;
+}
+
+std::optional<PlannedSpend> plan_multisig_part(const Wallet& w, const ms::ConfigView& cfg,
+                                               const ms::Proposal& p,
+                                               const std::vector<ms::Payment>& payments,
+                                               std::uint32_t index,
+                                               const std::vector<ms::Approval>& approvals,
+                                               const std::vector<std::uint8_t>& anchor_body,
+                                               const tier::crypto::NodeIdentity& executor,
+                                               std::string& err) {
+  if (!executor_check(cfg, executor, err)) {
+    return std::nullopt;
+  }
+  if (p.kind != ms::kKindPay || p.mda != cfg.mda) {
+    err = "not a payout of this multisig";
+    return std::nullopt;
+  }
+  const auto parts = ms::split_parts(outputs_of(payments), p.part_size);
+  if (parts.size() != p.parts || index >= parts.size()) {
+    err = "the payout's parts do not match its proposal";
+    return std::nullopt;
+  }
+  if (index > 0 && anchor_body.empty()) {
+    err = "part " + std::to_string(index) + " needs the payout's first part committed";
+    return std::nullopt;
+  }
+  const ms::Intent intent{p.mda, p.slot, p.root, p.parts};
+  const auto iid = ms::intent_id(intent);
+  const tier::ledger::Owner self{tier::codec::kOwnerKindModule, cfg.mda};
+  const std::string mda_hex = hex_of(cfg.mda);
+  const auto& mine = parts[index];
+
+  // The coins: per asset, what the part pays; a cancel (no payments) carries
+  // one coin through unchanged (a transfer has at least one output).
+  auto pool = w.store.spendable(mda_hex);
+  std::vector<tier::cli::WalletCoin> chosen;
+  std::map<std::uint32_t, std::uint64_t> need;
+  for (const auto& o : mine) {
+    auto& n = need[o.asset_id];
+    if (o.amount > std::numeric_limits<std::uint64_t>::max() - n) {
+      err = "payment total overflows";
+      return std::nullopt;
+    }
+    n += o.amount;
+  }
+  if (mine.empty()) {
+    if (pool.empty()) {
+      err = "the multisig has no coin to carry this cancel (fund it first)";
+      return std::nullopt;
+    }
+    std::sort(pool.begin(), pool.end(), coin_less);
+    chosen.push_back(pool.front());
+  }
+  for (const auto& [asset, amount] : need) {
+    std::vector<tier::cli::WalletCoin> cands;
+    for (const auto& c : pool) {
+      if (c.asset_id == asset) {
+        cands.push_back(c);
+      }
+    }
+    std::string why;
+    auto sel = select_coins(std::move(cands), amount, why);
+    if (!sel) {
+      err = "asset " + std::to_string(asset) + ": " + why;
+      return std::nullopt;
+    }
+    chosen.insert(chosen.end(), sel->begin(), sel->end());
+  }
+  if (chosen.size() > tier::codec::kMaxTransferInputs - 1) {
+    err = "this part needs more than " + std::to_string(tier::codec::kMaxTransferInputs - 1) +
+          " coins; run `tier wallet multisig consolidate` first";
+    return std::nullopt;
+  }
+
+  tier::ledger::Transfer t;
+  t.body.network_id = w.genesis.committee.network_id;
+  t.body.committee_hash = tier::codec::committee_version_hash(w.genesis.committee);
+  tier::codec::InputRef marker;
+  marker.source = tier::codec::InputSource::marker;
+  marker.module_id = cfg.mda;
+  marker.marker = index == 0 ? ms::slot_marker(p.slot) : ms::part_marker(iid, index);
+  marker.coin_id = tier::codec::compute_marker_coin_id(cfg.mda, marker.marker);
+  t.body.inputs.push_back(marker);
+  std::map<std::uint32_t, std::uint64_t> have;
+  for (const auto& c : chosen) {
+    if (!add_module_input(t, c, self, t.body.network_id, err)) {
+      return std::nullopt;
+    }
+    have[c.asset_id] += c.amount;
+  }
+  t.body.outputs = mine;
+  for (const auto& [asset, sum] : have) {
+    const std::uint64_t change = sum - need[asset];
+    if (change > 0) {
+      t.body.outputs.push_back(tier::codec::Output{self, asset, change});
+    }
+  }
+  t.body.fee = 0;
+  if (index == 0) {
+    t.body.memo_hash = ms::anchor_memo(iid);
+  }
+  t.witnesses.assign(t.body.inputs.size(), tier::ledger::Signature{});
+
+  std::vector<tier::crypto::Digest256> leaves;
+  leaves.reserve(parts.size());
+  for (std::uint32_t i = 0; i < parts.size(); ++i) {
+    leaves.push_back(ms::part_leaf(i, p.parts, parts[i]));
+  }
+  try {
+    const auto tx = tier::codec::transfer_tx_hash(t.body);
+    ms::SpendAuth a;
+    a.kind = index == 0 ? ms::kAuthAnchor : ms::kAuthPart;
+    a.epoch = cfg.epoch;
+    a.executor_sig = sign_digest(executor, ms::executor_digest(tx));
+    a.slot = p.slot;
+    a.root = p.root;
+    a.parts = p.parts;
+    a.part = index;
+    a.paid = static_cast<std::uint8_t>(mine.size());
+    a.path = ms::merkle_path(leaves, index);
+    if (index > 0) {
+      a.anchor_body = anchor_body;
+    }
+    a.approvals = approvals;
+    t.module_auths.push_back(tier::ledger::ModuleAuth{cfg.mda, ms::encode_spend_auth(a)});
+  } catch (const tier::codec::CodecError&) {
+    err = "cannot build the part's transfer";
+    return std::nullopt;
+  }
+  return PlannedSpend{std::move(t), std::move(chosen)};
+}
+
+std::optional<PlannedSpend> plan_multisig_consolidation(const Wallet& w,
+                                                        const ms::ConfigView& cfg,
+                                                        std::uint32_t asset_id,
+                                                        const tier::crypto::NodeIdentity& executor,
+                                                        std::string& err) {
+  if (!executor_check(cfg, executor, err)) {
+    return std::nullopt;
+  }
+  const tier::ledger::Owner self{tier::codec::kOwnerKindModule, cfg.mda};
+  std::vector<tier::cli::WalletCoin> coins;
+  for (const auto& c : w.store.spendable(hex_of(cfg.mda))) {
+    if (c.asset_id == asset_id) {
+      coins.push_back(c);
+    }
+  }
+  std::sort(coins.begin(), coins.end(), coin_less);
+  if (coins.size() > tier::codec::kMaxTransferInputs) {
+    coins.resize(tier::codec::kMaxTransferInputs);
+  }
+  if (coins.size() < 2) {
+    err = "fewer than two coins of that asset to merge";
+    return std::nullopt;
+  }
+  tier::ledger::Transfer t;
+  t.body.network_id = w.genesis.committee.network_id;
+  t.body.committee_hash = tier::codec::committee_version_hash(w.genesis.committee);
+  std::uint64_t sum = 0;
+  for (const auto& c : coins) {
+    if (!add_module_input(t, c, self, t.body.network_id, err)) {
+      return std::nullopt;
+    }
+    if (c.amount > std::numeric_limits<std::uint64_t>::max() - sum) {
+      err = "coin total overflows";
+      return std::nullopt;
+    }
+    sum += c.amount;
+  }
+  t.body.outputs.push_back(tier::codec::Output{self, asset_id, sum});
+  t.witnesses.assign(t.body.inputs.size(), tier::ledger::Signature{});
+  try {
+    ms::SpendAuth a;
+    a.kind = ms::kAuthConsolidate;
+    a.epoch = cfg.epoch;
+    a.executor_sig = sign_digest(executor, ms::executor_digest(tier::codec::transfer_tx_hash(t.body)));
+    t.module_auths.push_back(tier::ledger::ModuleAuth{cfg.mda, ms::encode_spend_auth(a)});
+  } catch (const tier::codec::CodecError&) {
+    err = "cannot build the transfer";
+    return std::nullopt;
+  }
+  return PlannedSpend{std::move(t), std::move(coins)};
+}
+
+std::vector<ms::Approval> approvals_of(const tier::cli::WalletStore& store,
+                                       const ms::ConfigView& cfg,
+                                       const tier::crypto::Digest256& subject) {
+  std::vector<ms::Approval> out;
+  std::set<std::uint16_t> seen;
+  for (const auto& it : store.ms_items("", "V", hex_of(subject))) {
+    const auto v = ms::decode_vote(it.data);
+    if (v && v->approve && v->subject == subject && ms::vote_valid(*v, cfg.signers) &&
+        seen.insert(v->member).second) {
+      out.push_back(ms::Approval{v->member, v->sig});
+    }
+  }
+  return out;
+}
+
+bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std::string* what) {
+  if (parcel.empty()) {
+    return false;
+  }
+  const auto now = static_cast<std::int64_t>(std::time(nullptr));
+  tier::cli::MultisigItem item;
+  item.data = parcel;
+  item.ts = now;
+  const auto set_what = [&](const std::string& s) {
+    if (what != nullptr) {
+      *what = s;
+    }
+  };
+  switch (parcel[0]) {
+    case ms::kTagProposal: {
+      const auto p = ms::decode_proposal(parcel);
+      if (!p) {
+        return false;
+      }
+      item.mda = hex_of(p->mda);
+      item.kind = "P";
+      item.subject = hex_of(ms::proposal_subject(*p));
+      item.key = hex_of(p->creator);  // one per creator: nobody else's takes its place
+      set_what("proposal " + item.subject.substr(0, 8));
+      break;
+    }
+    case ms::kTagChunk: {
+      const auto c = ms::decode_chunk(parcel);
+      if (!c) {
+        return false;
+      }
+      item.kind = "C";
+      item.subject = hex_of(c->subject);
+      // Chunks are not signed (the proposal's root checks them): keyed by
+      // their content too, so a forged one cannot take the real one's place.
+      item.key = chunk_key(c->index) + ":" +
+                 hex_of(tier::crypto::sha256(tier::crypto::ByteSpan(parcel.data(), parcel.size())));
+      set_what("payments of proposal " + item.subject.substr(0, 8));
+      break;
+    }
+    case ms::kTagVote: {
+      const auto v = ms::decode_vote(parcel);
+      if (!v) {
+        return false;
+      }
+      item.kind = "V";
+      item.subject = hex_of(v->subject);
+      // Keyed by the signature too: a forged vote (checked only where the
+      // signer set is known) cannot take the place of the real one.
+      item.key = std::to_string(v->member) + ":" + hex_of(v->sig);
+      set_what(std::string(v->approve ? "approval" : "rejection") + " of proposal " +
+               item.subject.substr(0, 8) + " by signer " + item.key);
+      break;
+    }
+    case ms::kTagWithdraw: {
+      const auto x = ms::decode_withdraw(parcel);
+      if (!x) {
+        return false;
+      }
+      item.kind = "W";
+      item.subject = hex_of(x->subject);
+      item.key = hex_of(x->creator);
+      set_what("withdrawal of proposal " + item.subject.substr(0, 8));
+      break;
+    }
+    case tier::keeper::kBareCommitTag: {
+      // A committed part of a payout (its anchor, shared by the executor).
+      const auto msg = verify_parcel(w.genesis, parcel);
+      if (!msg) {
+        return false;
+      }
+      for (const auto& m : w.store.multisigs()) {
+        if (note_parts(w.store, m.mda, msg->transfer.body,
+                       encode_bare_commit(msg->transfer.body, msg->cert))) {
+          set_what("a committed part of a payout of " + m.label);
+          return true;
+        }
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+  return w.store.put_ms_item(item);
+}
+
+std::optional<FullProposal> load_proposal(const tier::cli::WalletStore& store,
+                                          const std::string& mda_hex,
+                                          const std::string& subject_hex) {
+  const auto items = store.ms_items(mda_hex, "P", subject_hex);
+  if (items.empty()) {
+    return std::nullopt;
+  }
+  auto p = ms::decode_proposal(items.front().data);
+  if (!p) {
+    return std::nullopt;
+  }
+  FullProposal f;
+  f.proposal = std::move(*p);
+  if (f.proposal.kind != ms::kKindPay) {
+    f.complete = true;
+    return f;
+  }
+  const std::uint64_t n = f.proposal.payments;
+  const std::uint64_t chunks = (n + ms::kChunkPayments - 1) / ms::kChunkPayments;
+  // Every candidate per index of the right size; normally one each (more only
+  // when someone sent forged ones), tried until the payments match the root.
+  std::vector<std::vector<ms::Chunk>> got(chunks);
+  for (const auto& it : store.ms_items("", "C", subject_hex)) {
+    auto c = ms::decode_chunk(it.data);
+    if (!c || c->index >= chunks) {
+      continue;
+    }
+    const std::uint64_t want = c->index + 1 < chunks
+                                   ? ms::kChunkPayments
+                                   : n - std::uint64_t{c->index} * ms::kChunkPayments;
+    if (c->payments.size() == want) {
+      got[c->index].push_back(std::move(*c));
+    }
+  }
+  if (std::any_of(got.begin(), got.end(), [](const auto& v) { return v.empty(); })) {
+    return f;
+  }
+  std::vector<std::size_t> pick(chunks, 0);
+  while (true) {
+    std::vector<ms::Payment> all;
+    all.reserve(n);
+    for (std::uint64_t i = 0; i < chunks; ++i) {
+      const auto& c = got[i][pick[i]];
+      all.insert(all.end(), c.payments.begin(), c.payments.end());
+    }
+    if (ms::payments_match(f.proposal, all)) {
+      f.payments = std::move(all);
+      f.complete = true;
+      return f;
+    }
+    std::uint64_t i = 0;
+    while (i < chunks && ++pick[i] == got[i].size()) {
+      pick[i] = 0;
+      ++i;
+    }
+    if (i == chunks) {
+      return f;
+    }
+  }
 }
 
 }  // namespace tier::client

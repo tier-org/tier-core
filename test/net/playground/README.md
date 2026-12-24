@@ -1,15 +1,16 @@
 # Local playground (mainnet-like)
 
 Four validators and two client nodes in Docker, set up the way mainnet is:
-packaged config (`/etc/tier/tierd.toml` with only `preset`, `network`, `seeds`),
-genesis at the packaged path (`/usr/share/tier/genesis/localnet.json`),
-payments and the foundation-multisig shard switched on by genesis alone, the
-whole emission on a 2-of-4 multisig of the signers, paid out from by
+packaged config (`/etc/tier/tierd.toml` with only `roles`/`preset`, `network`,
+`seeds`), genesis at the packaged path (`/usr/share/tier/genesis/localnet.json`),
+payments, the multisig registry and the keepers switched on by genesis alone,
+the whole emission on a 2-of-4 multisig of the signers, paid out from by
 approvals, funded and rotated. The network is an internal Docker bridge named
 `localnet`: it cannot reach mainnet.
 
-Nodes: `val1`..`val4` (validators, committee of genesis) and `alice`, `bob`
-(plain clients).
+Nodes: `val1`..`val4` (validators, committee of genesis, with the keeper role:
+they keep the multisig's coins and the parcels its signers leave with them)
+and `alice`, `bob` (plain clients).
 
 Keys are fixed (`keys/`, committed test keys, see `keys/README.md`), so the
 committee, the multisig and genesis (`genesis/localnet.json`) are fixed too
@@ -31,8 +32,9 @@ make run-e2e-bins playground-up playground-tmux
 ```
 
 `run-e2e-bins` builds the binaries in the CI image (incremental). `up` starts
-the nodes, imports the identities, waits for `payments: validator active` and
-`shard: active` on all four validators and prints the addresses
+the nodes, imports the identities, waits for `payments: validator active`,
+`shard: multisig registry active` and `keeper: storing records` on all four
+validators and prints the addresses
 (`make playground-addrs` repeats them).
 
 `tmux` opens the session `tier-pg`: window `validators` with a shell on each of
@@ -42,41 +44,45 @@ the host in the repo root (for `make playground-*`). Without tmux:
 
 ## 2. Look at the fund
 
-Every wallet tracks the genesis multisig as `foundation` on its own. Any pane,
-no passphrase needed:
+Every wallet tracks the genesis multisig as `foundation` on its own. The
+network keeps only its signers, threshold and executor (the registry); its
+coins are kept by the keepers, proposals and votes travel between the signers'
+wallets.
 
 ```sh
 tier wallet multisig ls
-tier wallet multisig balance foundation          # spendable, change, owed
-tier wallet multisig show foundation             # live signers, balance, open proposals
+tier wallet multisig show foundation             # signers, executor, known proposals
+tier wallet multisig balance signer foundation   # its coins, from the keepers (a signer)
 ```
 
-All of it is read from the multisig's shard (the committee's replicas agree
-on the answer), so every wallet sees the same state without syncing.
+One signer is the executor - the only one that sends the multisig's
+transfers (two senders could freeze its coins). **val1** takes the role:
+
+```sh
+tier wallet multisig executor claim signer foundation
+```
 
 ## 3. Pay out from the fund (2 of 4 approvals)
 
-**val1** proposes a payment to alice; the proposal counts val1's approval
-(1 of 2):
+**val2** proposes a payment to alice; the proposal carries val2's approval
+(1 of 2) and goes to the other signers:
 
 ```sh
 tier wallet multisig propose signer foundation <alice-addr> 1000000000000
 ```
 
-It prints the proposal number. **val2** looks at it and approves:
+It prints the proposal id (8 hex). **val1** takes it in and approves; as the
+executor, its approval reaching the threshold pays it out at once:
 
 ```sh
-tier wallet multisig proposals foundation
-tier wallet multisig approve signer foundation <id>    # shows the payments, asks y/N
+tier wallet receive signer --wait 3
+tier wallet multisig proposal foundation <id>          # the payments and votes
+tier wallet multisig approve signer foundation <id>
 ```
 
-At the threshold the shard executes the proposal itself: it picks the coins,
-the validators submit the transfers and report the commits. Nobody has to
-stay online. The approving wallet waits for it and hands the payment parcels
-to the recipients; anyone can repeat that with
-`tier wallet multisig deliver <label> foundation <id>`. If the fund does not
-hold enough when the threshold is reached, the proposal ends as `failed`
-(nothing is paid).
+If another signer's approval reaches the threshold, the executor pays with
+`tier wallet multisig execute signer foundation <id>` (it resumes where it
+stopped). Payments go to the recipients as parcels.
 
 **alice** takes the payment in:
 
@@ -84,29 +90,33 @@ hold enough when the threshold is reached, the proposal ends as `failed`
 tier wallet receive alice --wait 5 && tier wallet balance alice
 ```
 
-A payout list goes into one proposal, any length (one `<address>,<amount>`
-per line, `#` comments):
+A payout list goes into one proposal, any length (one
+`<address>,<amount>[,<asset>]` per line, `#` comments); `--keep` also leaves
+the proposal with the keepers, so a signer that was offline finds it with
+`sync`:
 
 ```sh
-tier wallet multisig propose signer foundation --csv payroll.csv
+tier wallet multisig propose signer foundation --csv payroll.csv --keep
 ```
 
-Other votes: `reject` (more than n - t against ends it as `rejected`) and
-`withdraw` (the creator takes back an open proposal).
+Other commands: `reject`, `withdraw` (the creator takes back a proposal),
+`cancel` (an empty payout in the same slot: once executed, the original can
+never be paid), `consolidate` (the executor merges small coins),
+`executor release|assign`.
 
 ## 3a. Pay into the fund
 
-Anyone can pay to the multisig address; the shard takes the coin in by
-itself. **alice**:
+Anyone can pay to the multisig address; the keepers keep the coin by
+themselves. **alice**:
 
 ```sh
 tier wallet pay alice <multisig-address> 5000
 ```
 
-`tier wallet multisig balance foundation` then shows it. A multisig address
-has the same length as a person's but its own checksum, so one is never taken
-for the other (`pay` says which it is paying), and `pay` refuses a multisig
-address no committee runs.
+`tier wallet multisig balance signer foundation` (on a signer) then shows it.
+A multisig address has the same length as a person's but its own checksum, so
+one is never taken for the other (`pay` says which it is paying), and `pay`
+refuses an address the registry does not know.
 
 ## 3b. Rotate a signer (the address stays)
 
@@ -124,17 +134,18 @@ tier wallet multisig set-config signer foundation --threshold 2 \
   --member <val1-addr> --member <val2-addr> --member <val3-addr> --member <val4-signer2-addr>
 ```
 
-**val2** approves it (`proposal foundation <id>` prints the new member list):
+**val2** takes it in and approves it; at the threshold the wallet applies it
+in the registry:
 
 ```sh
+tier wallet receive signer --wait 3
 tier wallet multisig approve signer foundation <id>
 ```
 
-`tier wallet multisig show foundation` now reports config epoch 1 and the new
-signers under the same address. val4 signs with `signer2` from now on; the
-old key's votes are refused. Proposals still open at the moment of a rotation
-become `stale` and have to be proposed again. `reset` brings back the genesis
-signers.
+`tier wallet multisig show foundation` now reports epoch 1 and the new signers
+under the same address. val4 signs with `signer2` from now on. Proposals of
+the old set are stale and have to be proposed again. `reset` brings back the
+genesis signers.
 
 ## 4. Client to client: money and messages
 

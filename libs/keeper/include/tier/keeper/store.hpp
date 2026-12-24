@@ -1,0 +1,73 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "tier/keeper/keeper.hpp"
+
+struct sqlite3;
+
+namespace tier::keeper {
+
+// A keeper's records (SQLite). Every stored and every deleted record takes the
+// next number of one sequence, so another keeper syncs by asking for the
+// changes after the last number it saw. A deleted record leaves a tombstone
+// for longer than any record lives, so a sync from a keeper that has not
+// deleted it yet does not bring it back.
+class Store {
+ public:
+  // A recipient's messages and proposals together (utxo records do not count:
+  // they go when their coins are spent). A stand-in for paid storage.
+  static constexpr std::uint64_t kMaxRecipientBytes = std::uint64_t{256} << 20;
+  static constexpr std::uint64_t kTombstoneTtl = kMaxTtl + std::uint64_t{24} * 3600;
+
+  // "" opens a private in-memory database (tests).
+  static std::optional<Store> open(const std::string& path);
+  Store(Store&& o) noexcept;
+  Store& operator=(Store&& o) noexcept;
+  Store(const Store&) = delete;
+  Store& operator=(const Store&) = delete;
+  ~Store();
+
+  enum class PutResult : std::uint8_t { stored, duplicate, deleted, full, error };
+  // Store `r`; `coins` are the coin ids it holds for its recipient (utxo,
+  // genesis), pruned by spent().
+  PutResult put(const Record& r, const std::vector<Digest256>& coins, std::uint64_t now);
+  [[nodiscard]] bool has(const Digest256& id) const;
+
+  // The recipient's live records after sequence number `from`, one page.
+  [[nodiscard]] Page get(const Digest256& recipient, std::uint64_t from,
+                         std::uint64_t now) const;
+  // Delete the recipient's records among `ids`; returns how many went.
+  std::size_t ack(const Digest256& recipient, const std::vector<Digest256>& ids,
+                  std::uint64_t now);
+  // These coins were spent: a record whose coins are all spent goes.
+  void spent(const std::vector<Digest256>& coins, std::uint64_t now);
+  // Drop expired records and old tombstones.
+  void expire(std::uint64_t now);
+
+  // Changes after `from` whose recipient `wanted` accepts, one page (the
+  // cursor moves past the ones it skips too).
+  [[nodiscard]] Changes changes_after(std::uint64_t from, std::uint64_t now,
+                                      const std::function<bool(const Digest256&)>& wanted) const;
+  // Another keeper deleted this record (a stored one comes in through put()).
+  void apply_delete(const Digest256& id, const Digest256& recipient, std::uint64_t now);
+
+  [[nodiscard]] std::uint64_t cursor(const Ed25519PublicKey& peer) const;
+  void set_cursor(const Ed25519PublicKey& peer, std::uint64_t seq);
+
+  [[nodiscard]] std::uint64_t usage(const Digest256& recipient) const;
+  [[nodiscard]] std::size_t size() const;
+
+ private:
+  explicit Store(sqlite3* db) : db_(db) {}
+  std::uint64_t next_seq();
+  void delete_record(const Digest256& id, const Digest256& recipient, std::uint64_t now);
+  sqlite3* db_ = nullptr;
+};
+
+}  // namespace tier::keeper

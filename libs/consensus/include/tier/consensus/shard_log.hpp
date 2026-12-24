@@ -45,6 +45,10 @@ class ShardLog final : public tier::state::StateView {
   // open() error text for a database written by the earlier (blob) format.
   static constexpr const char* kOldFormat =
       "shard log is in the old format (v1); move it aside to start fresh";
+  // open() error text for a database of another shard (network, committee or
+  // module type differ).
+  static constexpr const char* kOtherShard =
+      "shard log identity mismatch (log is for a different shard)";
 
   // Open (creating if needed) the database at `path`. An empty path opens a
   // private in-memory database (tests). On first open the shard identity

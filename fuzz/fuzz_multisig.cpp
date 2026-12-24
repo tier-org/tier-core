@@ -1,9 +1,11 @@
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <span>
+#include <optional>
 #include <vector>
 
-#include "tier/codec/committee.hpp"
+#include "tier/codec/coin.hpp"
+#include "tier/codec/transfer.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/crypto/primitives.hpp"
 #include "tier/modules/multisig/multisig.hpp"
@@ -13,10 +15,11 @@ namespace {
 
 namespace ms = tier::modules::multisig;
 using tier::codec::ByteSpan;
+using tier::crypto::Digest256;
 using Bytes = std::vector<std::uint8_t>;
 
-// A fixed member key (deterministic seed), so the fuzzer can reach the op
-// handlers past the signature check: the harness signs the fuzzed body.
+// A fixed member key (deterministic seed), so the fuzzer reaches the handlers
+// past the signature checks: the harness signs what it builds.
 const tier::crypto::NodeIdentity& member() {
   static const tier::crypto::NodeIdentity id = [] {
     const Bytes seed(32, 0x42);
@@ -25,26 +28,28 @@ const tier::crypto::NodeIdentity& member() {
   return id;
 }
 
-const tier::codec::CommitteeVersion& committee() {
-  static const tier::codec::CommitteeVersion cv = [] {
-    tier::codec::CommitteeVersion v;
-    v.members.push_back(tier::codec::CommitteeMember{member().public_key(), 1});
-    return v;
-  }();
-  return cv;
-}
-
-const ms::MultisigModule& module() {
-  static const ms::MultisigModule m(committee());
+const ms::RegistryModule& module() {
+  static const ms::RegistryModule m;
   return m;
 }
 
-const tier::crypto::Digest256& salt() {
-  static const tier::crypto::Digest256 s{};
-  return s;
+const Digest256& mda() {
+  static const Digest256 a = [] {
+    Digest256 x{};
+    x.fill(0x6D);
+    return x;
+  }();
+  return a;
 }
 
-// A valid instance (1-of-1, one genesis coin) with one active proposal (id 1).
+ms::Signature sign(const Digest256& d) {
+  const auto s = member().signer().sign(ByteSpan(d.data(), d.size()));
+  ms::Signature out{};
+  std::copy_n(s.begin(), out.size(), out.begin());
+  return out;
+}
+
+// The registry with one genesis multisig (1 of 2, member 0 the executor).
 const tier::state::MemStore& valid_state() {
   static const tier::state::MemStore s = [] {
     tier::state::MemStore st;
@@ -52,80 +57,78 @@ const tier::state::MemStore& valid_state() {
     signers.threshold = 1;
     signers.members.push_back(member().public_key());
     signers.members.push_back(tier::crypto::Ed25519PublicKey{});
-    const Bytes cfg = ms::encode_config(signers, salt(), committee().network_id,
-                                        {ms::GenesisCoin{0, 0, 1000}});
+    const Bytes cfg = ms::encode_registry_config({ms::GenesisInstance{mda(), signers}});
     st.apply(module().init(ByteSpan(cfg.data(), cfg.size())));
+    const Bytes claim = ms::encode_claim(mda(), 0, 0, 0, sign(ms::claim_digest(mda(), 0, 0, 0)));
+    const auto r = module().apply(st, ByteSpan(claim.data(), claim.size()));
+    st.apply(r.writes);
     return st;
   }();
   return s;
 }
 
-Bytes sign(std::uint8_t op, ByteSpan body) {
-  const auto mda =
-      tier::codec::compute_module_address(ms::kType, ByteSpan(salt().data(), salt().size()));
-  const auto d = ms::request_digest(mda, op, 0, 0, 0, body);
-  const auto sig = member().signer().sign(ByteSpan(d.data(), d.size()));
-  return ms::encode_signed(op, 0, 0, 0, body, ByteSpan(sig.data(), sig.size()));
-}
-
 }  // namespace
 
-// The multisig module decodes client-controlled requests and its own state
-// inside apply(), and answers client queries. None may crash, hang or read out
-// of bounds on any input.
+// The registry decodes client-controlled requests and its own records inside
+// apply(), answers client queries, and verify_spend decodes a client's spend
+// authorization (and the anchor body inside it) on every validator. The
+// members' wallets decode coordination parcels from anyone. None may crash,
+// hang or read out of bounds on any input.
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
   const ByteSpan in(data, size);
-  (void)ms::decode_authorize_spend(in);
+  (void)ms::decode_signers(in);
   (void)ms::decode_config_view(in);
-  (void)ms::decode_member_view(in);
-  (void)ms::decode_proposal_view(in);
-  (void)ms::decode_outputs_view(in);
-  (void)ms::decode_proposals_view(in);
-  (void)ms::decode_assets_view(in);
-  (void)ms::decode_coins_view(in);
-  (void)ms::decode_txs_view(in);
-  (void)ms::decode_parent_view(in);
-  (void)ms::decode_paid_view(in);
+  (void)ms::decode_spend_auth(in);
+  (void)ms::decode_proposal(in);
+  (void)ms::decode_chunk(in);
+  (void)ms::decode_vote(in);
+  (void)ms::decode_withdraw(in);
 
-  // A fuzzed request, as is (the signature check, Committed decode).
+  // A fuzzed request and query against a valid registry.
   (void)module().apply(valid_state(), in);
-  // A query.
   (void)ms::answer_query(valid_state(), in);
+
+  // A fuzzed spend authorization for a fixed transfer of the multisig.
+  tier::codec::TransferBody body;
+  tier::codec::InputRef marker;
+  marker.source = tier::codec::InputSource::marker;
+  marker.module_id = mda();
+  marker.marker = ms::slot_marker(1);
+  marker.coin_id = tier::codec::compute_marker_coin_id(mda(), marker.marker);
+  body.inputs.push_back(marker);
+  body.outputs.push_back(
+      tier::codec::Output{tier::codec::Owner{tier::codec::kOwnerKindModule, mda()}, 0, 1});
+  const Digest256 tx = tier::codec::transfer_tx_hash(body);
+  const ms::LockLookup locks = [&](const Digest256&) -> std::optional<Digest256> { return tx; };
+  (void)ms::verify_spend(valid_state(), locks, mda(), body, tx, in);
+  // The same with a valid executor signature over the fuzzed rest, so the
+  // checks past the signature are reached.
+  if (auto a = ms::decode_spend_auth(in)) {
+    a->executor_sig = sign(ms::executor_digest(tx));
+    a->epoch = 0;
+    const Bytes enc = ms::encode_spend_auth(*a);
+    (void)ms::verify_spend(valid_state(), locks, mda(), body, tx,
+                           ByteSpan(enc.data(), enc.size()));
+  }
   if (size == 0) {
     return 0;
   }
-  // A signed request: first byte the op, the rest its body - reaches the op
-  // handlers' decoders with a valid signature.
-  const Bytes req = sign(static_cast<std::uint8_t>(data[0] % 8), in.subspan(1));
-  (void)module().apply(valid_state(), ByteSpan(req.data(), req.size()));
 
-  // A fuzzed state record: first byte picks the key, the rest is its value;
-  // then valid requests and queries read it.
-  static const Bytes keys[] = {
-      {'C'}, {'H'}, {'P', 0, 0, 0, 0, 0, 0, 0, 1}, {'S', 0, 0, 0, 0}, {'Q', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-      {'E', 0, 0, 0, 0, 0, 0, 0, 1}, {'O', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0},
-  };
-  const Bytes& key = keys[data[0] % (sizeof(keys) / sizeof(keys[0]))];
+  // A fuzzed registry record for the multisig; then requests and queries
+  // read it.
   tier::state::MemStore st = valid_state();
   tier::state::WriteSet ws;
+  Bytes key{'C'};
+  key.insert(key.end(), mda().begin(), mda().end());
   ws[key] = Bytes(in.begin() + 1, in.end());
   st.apply(ws);
-  ms::CreateSpend cs;
-  ms::PayOutput o;
-  o.owner.kind = tier::codec::kOwnerKindModule;
-  o.amount = 1;
-  cs.outputs.push_back(o);
-  cs.open = true;
-  const Bytes create = ms::encode_create_spend(cs);
-  const Bytes r1 = sign(ms::kOpCreate, ByteSpan(create.data(), create.size()));
-  (void)module().apply(st, ByteSpan(r1.data(), r1.size()));
-  const Bytes vote = ms::encode_vote(1, true, tier::crypto::Digest256{});
-  const Bytes r2 = sign(ms::kOpVote, ByteSpan(vote.data(), vote.size()));
-  (void)module().apply(st, ByteSpan(r2.data(), r2.size()));
-  for (const Bytes& q : {ms::query_config(), ms::query_proposal(1), ms::query_assets(),
-                         ms::query_proposals(0, 100, false), ms::query_outputs(1, 0, 100),
-                         ms::query_member(0, 0)}) {
-    (void)ms::answer_query(st, ByteSpan(q.data(), q.size()));
-  }
+  const Bytes claim = ms::encode_claim(mda(), 0, data[0], 0, sign(ms::claim_digest(mda(), 0, data[0], 0)));
+  (void)module().apply(st, ByteSpan(claim.data(), claim.size()));
+  const Bytes release = ms::encode_release(mda(), 0, data[0], sign(ms::release_digest(mda(), 0, data[0])));
+  (void)module().apply(st, ByteSpan(release.data(), release.size()));
+  const Bytes q = ms::query_config(mda());
+  (void)ms::answer_query(st, ByteSpan(q.data(), q.size()));
+  (void)ms::read_config(st, mda());
+  (void)ms::verify_spend(st, locks, mda(), body, tx, in);
   return 0;
 }

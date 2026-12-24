@@ -17,10 +17,19 @@ established. Relays forward ciphertext; they do not get the message contents.
 Communicators are not message mailboxes: both sender and recipient must be
 online.
 
-Other role names such as `validator`, `keeper`, and `transmitter` are present
-in configuration, but the corresponding payment, storage, and block-relay
-services are not implemented. In particular, setting a `validator` role does
-not grant payment authority.
+A **keeper** stores data for others on demand: the coins of a multisig
+(certified transfers paying it), parcels its signers leave, and other records
+a client asks to keep. Only a validator of the committee can be a keeper (the
+role is opt-in: add `keeper` to `roles`). Each record is kept by the 7 keepers
+ranked highest for its recipient (rendezvous hashing over the keeper set), and
+keepers sync with each other. Records are signed objects, so a keeper can lose
+one but not forge one; reads and deletes are signed by the recipient. Storage
+is free for now.
+
+Other role names such as `validator` and `transmitter` are present in
+configuration; setting a `validator` role does not by itself grant payment
+authority (that comes from the committee in genesis), and the block-relay
+service of `transmitter` is not implemented.
 
 ## Witnesses
 

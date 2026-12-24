@@ -5,6 +5,7 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <map>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -13,6 +14,7 @@
 #include "tier/crypto/primitives.hpp"
 #include "tier/crypto/random.hpp"
 #include "tier/core/address.hpp"
+#include "tier/keeper/keeper.hpp"
 #include "tier/msg/user.hpp"
 
 namespace tier::client {
@@ -242,6 +244,110 @@ std::optional<Session::ModuleStateOutcome> Session::query_module(
     // a late answer to an earlier query
   }
   return std::nullopt;
+}
+
+std::optional<gateway::KeeperReply> Session::keeper_call(std::uint8_t op,
+                                                         std::uint8_t replica,
+                                                         std::vector<std::uint8_t> body,
+                                                         int timeout_ms) {
+  gateway::KeeperRequest req;
+  req.tag = ++keeper_tag_;
+  req.op = op;
+  req.replica = replica;
+  req.body = std::move(body);
+  if (!client_.send(req)) {
+    return std::nullopt;
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (auto r = await<gateway::KeeperReply>(remaining_ms(deadline))) {
+    if (r->tag == req.tag) {
+      return r;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<Session::KeeperOutcome> Session::keeper_put(
+    const std::vector<std::uint8_t>& record, int timeout_ms) {
+  const auto r = keeper_call(gateway::kKeeperPut, 0, record, timeout_ms);
+  if (!r) {
+    return std::nullopt;
+  }
+  return KeeperOutcome{r->ok, std::string(r->data.begin(), r->data.end())};
+}
+
+std::optional<std::vector<std::vector<std::uint8_t>>> Session::keeper_fetch(
+    const tier::crypto::Digest256& recipient, std::string& err, int timeout_ms) {
+  std::map<tier::crypto::Digest256, std::vector<std::uint8_t>> seen;
+  std::size_t replicas = 1;
+  std::size_t answered = 0;
+  for (std::size_t i = 0; i < replicas && i < 255; ++i) {
+    std::uint64_t from = 0;
+    for (;;) {
+      tier::keeper::Access a;
+      a.op = tier::keeper::kAccessGet;
+      a.recipient = recipient;
+      a.from = from;
+      a.ts = static_cast<std::uint64_t>(std::time(nullptr));
+      a = tier::keeper::sign_access(a, self_);
+      const auto r = keeper_call(gateway::kKeeperGet, static_cast<std::uint8_t>(i),
+                                 tier::keeper::encode_access(a), timeout_ms);
+      if (!r) {
+        err = "tierd did not answer";
+        return std::nullopt;
+      }
+      replicas = std::max<std::size_t>(r->replicas, 1);
+      if (!r->ok) {
+        err = std::string(r->data.begin(), r->data.end());
+        break;  // this keeper is out; the others may have the records
+      }
+      const auto page = tier::keeper::decode_page(r->data);
+      if (!page) {
+        err = "malformed keeper page";
+        break;
+      }
+      for (const auto& rec : page->records) {
+        if (rec.recipient == recipient) {
+          seen.emplace(tier::keeper::record_id(rec), tier::keeper::encode_record(rec));
+        }
+      }
+      if (!page->more || page->next <= from) {
+        ++answered;
+        break;
+      }
+      from = page->next;
+    }
+  }
+  if (answered == 0) {
+    if (err.empty()) {
+      err = "no keeper answered";
+    }
+    return std::nullopt;
+  }
+  std::vector<std::vector<std::uint8_t>> out;
+  out.reserve(seen.size());
+  for (auto& [id, rec] : seen) {
+    out.push_back(std::move(rec));
+  }
+  return out;
+}
+
+std::optional<Session::KeeperOutcome> Session::keeper_ack(
+    const tier::crypto::Digest256& recipient, const std::vector<tier::crypto::Digest256>& ids,
+    int timeout_ms) {
+  tier::keeper::Access a;
+  a.op = tier::keeper::kAccessAck;
+  a.recipient = recipient;
+  a.ids = ids;
+  a.ts = static_cast<std::uint64_t>(std::time(nullptr));
+  a = tier::keeper::sign_access(a, self_);
+  const auto r =
+      keeper_call(gateway::kKeeperAck, 0, tier::keeper::encode_access(a), timeout_ms);
+  if (!r) {
+    return std::nullopt;
+  }
+  return KeeperOutcome{r->ok, std::string(r->data.begin(), r->data.end())};
 }
 
 bool Session::ack(const gateway::MsgId& mail_id) {

@@ -78,6 +78,21 @@ struct WalletMultisig {
   std::string mda;                   // 64 hex, derived from (type, salt)
 };
 
+// A multisig coordination item the wallet keeps (multisig-v2-design.md section
+// 5): kind "P" a proposal, "C" a chunk of its payments (key: chunk index), "V"
+// a vote (key: member index), "W" a withdrawal, "A" the committed anchor of a
+// payout (a bare commit), "D" a part this wallet executed (key: part index,
+// data: tx hash). `subject` is the 64-hex proposal subject. Items are signed
+// objects; the wallet checks them when it uses them.
+struct MultisigItem {
+  std::string mda;      // 64 hex
+  std::string kind;
+  std::string subject;  // 64 hex
+  std::string key;
+  std::vector<std::uint8_t> data;
+  std::int64_t ts = 0;
+};
+
 // The wallet's local persistent store (SQLite): the coins it owns with their
 // proofs, outgoing parcels pending delivery, the identity keyring, and known
 // multisig instances. Bound to one network. Mirrors tier::messenger::Store
@@ -109,6 +124,9 @@ class WalletStore {
   // Spendable coins owned by owner_id, smallest amount first (simple selection).
   [[nodiscard]] std::vector<WalletCoin> spendable(const std::string& owner_id) const;
   void mark_spent(const std::string& coin_id, const std::string& tx_hex);
+  // Set a coin's status (0 spendable, 1 in a spend, 2 spent) and spend tx.
+  void set_coin_status(const std::string& coin_id, std::uint8_t status,
+                       const std::string& tx_hex);
 
   // Record `p` and mark `coin_ids` as in this spend (status 1), atomically.
   // Coins already in this same spend are fine (a resubmit); false (and nothing
@@ -150,6 +168,14 @@ class WalletStore {
   [[nodiscard]] std::vector<WalletMultisig> multisigs() const;  // label order
   [[nodiscard]] std::optional<WalletMultisig> multisig_by_mda(
       const std::string& mda) const;
+
+  // Multisig coordination items. put_ms_item: true if it was new (or, with
+  // `replace`, written). ms_items: one kind of a multisig, all subjects when
+  // `subject` is empty.
+  bool put_ms_item(const MultisigItem& item, bool replace = false);
+  [[nodiscard]] std::vector<MultisigItem> ms_items(const std::string& mda,
+                                                   const std::string& kind,
+                                                   const std::string& subject = "") const;
 
  private:
   explicit WalletStore(sqlite3* db) : db_(db) {}

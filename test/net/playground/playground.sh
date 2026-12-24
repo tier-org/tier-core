@@ -35,9 +35,11 @@ compose() { docker compose -p tier-playground -f "$here/docker-compose.yml" "$@"
 
 write_configs() {
   mkdir -p "$work"
-  # The packaged layout: preset + network + seeds, nothing about payments.
+  # The packaged layout: roles + network + seeds, nothing about payments. The
+  # validators take the "validator" preset's roles plus keeper (they keep the
+  # multisig's coins and parcels).
   cat >"$work/validator.toml" <<EOF
-preset = "validator"
+roles = ["client", "validator", "transmitter", "communicator", "keeper"]
 network = "localnet"
 seeds = $seeds
 EOF
@@ -130,8 +132,10 @@ cmd_up() {
   provision
   local v ok=1
   for v in $vals; do
-    if wait_log "$v" "payments: validator active" 30 && wait_log "$v" "shard: active" 30; then
-      echo "$v: payments + shard active"
+    if wait_log "$v" "payments: validator active" 30 &&
+       wait_log "$v" "shard: multisig registry active" 30 &&
+       wait_log "$v" "keeper: storing records" 30; then
+      echo "$v: payments, registry and keeper active"
     else
       echo "$v: NOT active - see ./playground.sh logs $v"; ok=0
     fi

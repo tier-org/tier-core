@@ -1,8 +1,8 @@
 # Multisig gate (e2e-multisig.sh): the playground's mainnet-shaped network
-# with nothing kept between runs. Four validators run the packaged "validator"
-# preset (committee, multisig shard, communicator) from /etc/tier/tierd.toml,
-# and one plain client node, bob, receives and pays. Payments and the shard
-# switch on from genesis, as on mainnet.
+# with nothing kept between runs. Four validators run the "validator" preset's
+# roles plus keeper (committee, multisig registry shard, keepers, communicator)
+# from /etc/tier/tierd.toml, and one plain client node, bob, receives and pays.
+# Payments, the registry and the keepers switch on from genesis, as on mainnet.
 #
 # Keys and genesis are the playground's committed test fixtures
 # (playground/keys, playground/genesis/localnet.json): the committee is the
@@ -25,7 +25,7 @@ x-node: &node
   image: tier-localnet:latest
   init: true
   environment:
-    # The harness image presets roles; clear it so the config preset decides.
+    # The harness image presets roles; clear it so the config decides.
     TIER_ROLES: ""
     TIER_NETWORK: localnet
 

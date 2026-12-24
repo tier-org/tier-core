@@ -38,6 +38,7 @@
 #include "tier/codec/coin.hpp"
 #include "tier/codec/hash.hpp"
 #include "tier/codec/transfer.hpp"
+#include "tier/keeper/keeper.hpp"
 #include "tier/ledger/payment_wire.hpp"
 #include "tier/modules/multisig/multisig.hpp"
 #include "wallet.hpp"
@@ -73,10 +74,12 @@ int usage() {
       "                             wallet identities (a separate keystore)\n"
       "  wallet balance <label>     spendable coins by asset\n"
       "  wallet list <label>        every coin the wallet knows, with status\n"
-      "  wallet pay <label> <address> <amount> [--fee <n>]\n"
+      "  wallet pay <label> <address> <amount> [--fee <n>] [--keep]\n"
       "                             spend a coin through tierd, deliver the parcel\n"
+      "                             (--keep: also with the recipient's keepers)\n"
       "  wallet receive <label> [--follow] [--wait <seconds>]\n"
       "                             take in payments addressed to this identity\n"
+      "                             (and kept with keepers) and multisig parcels\n"
       "  wallet resend <label>      re-deliver parcels that did not reach tierd\n"
       "  wallet consolidate <label> [--fee <n>]\n"
       "                             merge up to 16 smallest coins into one\n"
@@ -86,40 +89,50 @@ int usage() {
       "  wallet abandon <label> <tx-hash> [--yes]\n"
       "                             give up an unconfirmed spend, free its coins\n"
       "                             (unsafe if any validator voted for it)\n"
-      "  wallet multisig create <label> --threshold <n> --member <label|address>...\n"
-      "                             define a multisig (offline; no genesis needed)\n"
-      "                             and print its genesis modules[] entry\n"
+      "  wallet multisig create <signer> <label> --threshold <n> --member <label|address>...\n"
+      "                             register a multisig in the network; its address\n"
+      "                             stays when the signers change\n"
+      "  wallet multisig create <label> --genesis --threshold <n> --member ...\n"
+      "                             define one offline for a genesis (prints the entry)\n"
       "  wallet multisig add <label> <multisig-address>\n"
       "                             track an existing multisig by its address\n"
       "  wallet multisig ls         multisigs this wallet tracks, with addresses\n"
       "  wallet multisig show <multisig>\n"
-      "                             live signers, balance, open proposals\n"
-      "  wallet multisig balance <multisig>\n"
-      "                             spendable, change on its way back, owed\n"
-      "  wallet multisig proposals <multisig> [--all] [--from <id>]\n"
-      "                             open (or all) proposals, 100 per page\n"
-      "  wallet multisig proposal <multisig> <id> [--outputs]\n"
-      "                             one proposal, its payments or signer set\n"
-      "  wallet multisig propose <signer> <multisig> <address> <amount> [--memo <text>]\n"
-      "  wallet multisig propose <signer> <multisig> --csv <file> [--memo <text>]\n"
-      "                             propose a payment, or a payout list (one\n"
-      "                             \"<address>,<amount>\" per line, any length);\n"
-      "                             the proposer's approval is included\n"
-      "  wallet multisig approve|reject <signer> <multisig> <id> [--yes]\n"
-      "                             vote; at the threshold the shard pays it out\n"
-      "                             (or fails it if the funds are short); with too\n"
-      "                             many against it is rejected\n"
-      "  wallet multisig withdraw <signer> <multisig> <id>\n"
-      "                             withdraw your own open proposal\n"
-      "  wallet multisig deliver <label> <multisig> <id>\n"
-      "                             send an executed payout's parcels to its\n"
-      "                             recipients (votes do it when they can)\n"
+      "                             signers and executor (from the network), the\n"
+      "                             proposals this wallet knows\n"
+      "  wallet multisig proposal <multisig> <id>\n"
+      "                             one proposal: payments or signer set, votes\n"
+      "  wallet multisig sync|balance <signer> <multisig>\n"
+      "                             fetch its coins and kept parcels from keepers\n"
+      "                             (balance: then print its spendable total)\n"
+      "  wallet multisig propose <signer> <multisig> <address> <amount> [--asset <n>]\n"
+      "  wallet multisig propose <signer> <multisig> --csv <file>\n"
+      "                             [--memo <text>] [--keep] - propose a payment or a\n"
+      "                             payout list (\"<address>,<amount>[,<asset>]\" per\n"
+      "                             line, any length), with your approval; it goes to\n"
+      "                             the other signers (--keep: and to keepers)\n"
+      "  wallet multisig approve|reject <signer> <multisig> <id> [--keep]\n"
+      "                             vote; at the threshold a signer set / executor\n"
+      "                             change is applied, a payout is the executor's\n"
+      "  wallet multisig withdraw <signer> <multisig> <id> [--keep]\n"
+      "                             withdraw your own proposal\n"
+      "  wallet multisig cancel <signer> <multisig> <id> [--keep]\n"
+      "                             propose an empty payout in the same slot: once\n"
+      "                             executed, the original can never be paid\n"
+      "  wallet multisig execute <signer> <multisig> <id> [--keep]\n"
+      "                             executor: pay out an approved payout (resumes)\n"
+      "  wallet multisig consolidate <signer> <multisig> [--asset <n>]\n"
+      "                             executor: merge up to 16 small coins into one\n"
       "  wallet multisig set-config <signer> <multisig> --threshold <n>\n"
-      "                    --member <label|address>...\n"
-      "                             propose a new signer set (address unchanged;\n"
-      "                             open proposals of the old set become stale)\n"
+      "                    --member <label|address>... [--keep]\n"
+      "                             propose a new signer set (address unchanged)\n"
+      "  wallet multisig executor claim|release <signer> <multisig>\n"
+      "  wallet multisig executor assign <signer> <multisig> <member|none> [--keep]\n"
+      "                             who submits the multisig's transfers (one at a\n"
+      "                             time); assign needs the threshold\n"
       "  (<multisig> is a label from `ls` - \"foundation\" is the genesis one - or\n"
-      "   its address; `wallet pay` to a multisig address funds it)\n"
+      "   its address; `wallet pay` to a multisig address funds it; proposals and\n"
+      "   votes arrive with `wallet receive`)\n"
       "\n"
       "State lives in $TIER_HOME (default ~/.tier). tierd is reached at\n"
       "$TIER_CLIENT_SOCK (default /run/tierd/client.sock); the network name\n"
@@ -767,18 +780,21 @@ int pay_to_multisig(const Keyring& ring, const std::string& label,
   if (!session) {
     return 1;
   }
-  // Check the multisig is live first: paying a module address nobody runs
-  // would lock the coins forever. The shard takes the payment in by itself
-  // (the validators report the commit), so no parcel goes to its signers.
-  const auto st_reply = session->query_module(mda, tier::modules::multisig::query_config());
+  // Check the multisig is registered first: paying a module address nobody
+  // controls would lock the coins forever. The keepers keep the payment for
+  // the multisig by themselves (the validators see the commit), so no parcel
+  // goes to its signers.
+  const auto st_reply = session->query_module(tier::modules::multisig::registry_id(),
+                                              tier::modules::multisig::query_config(mda));
   const auto st = st_reply && st_reply->ok
                       ? tier::modules::multisig::decode_config_view(tier::crypto::ByteSpan(
                             st_reply->state.data(), st_reply->state.size()))
                       : std::nullopt;
-  if (!st) {
+  if (!st || !*st) {
     const std::string why =
-        st_reply ? std::string(st_reply->state.begin(), st_reply->state.end())
-                 : std::string("tierd did not answer");
+        !st_reply  ? std::string("tierd did not answer")
+        : st && !*st ? std::string("not registered")
+                     : std::string(st_reply->state.begin(), st_reply->state.end());
     std::fprintf(stderr,
                  "tier: %s is not a live multisig of this network (%s); not "
                  "paying\n",
@@ -805,20 +821,45 @@ int pay_to_multisig(const Keyring& ring, const std::string& label,
   return 0;
 }
 
+// Keep a committed payment with the recipient's keepers too, so it finds the
+// coin even if the parcel never reaches it (paid storage; free for now).
+void keep_payment(Session& session, const tier::crypto::Digest256& recipient_owner,
+                  const tier::crypto::Digest256& payer, const std::vector<std::uint8_t>& parcel) {
+  const auto commit =
+      tier::client::decode_commit_any(tier::crypto::ByteSpan(parcel.data(), parcel.size()));
+  if (!commit) {
+    return;
+  }
+  tier::keeper::Record r;
+  r.type = tier::keeper::RecordType::utxo;
+  r.recipient = recipient_owner;
+  r.payer = payer;
+  r.data = tier::client::encode_bare_commit(commit->transfer.body, commit->cert);
+  const auto res = session.keeper_put(tier::keeper::encode_record(r));
+  std::printf("  keepers: %s\n", res ? res->text.c_str() : "tierd did not answer");
+}
+
 int cmd_wallet_pay(const Keyring& ring, const std::vector<std::string>& args) {
-  // wallet pay <label> <address> <amount> [--fee <n>]
-  if (args.size() != 5 && args.size() != 7) {
+  // wallet pay <label> <address> <amount> [--fee <n>] [--keep]
+  if (args.size() < 5) {
     return usage();
   }
   const auto to = tier::client::parse_recipient(args[3]);
   const auto amount = parse_u64(args[4]);
   std::uint64_t fee = 0;
-  if (args.size() == 7) {
-    const auto f = args[5] == "--fee" ? parse_u64(args[6]) : std::nullopt;
-    if (!f) {
+  bool keep = false;
+  for (std::size_t i = 5; i < args.size(); ++i) {
+    if (args[i] == "--keep") {
+      keep = true;
+    } else if (args[i] == "--fee" && i + 1 < args.size()) {
+      const auto f = parse_u64(args[++i]);
+      if (!f) {
+        return usage();
+      }
+      fee = *f;
+    } else {
       return usage();
     }
-    fee = *f;
   }
   if (!to || !amount) {
     std::fputs("tier: <address> must be a valid tier (person or multisig) "
@@ -850,10 +891,15 @@ int cmd_wallet_pay(const Keyring& ring, const std::vector<std::string>& args) {
     std::fprintf(stderr, "tier: %s\n", err.c_str());
     return 1;
   }
-  return submit_new_spend(*session, *w, spend->transfer, w->owner_hex, {to->key},
-                          id->public_key(), retry_hint)
-             ? 0
-             : 1;
+  const auto parcel = submit_new_spend(*session, *w, spend->transfer, w->owner_hex, {to->key},
+                                       id->public_key(), retry_hint);
+  if (!parcel) {
+    return 1;
+  }
+  if (keep) {
+    keep_payment(*session, tier::client::owner_id_of(to->key), w->owner_id, *parcel);
+  }
+  return 0;
 }
 
 int cmd_wallet_consolidate(const Keyring& ring, const std::vector<std::string>& args) {
@@ -932,6 +978,23 @@ int cmd_wallet_receive(const Keyring& ring,
   // Bind past the optional checks (see cmd_msg_recv).
   Session& sess = *session;
   tier::client::Wallet& wallet = *w;
+  // Payments kept for us with keepers (a payer's --keep).
+  {
+    std::string err;
+    if (const auto records = sess.keeper_fetch(wallet.owner_id, err)) {
+      for (const auto& bytes : *records) {
+        const auto r = tier::keeper::decode_record(
+            tier::crypto::ByteSpan(bytes.data(), bytes.size()));
+        if (!r || r->type != tier::keeper::RecordType::utxo) {
+          continue;
+        }
+        for (const auto& c : tier::client::ingest_parcel(wallet, r->data)) {
+          std::printf("received coin %s amount=%llu (kept by keepers)\n", c.coin_id.c_str(),
+                      static_cast<unsigned long long>(c.amount));
+        }
+      }
+    }
+  }
   for (;;) {
     auto next = sess.next(follow ? 1000 : wait_ms);
     if (!next) {
@@ -951,8 +1014,15 @@ int cmd_wallet_receive(const Keyring& ring,
         std::printf("received coin %s amount=%llu from %s\n", c.coin_id.c_str(),
                     static_cast<unsigned long long>(c.amount), addr(in->sender).c_str());
       }
-      if (coins.empty()) {
-        std::printf("ignored a payment parcel from %s (invalid or not for us)\n",
+      // Multisig coordination: proposals, votes, a payout's committed part.
+      std::string what;
+      const bool coordination =
+          tier::client::store_coordination(wallet, in->frame.payload, &what);
+      if (coordination) {
+        std::printf("multisig: %s from %s\n", what.c_str(), addr(in->sender).c_str());
+      }
+      if (coins.empty() && !coordination) {
+        std::printf("ignored a parcel from %s (invalid, known, or not for us)\n",
                     addr(in->sender).c_str());
       } else {
         (void)sess.send_receipt(*in);
@@ -1036,122 +1106,25 @@ std::optional<tier::cli::WalletStore> unbound_wallet_store() {
 // ---- tier wallet multisig ----
 //
 // A multisig is named by a local label (created, added, or "foundation" - the
-// genesis instance) or by its address. Its whole state - signers, proposals,
-// balances - lives in its shard and is read from the committee's replicas
-// through tierd (Session::query_module), never from a local copy. Members act
-// with signed requests; the shard executes approved proposals on its own (the
-// validators submit the transfers), so nobody has to stay online for a payout.
+// genesis one) or by its address. The network keeps only its signer set and
+// its executor (the registry); its coins are kept by keepers; proposals and
+// votes are signed parcels the members send each other (and, with --keep, to
+// keepers). The executor - one member at a time, chosen in the registry - pays
+// approved payouts out. See docs-internal/multisig-v2-design.md.
 
 namespace ms = tier::modules::multisig;
 
-int cmd_multisig_create(const Keyring& ring, const std::vector<std::string>& args) {
-  // wallet multisig create <label> --threshold <n> --member <x> [--member <y>...]
-  if (args.size() < 7 || args[2] != "create") {
-    return usage();
-  }
-  const std::string& label = args[3];
-  if (!Keyring::valid_label(label)) {
-    std::fputs("tier: multisig label must be 1-32 chars of a-z, 0-9, '_' or '-'\n",
-               stderr);
-    return 2;
-  }
-  std::uint64_t threshold = 0;
-  std::vector<std::string> members;
-  std::set<std::string> seen;
-  for (std::size_t i = 4; i < args.size(); i += 2) {
-    if (i + 1 >= args.size()) {
-      return usage();
-    }
-    const std::string& v = args[i + 1];
-    if (args[i] == "--threshold") {
-      const auto t = parse_u64(v);
-      if (!t) {
-        return usage();
-      }
-      threshold = *t;
-    } else if (args[i] == "--member") {
-      std::optional<tier::crypto::Ed25519PublicKey> pk =
-          tier::client::parse_pubkey(v);
-      if (!pk) {
-        if (const auto e = ring.find(v)) {
-          pk = e->pubkey;
-        }
-      }
-      if (!pk) {
-        std::fprintf(stderr,
-                     "tier: member '%s' is neither a tier address nor a "
-                     "wallet identity\n",
-                     v.c_str());
-        return 2;
-      }
-      const std::string h = hex(*pk);
-      if (!seen.insert(h).second) {
-        std::fprintf(stderr, "tier: member %s listed twice\n", h.c_str());
-        return 2;
-      }
-      members.push_back(h);
-    } else {
-      return usage();
-    }
-  }
-  if (members.empty() || members.size() > ms::kMaxMembers || threshold == 0 ||
-      threshold > members.size()) {
-    std::fprintf(stderr, "tier: need 1..%zu --member and --threshold in 1..members\n",
-                 ms::kMaxMembers);
-    return 2;
-  }
-  auto store = unbound_wallet_store();
-  if (!store) {
-    return 1;
-  }
-  if (store->multisig(label)) {
-    std::fprintf(stderr, "tier: multisig '%s' already exists\n", label.c_str());
-    return 2;
-  }
-  std::array<std::uint8_t, 32> salt{};
-  tier::crypto::random_bytes(salt);
-  const auto mda = tier::codec::compute_module_address(
-      ms::kType, tier::crypto::ByteSpan(salt.data(), salt.size()));
-
-  tier::cli::WalletMultisig inst;
-  inst.label = label;
-  inst.salt = tier::client::to_hex(salt);
-  inst.threshold = static_cast<std::uint16_t>(threshold);
-  inst.members = members;
-  inst.mda = tier::client::to_hex(mda);
-  if (!store->add_multisig(inst)) {
-    std::fputs("tier: could not record the multisig\n", stderr);
-    return 1;
-  }
-  std::printf("multisig '%s' created\n", label.c_str());
-  std::printf("  address: %s\n", tier::client::module_address_of(mda).c_str());
-  std::printf("  MDA (owner id): %s\n", inst.mda.c_str());
-  std::printf("  threshold: %u of %zu\n", static_cast<unsigned>(threshold),
-              members.size());
-  std::printf("\n  genesis modules[] entry:\n");
-  std::printf("    { \"type\": %u, \"salt\": \"%s\", \"threshold\": %u,\n",
-              static_cast<unsigned>(ms::kType), inst.salt.c_str(),
-              static_cast<unsigned>(threshold));
-  std::printf("      \"members\": [");
-  for (std::size_t i = 0; i < members.size(); ++i) {
-    std::printf("%s\"%s\"", i == 0 ? "" : ", ", members[i].c_str());
-  }
-  std::printf("] }\n");
-  std::printf("  a coin owned by it: { \"module\": <index>, \"asset\": 0, "
-              "\"amount\": <n> }\n");
-  return 0;
-}
+constexpr int kRegistryWaitMs = 20000;
 
 struct MultisigRef {
   tier::crypto::Digest256 mda{};
   std::string label;  // empty if the wallet does not track it
 };
 
-// Track the genesis multisig (quietly: no genesis yet is fine).
+// Track the genesis multisigs (quietly: no genesis yet is fine).
 void track_genesis_multisig(tier::cli::WalletStore& store) {
   std::string err;
-  if (const auto g =
-          tier::client::load_genesis(tier::client::network_name(), err)) {
+  if (const auto g = tier::client::load_genesis(tier::client::network_name(), err)) {
     tier::client::register_genesis_multisig(store, *g);
   }
 }
@@ -1174,8 +1147,7 @@ std::optional<MultisigRef> resolve_multisig(const std::string& name) {
   const auto mda = m ? digest_from_hex(m->mda) : std::nullopt;
   if (!m || !mda) {
     std::fprintf(stderr,
-                 "tier: no multisig '%s' (see `tier wallet multisig ls`, or "
-                 "give its address)\n",
+                 "tier: no multisig '%s' (see `tier wallet multisig ls`, or give its address)\n",
                  name.c_str());
     return std::nullopt;
   }
@@ -1188,100 +1160,50 @@ std::string display_name(const MultisigRef& r) {
   return r.label.empty() ? tier::client::module_address_of(r.mda) : r.label;
 }
 
-// Ask the multisig a query through `session`, or anonymously when null.
-// Prints why and returns nullopt when there is no answer.
-std::optional<std::vector<std::uint8_t>> ask_multisig(Session* session,
-                                                      const tier::crypto::Digest256& mda,
-                                                      const std::vector<std::uint8_t>& q) {
+// The multisig's record in the registry, as more than a third of the committee
+// reports it (through `session`, or anonymously when null). nullopt (printed)
+// when there is no answer; an engaged empty optional when it is not registered.
+std::optional<std::optional<ms::ConfigView>> registry_lookup(Session* session,
+                                                             const tier::crypto::Digest256& mda) {
+  const auto q = ms::query_config(mda);
   std::optional<Session::ModuleStateOutcome> r;
+  std::string err;
   if (session != nullptr) {
-    r = session->query_module(mda, q);
+    r = session->query_module(ms::registry_id(), q);
   } else {
-    std::string err;
-    r = tier::client::query_module_anonymous(tier::client::client_socket_path(), mda, q,
-                                             err);
-    if (!r) {
-      std::fprintf(stderr, "tier: %s\n", err.c_str());
-      return std::nullopt;
-    }
+    r = tier::client::query_module_anonymous(tier::client::client_socket_path(),
+                                             ms::registry_id(), q, err);
   }
   if (!r) {
-    std::fputs("tier: tierd did not answer the multisig query\n", stderr);
+    std::fprintf(stderr, "tier: tierd did not answer the registry query%s%s\n",
+                 err.empty() ? "" : ": ", err.c_str());
     return std::nullopt;
   }
   if (!r->ok) {
-    std::fprintf(stderr, "tier: cannot read the multisig: %s\n",
+    std::fprintf(stderr, "tier: cannot read the multisig registry: %s\n",
                  std::string(r->state.begin(), r->state.end()).c_str());
     return std::nullopt;
   }
-  return std::move(r->state);
-}
-
-template <class T, class Decode>
-std::optional<T> read_multisig(Session* session, const tier::crypto::Digest256& mda,
-                               const std::vector<std::uint8_t>& q, Decode decode) {
-  const auto bytes = ask_multisig(session, mda, q);
-  if (!bytes) {
-    return std::nullopt;
-  }
-  auto v = decode(tier::crypto::ByteSpan(bytes->data(), bytes->size()));
+  auto v = ms::decode_config_view(tier::crypto::ByteSpan(r->state.data(), r->state.size()));
   if (!v) {
-    std::fputs("tier: the committee's answer about the multisig does not decode\n",
-               stderr);
+    std::fputs("tier: the committee's answer about the multisig does not decode\n", stderr);
   }
   return v;
 }
 
-std::optional<ms::ConfigView> multisig_config(Session* session,
-                                              const tier::crypto::Digest256& mda) {
-  auto c = read_multisig<ms::ConfigView>(session, mda, ms::query_config(),
-                                         ms::decode_config_view);
-  if (!c && session == nullptr) {
-    std::fprintf(stderr, "tier: %s is not a live multisig of this network\n",
-                 tier::client::module_address_of(mda).c_str());
-  }
-  return c;
-}
-
-std::optional<ms::ProposalView> multisig_proposal(Session* session,
-                                                  const tier::crypto::Digest256& mda,
-                                                  std::uint64_t id) {
-  const auto p = read_multisig<std::optional<ms::ProposalView>>(
-      session, mda, ms::query_proposal(id), ms::decode_proposal_view);
-  if (!p) {
+std::optional<ms::ConfigView> registry_config(Session* session, const MultisigRef& ref) {
+  auto v = registry_lookup(session, ref.mda);
+  if (!v) {
     return std::nullopt;
   }
-  if (!*p) {
-    std::fprintf(stderr, "tier: no proposal %llu (ended proposals are pruned in time)\n",
-                 static_cast<unsigned long long>(id));
+  if (!*v) {
+    std::fprintf(stderr, "tier: %s is not a multisig of this network\n",
+                 display_name(ref).c_str());
     return std::nullopt;
   }
-  return *p;
+  return std::move(*v);
 }
 
-// Every output of spend proposal `id`, read page by page.
-std::optional<std::vector<ms::PayOutput>> multisig_outputs(Session* session,
-                                                           const tier::crypto::Digest256& mda,
-                                                           std::uint64_t id,
-                                                           std::uint32_t count) {
-  std::vector<ms::PayOutput> all;
-  all.reserve(count);
-  while (all.size() < count) {
-    const auto page = read_multisig<std::vector<ms::PayOutput>>(
-        session, mda,
-        ms::query_outputs(id, static_cast<std::uint32_t>(all.size()),
-                          static_cast<std::uint16_t>(ms::kMaxOutputsPerRequest)),
-        ms::decode_outputs_view);
-    if (!page || page->empty()) {
-      std::fputs("tier: could not read all outputs of the proposal\n", stderr);
-      return std::nullopt;
-    }
-    all.insert(all.end(), page->begin(), page->end());
-  }
-  return all;
-}
-
-// "<address> (<label>)" for our own keys, else the address.
 std::string who(const std::vector<tier::client::KeyEntry>& keys,
                 const tier::crypto::Ed25519PublicKey& k) {
   for (const auto& e : keys) {
@@ -1292,29 +1214,11 @@ std::string who(const std::vector<tier::client::KeyEntry>& keys,
   return addr(k);
 }
 
-std::string recipient_of(const ms::PayOutput& o, const std::vector<tier::client::KeyEntry>& keys) {
-  if (o.owner.kind == tier::codec::kOwnerKindModule) {
-    return "multisig " + tier::client::module_address_of(o.owner.id);
+std::string payee_of(const ms::Payment& p, const std::vector<tier::client::KeyEntry>& keys) {
+  if (p.output.owner.kind == tier::codec::kOwnerKindModule) {
+    return "multisig " + tier::client::module_address_of(p.output.owner.id);
   }
-  return o.hint ? who(keys, *o.hint) : std::string("?");
-}
-
-void print_proposal_line(const ms::ProposalView& p, const ms::ConfigView& c) {
-  std::printf("  #%-6llu %-9s %-6s", static_cast<unsigned long long>(p.id),
-              ms::status_name(p.status), p.kind == ms::kKindSpend ? "spend" : "config");
-  if (p.kind == ms::kKindSpend) {
-    std::printf(" %llu (asset %u) to %u recipient(s)", static_cast<unsigned long long>(p.total),
-                p.asset_id, p.outputs);
-  }
-  std::printf("  yes %zu no %zu of %u", p.yes.size(), p.no.size(),
-              static_cast<unsigned>(c.signers.threshold));
-  if (p.status == ms::Status::executing) {
-    std::printf("  paid %u/%u", p.cursor, p.outputs);
-  }
-  if (p.status == ms::Status::failed && p.fail == ms::FailReason::insufficient_funds) {
-    std::printf("  (not enough funds when approved)");
-  }
-  std::printf("\n");
+  return p.hint ? who(keys, *p.hint) : std::string("?");
 }
 
 void print_signers(const ms::SignerConfig& s, const std::vector<tier::client::KeyEntry>& keys,
@@ -1340,11 +1244,68 @@ bool confirm(const char* question) {
   return yes;
 }
 
-// A member acting on a multisig: its unlocked identity, a session, the live
-// config and its position in the signer set. Kept in place (the session refers
-// to the identity).
+// A signer key: a wallet identity label or a tier address.
+std::optional<tier::crypto::Ed25519PublicKey> member_key(const Keyring& ring,
+                                                         const std::string& v) {
+  if (auto pk = tier::client::parse_pubkey(v)) {
+    return pk;
+  }
+  if (const auto e = ring.find(v)) {
+    return e->pubkey;
+  }
+  std::fprintf(stderr, "tier: member '%s' is neither a tier address nor a wallet identity\n",
+               v.c_str());
+  return std::nullopt;
+}
+
+// --threshold <n> --member <x>... from args[from..]; other flags are left to
+// the caller in `rest`.
+std::optional<ms::SignerConfig> parse_signer_set(const Keyring& ring,
+                                                 const std::vector<std::string>& args,
+                                                 std::size_t from,
+                                                 std::vector<std::string>& rest) {
+  ms::SignerConfig c;
+  std::uint64_t threshold = 0;
+  for (std::size_t i = from; i < args.size(); ++i) {
+    if ((args[i] == "--threshold" || args[i] == "--member") && i + 1 < args.size()) {
+      const std::string& v = args[++i];
+      if (args[i - 1] == "--threshold") {
+        const auto t = parse_u64(v);
+        if (!t) {
+          return std::nullopt;
+        }
+        threshold = *t;
+      } else {
+        const auto pk = member_key(ring, v);
+        if (!pk) {
+          return std::nullopt;
+        }
+        c.members.push_back(*pk);
+      }
+    } else {
+      rest.push_back(args[i]);
+    }
+  }
+  if (threshold == 0 || threshold > 0xffff) {
+    std::fputs("tier: need --threshold in 1..members\n", stderr);
+    return std::nullopt;
+  }
+  c.threshold = static_cast<std::uint16_t>(threshold);
+  if (!ms::valid_config(c)) {
+    std::fprintf(stderr,
+                 "tier: need 1..%zu distinct --member and --threshold in 1..members\n",
+                 ms::kMaxMembers);
+    return std::nullopt;
+  }
+  return c;
+}
+
+// A member acting on a multisig: its unlocked identity, wallet, a session, the
+// live registry record and its position in the signer set. Kept in place (the
+// session refers to the identity).
 struct Acting {
-  explicit Acting(tier::crypto::NodeIdentity i) : id(std::move(i)) {}
+  explicit Acting(tier::crypto::NodeIdentity i, tier::client::Wallet w)
+      : id(std::move(i)), wallet(std::move(w)) {}
   Acting(const Acting&) = delete;
   Acting& operator=(const Acting&) = delete;
   Acting(Acting&&) = delete;
@@ -1352,20 +1313,23 @@ struct Acting {
   ~Acting() = default;
 
   tier::crypto::NodeIdentity id;
+  tier::client::Wallet wallet;
   std::unique_ptr<Session> session;
+  MultisigRef ref;
   ms::ConfigView cfg;
   std::uint16_t member = 0;
+  std::string signer;  // the identity's label
 };
 
 std::unique_ptr<Acting> act_as(const Keyring& ring, const std::string& signer,
-                             const MultisigRef& ref) {
+                               const MultisigRef& ref) {
   const auto entry = ring.find(signer);
   if (!entry) {
     std::fprintf(stderr, "tier: no wallet identity '%s' (see `tier wallet id ls`)\n",
                  signer.c_str());
     return nullptr;
   }
-  auto cfg = multisig_config(nullptr, ref.mda);
+  auto cfg = registry_config(nullptr, ref);
   if (!cfg) {
     return nullptr;
   }
@@ -1375,11 +1339,15 @@ std::unique_ptr<Acting> act_as(const Keyring& ring, const std::string& signer,
                  display_name(ref).c_str());
     return nullptr;
   }
+  auto w = wallet_for(ring, signer);
+  if (!w) {
+    return nullptr;
+  }
   auto id = unlock(ring, signer);
   if (!id) {
     return nullptr;
   }
-  auto a = std::make_unique<Acting>(std::move(*id));
+  auto a = std::make_unique<Acting>(std::move(*id), std::move(*w));
   try {
     a->session = std::make_unique<Session>(tier::client::client_socket_path(), a->id,
                                            tier::client::network_name());
@@ -1387,177 +1355,405 @@ std::unique_ptr<Acting> act_as(const Keyring& ring, const std::string& signer,
     std::fprintf(stderr, "tier: %s\n", e.what());
     return nullptr;
   }
+  a->ref = ref;
   a->cfg = std::move(*cfg);
   a->member = *me;
+  a->signer = signer;
+  // A multisig acted on is tracked from now on.
+  const std::string mda_hex = tier::client::to_hex(ref.mda);
+  if (!a->wallet.store.multisig_by_mda(mda_hex)) {
+    tier::cli::WalletMultisig m;
+    m.label = "ms-" + mda_hex.substr(0, 8);
+    m.threshold = a->cfg.signers.threshold;
+    for (const auto& k : a->cfg.signers.members) {
+      m.members.push_back(hex(k));
+    }
+    m.mda = mda_hex;
+    (void)a->wallet.store.add_multisig(m);
+    a->ref.label = m.label;
+  }
   return a;
 }
 
-std::optional<ms::MemberView> member_state(Acting& a, const tier::crypto::Digest256& mda) {
-  return read_multisig<ms::MemberView>(&*a.session, mda,
-                                       ms::query_member(a.cfg.epoch, a.member),
-                                       ms::decode_member_view);
+std::string mda_hex(const Acting& a) { return tier::client::to_hex(a.ref.mda); }
+
+ms::Signature sign_with(const tier::crypto::NodeIdentity& id, const tier::crypto::Digest256& d) {
+  const auto sig = id.signer().sign(tier::crypto::ByteSpan(d.data(), d.size()));
+  ms::Signature out{};
+  std::copy_n(sig.begin(), std::min(sig.size(), out.size()), out.begin());
+  return out;
 }
 
-bool nonce_used(const ms::MemberView& m, std::uint64_t nonce) {
-  if (nonce < m.nonce_floor) {
-    return true;
-  }
-  const std::uint64_t off = nonce - m.nonce_floor;
-  return off < 64 && ((m.nonce_bits >> off) & 1U) != 0;
-}
-
-// Send signed requests `bodies` (op, body) with consecutive nonces from the
-// member's lowest unused one, at most half the nonce window in flight, and
-// wait until the shard took each. Returns how many took effect, in order (a
-// refused request stops the run: the ones after it are not sent).
-std::size_t send_requests(Acting& a, const MultisigRef& ref,
-                          const std::vector<std::pair<std::uint8_t, std::vector<std::uint8_t>>>& reqs) {
-  auto m = member_state(a, ref.mda);
-  if (!m) {
-    return 0;
-  }
-  std::uint64_t next = m->nonce_floor;
-  std::size_t done = 0;
-  constexpr std::size_t kBatch = ms::kNonceWindow / 2;
-  while (done < reqs.size()) {
-    const std::size_t end = std::min(reqs.size(), done + kBatch);
-    const std::uint64_t first = next;
-    for (std::size_t i = done; i < end; ++i) {
-      const auto& [op, body] = reqs[i];
-      const auto req = tier::client::multisig_request(ref.mda, a.cfg.epoch, a.member, next++,
-                                                      op, body, a.id);
-      const auto r = a.session->submit_shard(tier::client::shard_submit_frame(req));
-      if (!r || !r->ok) {
-        const std::string why = r ? std::string(r->detail.begin(), r->detail.end())
-                                  : std::string("tierd did not answer");
-        std::fprintf(stderr, "tier: request not delivered: %s\n", why.c_str());
-        return done;
-      }
-    }
-    // Wait for the shard to order them (a refused one never uses its nonce).
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    std::size_t taken = 0;
-    while (std::chrono::steady_clock::now() < deadline) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(300));
-      m = member_state(a, ref.mda);
-      if (!m) {
-        continue;
-      }
-      taken = 0;
-      while (done + taken < end && nonce_used(*m, first + taken)) {
-        ++taken;
-      }
-      if (done + taken == end) {
-        break;
-      }
-    }
-    done += taken;
-    if (done < end) {
-      std::fprintf(stderr,
-                   "tier: the shard did not take request %zu of %zu (refused - e.g. the\n"
-                   "  proposal changed or ended - or not ordered yet); check with\n"
-                   "  `tier wallet multisig proposals %s`\n",
-                   done + 1, reqs.size(), display_name(ref).c_str());
-      return done;
-    }
-  }
-  return done;
-}
-
-std::optional<std::uint64_t> parse_id(const std::string& s) {
-  const auto v = s.empty() ? std::nullopt : parse_u64(s[0] == '#' ? s.substr(1) : s);
-  if (!v || *v == 0) {
-    std::fputs("tier: <id> must be a proposal number (see `tier wallet multisig "
-               "proposals`)\n",
-               stderr);
-    return std::nullopt;
-  }
-  return v;
-}
-
-// Deliver the committed transfers of executed spend proposal `p` to its key
-// recipients (bare commits: body + certificate), from `self`'s wallet, which
-// queues what tierd did not take for `tier wallet resend`.
-int deliver_payout(Session& session, tier::client::Wallet& w,
-                   const tier::crypto::Ed25519PublicKey& self, const MultisigRef& ref,
-                   const ms::ProposalView& p) {
-  const auto outs = multisig_outputs(&session, ref.mda, p.id, p.outputs);
-  if (!outs) {
-    return 1;
-  }
-  std::map<tier::crypto::Digest256, tier::crypto::Ed25519PublicKey> hint_of;
-  for (const auto& o : *outs) {
-    if (o.hint) {
-      hint_of.emplace(o.owner.id, *o.hint);
-    }
-  }
+// Store coordination parcels locally and send them to every other member (as
+// sealed parcels through tierd; queued for `wallet resend`), and with `keep`
+// also to the multisig's keepers (for 30 days).
+void share(Acting& a, const std::vector<std::vector<std::uint8_t>>& parcels, bool keep) {
   std::size_t sent = 0;
   std::size_t wanted = 0;
-  std::uint32_t from = 0;
-  while (from < p.paid) {
-    const auto page = read_multisig<std::vector<ms::ParentView>>(
-        &session, ref.mda, ms::query_paid(p.id, from, 64), ms::decode_paid_view);
-    if (!page || page->empty()) {
-      std::fputs("tier: could not read the committed transfers\n", stderr);
+  for (const auto& p : parcels) {
+    (void)tier::client::store_coordination(a.wallet, p);
+    const Delivery d =
+        deliver_to_all(*a.session, a.wallet, a.cfg.signers.members, a.id.public_key(), p);
+    sent += d.sent;
+    wanted += d.wanted;
+  }
+  std::printf("  sent to the other signers: %zu of %zu parcel deliveries%s\n", sent, wanted,
+              sent < wanted ? " (`tier wallet resend` retries)" : "");
+  if (!keep) {
+    return;
+  }
+  const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+  std::size_t kept = 0;
+  std::string why;
+  for (const auto& p : parcels) {
+    tier::keeper::Record r;
+    r.type = tier::keeper::RecordType::proposal;
+    r.recipient = a.ref.mda;
+    r.expires = now + tier::keeper::kMaxTtl;
+    r.payer = tier::client::owner_id_of(a.id.public_key());
+    r.data = p;
+    const auto res = a.session->keeper_put(tier::keeper::encode_record(r));
+    if (res && res->ok) {
+      ++kept;
+    } else {
+      why = res ? res->text : "tierd did not answer";
+    }
+  }
+  std::printf("  kept with keepers: %zu of %zu%s%s\n", kept, parcels.size(),
+              why.empty() ? "" : " - ", why.c_str());
+}
+
+// Fetch the multisig's keeper records: its coins, and parcels members kept.
+bool sync_multisig(Acting& a, bool quiet = false) {
+  std::string err;
+  const auto records = a.session->keeper_fetch(a.ref.mda, err);
+  if (!records) {
+    std::fprintf(stderr, "tier: keepers: %s\n", err.c_str());
+    return false;
+  }
+  const auto in = tier::client::ingest_multisig_records(a.wallet, a.ref.mda, *records);
+  std::size_t parcels = 0;
+  for (const auto& p : in.parcels) {
+    parcels += tier::client::store_coordination(a.wallet, p) ? 1 : 0;
+  }
+  if (!quiet) {
+    std::printf("synced %s: %zu spendable coin(s) (%zu new, %zu spent), %zu new parcel(s)\n",
+                display_name(a.ref).c_str(), in.coins, in.added, in.gone, parcels);
+  }
+  return true;
+}
+
+// The proposal of this multisig whose subject starts with `id` (4+ hex chars).
+std::optional<std::string> find_proposal(const tier::cli::WalletStore& store,
+                                         const std::string& mda, const std::string& id) {
+  if (id.size() < 4) {
+    std::fputs("tier: give at least 4 hex characters of the proposal id\n", stderr);
+    return std::nullopt;
+  }
+  std::vector<std::string> hits;
+  for (const auto& it : store.ms_items(mda, "P")) {
+    if (it.subject.compare(0, id.size(), id) == 0 &&
+        std::find(hits.begin(), hits.end(), it.subject) == hits.end()) {
+      hits.push_back(it.subject);
+    }
+  }
+  if (hits.size() != 1) {
+    std::fprintf(stderr,
+                 hits.empty() ? "tier: no proposal %s here (`sync` fetches kept ones)\n"
+                              : "tier: proposal id %s is ambiguous; give more characters\n",
+                 id.c_str());
+    return std::nullopt;
+  }
+  return hits.front();
+}
+
+bool withdrawn(const tier::cli::WalletStore& store, const ms::Proposal& p,
+               const std::string& subject) {
+  for (const auto& it : store.ms_items("", "W", subject)) {
+    const auto x = ms::decode_withdraw(it.data);
+    if (x && x->creator == p.creator) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::set<std::uint32_t> done_parts(const tier::cli::WalletStore& store, const std::string& mda,
+                                   const std::string& subject) {
+  std::set<std::uint32_t> out;
+  for (const auto& it : store.ms_items(mda, "D", subject)) {
+    out.insert(static_cast<std::uint32_t>(std::strtoul(it.key.c_str(), nullptr, 10)));
+  }
+  return out;
+}
+
+const char* kind_name(std::uint8_t k) {
+  return k == ms::kKindPay ? "payout" : k == ms::kKindRotate ? "signers" : "executor";
+}
+
+// Send a registry request, then wait until the registry shows `done`.
+bool submit_registry(Acting& a, const std::vector<std::uint8_t>& request,
+                     const std::function<bool(const ms::ConfigView&)>& done) {
+  const auto r = a.session->submit_shard(tier::client::shard_submit_frame(request));
+  if (!r || !r->ok) {
+    std::fprintf(stderr, "tier: the registry request did not reach the committee: %s\n",
+                 r ? std::string(r->detail.begin(), r->detail.end()).c_str()
+                   : "tierd did not answer");
+    return false;
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kRegistryWaitMs);
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const auto v = registry_lookup(&*a.session, a.ref.mda);
+    if (v && *v && done(**v)) {
+      a.cfg = **v;
+      return true;
+    }
+  }
+  std::fputs("tier: the registry did not take the request (stale or not approved?)\n", stderr);
+  return false;
+}
+
+// A rotate / assign proposal reached the threshold: submit it to the registry.
+int apply_config_proposal(Acting& a, const ms::Proposal& p, const std::string& subject_hex) {
+  const auto subject_opt = digest_from_hex(subject_hex);
+  if (!subject_opt) {
+    std::fputs("tier: bad proposal id\n", stderr);
+    return 1;
+  }
+  const tier::crypto::Digest256 subject = *subject_opt;
+  const auto approvals = tier::client::approvals_of(a.wallet.store, a.cfg, subject);
+  if (approvals.size() < a.cfg.signers.threshold) {
+    std::printf("  %zu of %u approvals; waiting for more\n", approvals.size(),
+                static_cast<unsigned>(a.cfg.signers.threshold));
+    return 0;
+  }
+  if (p.epoch != a.cfg.epoch || (p.kind == ms::kKindAssign && p.lease != a.cfg.lease)) {
+    std::fputs("tier: the registry moved on since this proposal; it is stale\n", stderr);
+    return 1;
+  }
+  const std::uint64_t epoch = a.cfg.epoch;
+  const std::uint64_t lease = a.cfg.lease;
+  if (p.kind == ms::kKindRotate) {
+    if (!submit_registry(a, ms::encode_rotate(p.mda, epoch, p.next, approvals),
+                         [&](const ms::ConfigView& c) { return c.epoch > epoch; })) {
       return 1;
     }
-    for (const auto& t : *page) {
-      const auto body =
-          tier::codec::decode_transfer_body(tier::crypto::ByteSpan(t.body.data(), t.body.size()));
-      const auto cert = tier::codec::decode_certificate(
-          tier::crypto::ByteSpan(t.certificate.data(), t.certificate.size()));
-      if (!body || !cert) {
-        continue;
-      }
-      const tier::codec::TransferBody& tb = *body;
-      const tier::codec::Certificate& tc = *cert;
-      std::vector<tier::crypto::Ed25519PublicKey> to;
-      for (const auto& o : tb.outputs) {
-        if (const auto it = hint_of.find(o.owner.id); it != hint_of.end()) {
-          to.push_back(it->second);
-        }
-      }
-      const auto parcel = tier::client::encode_bare_commit(tb, tc);
-      const Delivery d = deliver_to_all(session, w, to, self, parcel);
-      sent += d.sent;
-      wanted += d.wanted;
-    }
-    from += static_cast<std::uint32_t>(page->size());
+    std::printf("signer set changed (epoch %llu); the address is the same\n",
+                static_cast<unsigned long long>(a.cfg.epoch));
+    return 0;
   }
-  std::printf("delivered %zu of %zu parcel(s) of proposal #%llu%s\n", sent, wanted,
-              static_cast<unsigned long long>(p.id),
-              sent < wanted ? "; `tier wallet resend` retries the rest" : "");
+  if (!submit_registry(a, ms::encode_assign(p.mda, epoch, lease, p.executor, approvals),
+                       [&](const ms::ConfigView& c) { return c.lease > lease; })) {
+    return 1;
+  }
+  std::printf("executor is now %s\n",
+              a.cfg.executor ? std::to_string(*a.cfg.executor).c_str() : "nobody");
   return 0;
 }
 
-// After a vote: report where the proposal stands; once executed, deliver.
-int after_vote(Acting& a, const Keyring& ring, const std::string& signer,
-               const MultisigRef& ref, std::uint64_t id) {
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-  std::optional<ms::ProposalView> p;
-  for (;;) {
-    p = multisig_proposal(&*a.session, ref.mda, id);
-    if (!p || p->status != ms::Status::executing ||
-        std::chrono::steady_clock::now() >= deadline) {
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-  }
-  if (!p) {
+// Pay out (the rest of) an approved payout. The executor only.
+int execute_payout(Acting& a, const std::string& subject_hex, bool keep) {
+  const auto full = tier::client::load_proposal(a.wallet.store, mda_hex(a), subject_hex);
+  if (!full || !full->complete) {
+    std::fputs("tier: this wallet does not hold all of the payout's payments yet "
+               "(`sync`, or ask the proposer to send it again)\n",
+               stderr);
     return 1;
   }
-  print_proposal_line(*p, a.cfg);
-  if (p->status == ms::Status::executed && p->kind == ms::kKindSpend) {
-    auto w = wallet_for(ring, signer);
-    return w ? deliver_payout(*a.session, *w, a.id.public_key(), ref, *p) : 1;
+  const ms::Proposal& p = full->proposal;
+  const std::vector<ms::Payment>& payments = full->payments;
+  if (withdrawn(a.wallet.store, p, subject_hex)) {
+    std::fputs("tier: the proposal was withdrawn\n", stderr);
+    return 1;
   }
-  if (p->status == ms::Status::executing) {
-    std::printf("still executing (the validators submit its transfers); deliver the\n"
-                "parcels once it is done: tier wallet multisig deliver <label> %s %llu\n",
-                display_name(ref).c_str(), static_cast<unsigned long long>(id));
-  } else if (p->status == ms::Status::active) {
-    std::printf("other signers run: tier wallet multisig approve <signer> %s %llu\n",
-                display_name(ref).c_str(), static_cast<unsigned long long>(id));
+  if (p.epoch != a.cfg.epoch) {
+    std::fputs("tier: the signer set changed since this proposal; it is stale\n", stderr);
+    return 1;
+  }
+  const auto subject_opt = digest_from_hex(subject_hex);
+  if (!subject_opt) {
+    std::fputs("tier: bad proposal id\n", stderr);
+    return 1;
+  }
+  const tier::crypto::Digest256 subject = *subject_opt;
+  const auto approvals = tier::client::approvals_of(a.wallet.store, a.cfg, subject);
+  if (approvals.size() < a.cfg.signers.threshold) {
+    std::fprintf(stderr, "tier: %zu of %u approvals - not approved yet\n", approvals.size(),
+                 static_cast<unsigned>(a.cfg.signers.threshold));
+    return 1;
+  }
+  if (!a.cfg.executor || *a.cfg.executor != a.member) {
+    std::fprintf(stderr,
+                 "tier: '%s' is not the executor; `tier wallet multisig executor claim %s %s`\n",
+                 a.signer.c_str(), a.signer.c_str(), display_name(a.ref).c_str());
+    return 1;
+  }
+  const std::string owner = mda_hex(a);
+  const std::string hint = "tier wallet multisig execute " + a.signer + " " +
+                           display_name(a.ref) + " " + subject_hex.substr(0, 8);
+  resend_pending_spends(*a.session, a.wallet, owner, a.id.public_key(), hint);
+  const auto parts = ms::split_parts(tier::client::outputs_of(payments), p.part_size);
+  const tier::ledger::Owner self{tier::codec::kOwnerKindModule, a.ref.mda};
+  std::size_t paid = 0;
+  for (std::uint32_t i = 0; i < parts.size(); ++i) {
+    if (done_parts(a.wallet.store, owner, subject_hex).count(i) != 0) {
+      continue;
+    }
+    std::vector<std::uint8_t> anchor_body;
+    if (i > 0) {
+      const auto anchors = a.wallet.store.ms_items(owner, "A", subject_hex);
+      const auto anchor =
+          anchors.empty() ? std::nullopt
+                          : tier::client::decode_commit_any(tier::crypto::ByteSpan(
+                                anchors.front().data.data(), anchors.front().data.size()));
+      if (!anchor) {
+        std::fputs("tier: the payout's first part is not known here (`sync`)\n", stderr);
+        return 1;
+      }
+      anchor_body = tier::codec::encode_transfer_body(anchor->transfer.body);
+    }
+    std::string err;
+    const auto spend = tier::client::plan_multisig_part(a.wallet, a.cfg, p, payments, i,
+                                                        approvals, anchor_body, a.id, err);
+    if (!spend) {
+      std::fprintf(stderr, "tier: part %u: %s\n", i, err.c_str());
+      return 1;
+    }
+    const tier::ledger::Transfer& transfer = spend->transfer;
+    std::vector<tier::crypto::Ed25519PublicKey> payees;
+    const std::size_t first = std::size_t{i} * p.part_size;
+    for (std::size_t j = first; j < first + parts[i].size(); ++j) {
+      const auto& h = payments[j].hint;
+      if (h) {
+        payees.push_back(*h);
+      }
+    }
+    std::printf("part %u of %zu: %zu payment(s)\n", i + 1, parts.size(), parts[i].size());
+    const auto parcel = submit_new_spend(*a.session, a.wallet, transfer, owner, payees,
+                                         a.id.public_key(), hint);
+    if (!parcel) {
+      return 1;
+    }
+    (void)tier::client::ingest_parcel_for(a.wallet, *parcel, self);
+    const auto commit = tier::client::decode_commit_any(
+        tier::crypto::ByteSpan(parcel->data(), parcel->size()));
+    if (commit) {
+      tier::client::note_executed_part(a.wallet, a.ref.mda, commit->transfer.body, commit->cert);
+      if (i == 0) {
+        // The other members (and a later executor) need the anchor.
+        share(a, {tier::client::encode_bare_commit(commit->transfer.body, commit->cert)}, keep);
+      }
+    }
+    paid += parts[i].size();
+  }
+  std::printf("payout %s done (%zu payment(s) in this run)\n", subject_hex.substr(0, 8).c_str(),
+              paid);
+  return 0;
+}
+
+int cmd_multisig_create(const Keyring& ring, const std::vector<std::string>& args) {
+  // wallet multisig create <signer> <label> --threshold <n> --member <x>... [--genesis]
+  // wallet multisig create <label> --genesis --threshold <n> --member <x>...
+  if (args.size() < 5) {
+    return usage();
+  }
+  // The registering form names a signer (any identity: it only carries the
+  // request) before the label; the offline genesis form does not.
+  const bool genesis = args[4].rfind("--", 0) == 0;
+  const std::size_t label_at = genesis ? 3 : 4;
+  const std::string& label = args[label_at];
+  if (!Keyring::valid_label(label)) {
+    std::fputs("tier: multisig label must be 1-32 chars of a-z, 0-9, '_' or '-'\n", stderr);
+    return 2;
+  }
+  std::vector<std::string> rest;
+  const auto signers = parse_signer_set(ring, args, label_at + 1, rest);
+  if (!signers) {
+    return 2;
+  }
+  if (genesis != (rest.size() == 1 && rest[0] == "--genesis") ||
+      (!genesis && !rest.empty())) {
+    return usage();
+  }
+  auto store = unbound_wallet_store();
+  if (!store) {
+    return 1;
+  }
+  if (store->multisig(label)) {
+    std::fprintf(stderr, "tier: multisig '%s' already exists\n", label.c_str());
+    return 2;
+  }
+  std::array<std::uint8_t, 32> salt{};
+  tier::crypto::random_bytes(salt);
+  tier::crypto::Digest256 salt_d{};
+  std::copy(salt.begin(), salt.end(), salt_d.begin());
+  const auto mda = genesis ? tier::codec::compute_module_address(
+                                 ms::kType, tier::crypto::ByteSpan(salt.data(), salt.size()))
+                           : ms::address_of(salt_d, *signers);
+  tier::cli::WalletMultisig inst;
+  inst.label = label;
+  inst.salt = tier::client::to_hex(salt);
+  inst.threshold = signers->threshold;
+  for (const auto& k : signers->members) {
+    inst.members.push_back(hex(k));
+  }
+  inst.mda = tier::client::to_hex(mda);
+
+  if (!genesis) {
+    // Register it: anyone may; the address commits to the salt and the
+    // initial signers.
+    const std::string& via = args[3];
+    const auto id = unlock(ring, via);
+    if (!id) {
+      return 1;
+    }
+    auto session = open_session(*id);
+    if (!session) {
+      return 1;
+    }
+    Session* const sp = &*session;
+    const auto r = sp->submit_shard(
+        tier::client::shard_submit_frame(ms::encode_register(salt_d, *signers)));
+    if (!r || !r->ok) {
+      std::fprintf(stderr, "tier: the registration did not reach the committee: %s\n",
+                   r ? std::string(r->detail.begin(), r->detail.end()).c_str()
+                     : "tierd did not answer");
+      return 1;
+    }
+    bool live = false;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kRegistryWaitMs);
+    while (!live && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      const auto v = registry_lookup(sp, mda);
+      live = v && *v;
+    }
+    if (!live) {
+      std::fputs("tier: the multisig did not appear in the registry\n", stderr);
+      return 1;
+    }
+  }
+  if (!store->add_multisig(inst)) {
+    std::fputs("tier: could not record the multisig\n", stderr);
+    return 1;
+  }
+  std::printf("multisig '%s' %s\n", label.c_str(), genesis ? "defined" : "registered");
+  std::printf("  address: %s\n", tier::client::module_address_of(mda).c_str());
+  std::printf("  MDA (owner id): %s\n", inst.mda.c_str());
+  std::printf("  threshold: %u of %zu\n", static_cast<unsigned>(signers->threshold),
+              signers->members.size());
+  if (genesis) {
+    std::printf("\n  genesis modules[] entry:\n");
+    std::printf("    { \"type\": %u, \"salt\": \"%s\", \"threshold\": %u,\n",
+                static_cast<unsigned>(ms::kType), inst.salt.c_str(),
+                static_cast<unsigned>(signers->threshold));
+    std::printf("      \"members\": [");
+    for (std::size_t i = 0; i < inst.members.size(); ++i) {
+      std::printf("%s\"%s\"", i == 0 ? "" : ", ", inst.members[i].c_str());
+    }
+    std::printf("] }\n");
+    std::printf("  a coin owned by it: { \"module\": <index>, \"asset\": 0, \"amount\": <n> }\n");
   }
   return 0;
 }
@@ -1572,7 +1768,7 @@ int cmd_multisig_ls() {
   std::printf("%zu multisig(s)\n", all.size());
   for (const auto& m : all) {
     const auto mda = digest_from_hex(m.mda);
-    std::printf("  %-16s %s\n", m.label.c_str(),
+    std::printf("  %-20s %s\n", m.label.c_str(),
                 mda ? tier::client::module_address_of(*mda).c_str() : m.mda.c_str());
   }
   return 0;
@@ -1585,8 +1781,7 @@ int cmd_multisig_add(const std::vector<std::string>& args) {
   }
   const std::string& label = args[3];
   if (!Keyring::valid_label(label)) {
-    std::fputs("tier: multisig label must be 1-32 chars of a-z, 0-9, '_' or '-'\n",
-               stderr);
+    std::fputs("tier: multisig label must be 1-32 chars of a-z, 0-9, '_' or '-'\n", stderr);
     return 2;
   }
   const auto mda = tier::client::parse_module_address(args[4]);
@@ -1598,14 +1793,14 @@ int cmd_multisig_add(const std::vector<std::string>& args) {
   if (!store) {
     return 1;
   }
-  const std::string mda_hex = tier::client::to_hex(*mda);
-  if (const auto m = store->multisig_by_mda(mda_hex)) {
-    std::fprintf(stderr, "tier: already tracked as '%s'\n", m->label.c_str());
-    return 2;
+  const std::string mda_h = tier::client::to_hex(*mda);
+  if (const auto m = store->multisig_by_mda(mda_h)) {
+    std::printf("already tracked as '%s'\n", m->label.c_str());
+    return 0;
   }
   tier::cli::WalletMultisig m;
   m.label = label;
-  m.mda = mda_hex;  // signers/threshold always come from the live state
+  m.mda = mda_h;
   if (!store->add_multisig(m)) {
     std::fprintf(stderr, "tier: multisig '%s' already exists\n", label.c_str());
     return 2;
@@ -1615,44 +1810,59 @@ int cmd_multisig_add(const std::vector<std::string>& args) {
   return 0;
 }
 
-void print_assets(const std::vector<ms::AssetView>& assets, const char* indent) {
-  if (assets.empty()) {
-    std::printf("%sno funds\n", indent);
+void print_proposal_line(const tier::cli::WalletStore& store, const std::string& mda,
+                         const tier::cli::MultisigItem& it, const ms::ConfigView* cfg) {
+  const auto full = tier::client::load_proposal(store, mda, it.subject);
+  if (!full) {
+    return;
   }
-  for (const auto& a : assets) {
-    std::printf("%sasset %u: %llu spendable", indent, a.asset_id,
-                static_cast<unsigned long long>(a.free));
-    if (a.change > 0) {
-      std::printf(", %llu on its way back (change)",
-                  static_cast<unsigned long long>(a.change));
+  const ms::Proposal& p = full->proposal;
+  std::set<std::uint16_t> yes_by;
+  std::set<std::uint16_t> no_by;
+  for (const auto& v : store.ms_items("", "V", it.subject)) {
+    const auto vote = ms::decode_vote(v.data);
+    if (vote && (cfg == nullptr || ms::vote_valid(*vote, cfg->signers))) {
+      (vote->approve ? yes_by : no_by).insert(vote->member);
     }
-    if (a.reserved > 0) {
-      std::printf(", %llu owed to approved proposals",
-                  static_cast<unsigned long long>(a.reserved));
+  }
+  const std::size_t yes = yes_by.size();
+  const std::size_t no = no_by.size();
+  std::printf("  %s  %-8s", it.subject.substr(0, 8).c_str(), kind_name(p.kind));
+  if (p.kind == ms::kKindPay) {
+    std::map<std::uint32_t, std::uint64_t> total;
+    for (const auto& x : full->payments) {
+      total[x.output.asset_id] += x.output.amount;
     }
-    std::printf("\n");
+    std::printf(" %u payment(s)", p.payments);
+    for (const auto& [asset, sum] : total) {
+      std::printf(" %llu(asset %u)", static_cast<unsigned long long>(sum), asset);
+    }
+    if (!full->complete) {
+      std::printf(" [payments missing]");
+    }
+    const auto done = done_parts(store, mda, it.subject).size();
+    if (done > 0) {
+      std::printf(" paid %zu/%u parts", done, p.parts);
+    }
+  } else if (p.kind == ms::kKindRotate) {
+    std::printf(" -> %u of %zu", static_cast<unsigned>(p.next.threshold), p.next.members.size());
+  } else {
+    std::printf(" -> %s", p.executor ? std::to_string(*p.executor).c_str() : "nobody");
   }
-}
-
-int cmd_multisig_balance(const std::vector<std::string>& args) {
-  // wallet multisig balance <multisig>
-  if (args.size() != 4) {
-    return usage();
+  std::printf("  yes %zu no %zu", yes, no);
+  if (cfg != nullptr) {
+    std::printf(" of %u", static_cast<unsigned>(cfg->signers.threshold));
+    if (p.epoch != cfg->epoch) {
+      std::printf(" [stale]");
+    }
   }
-  const auto ref_opt = resolve_multisig(args[3]);
-  if (!ref_opt) {
-    return 1;
+  if (withdrawn(store, p, it.subject)) {
+    std::printf(" [withdrawn]");
   }
-  const MultisigRef& ref = *ref_opt;
-  const auto assets = read_multisig<std::vector<ms::AssetView>>(
-      nullptr, ref.mda, ms::query_assets(), ms::decode_assets_view);
-  if (!assets) {
-    return 1;
+  if (!p.memo.empty()) {
+    std::printf("  \"%s\"", p.memo.c_str());
   }
-  std::printf("multisig %s  %s\n", display_name(ref).c_str(),
-              tier::client::module_address_of(ref.mda).c_str());
-  print_assets(*assets, "  ");
-  return 0;
+  std::printf("\n");
 }
 
 int cmd_multisig_show(const Keyring& ring, const std::vector<std::string>& args) {
@@ -1665,457 +1875,599 @@ int cmd_multisig_show(const Keyring& ring, const std::vector<std::string>& args)
     return 1;
   }
   const MultisigRef& ref = *ref_opt;
-  const auto cfg = multisig_config(nullptr, ref.mda);
-  const auto assets = read_multisig<std::vector<ms::AssetView>>(
-      nullptr, ref.mda, ms::query_assets(), ms::decode_assets_view);
-  const auto open = read_multisig<std::vector<ms::ProposalView>>(
-      nullptr, ref.mda, ms::query_proposals(1, 200, true), ms::decode_proposals_view);
-  if (!cfg || !assets || !open) {
+  const auto cfg = registry_config(nullptr, ref);
+  if (!cfg) {
     return 1;
   }
   const auto keys = ring.list();
-  std::printf("multisig %s\n  address: %s\n", display_name(ref).c_str(),
-              tier::client::module_address_of(ref.mda).c_str());
-  std::printf("  signers (config epoch %llu): ", static_cast<unsigned long long>(cfg->epoch));
+  std::printf("multisig %s\n  address: %s\n  epoch: %llu\n", display_name(ref).c_str(),
+              tier::client::module_address_of(ref.mda).c_str(),
+              static_cast<unsigned long long>(cfg->epoch));
+  std::printf("  signers: ");
   print_signers(cfg->signers, keys, "");
-  print_assets(*assets, "  ");
-  std::printf("  proposals so far: %llu\n",
-              static_cast<unsigned long long>(cfg->next_id - 1));
-  std::printf("  open proposals%s: %zu\n", open->size() >= 200 ? " (first 200)" : "",
-              open->size());
-  for (const auto& p : *open) {
-    print_proposal_line(p, *cfg);
+  std::printf("  executor: %s\n",
+              cfg->executor ? ("[" + std::to_string(*cfg->executor) + "] " +
+                               who(keys, cfg->signers.members[*cfg->executor]))
+                                  .c_str()
+                            : "none (a signer runs `executor claim`)");
+  auto store = unbound_wallet_store();
+  if (!store) {
+    return 1;
   }
-  return 0;
-}
-
-int cmd_multisig_proposals(const std::vector<std::string>& args) {
-  // wallet multisig proposals <multisig> [--all] [--from <id>]
-  if (args.size() < 4) {
-    return usage();
-  }
-  bool all = false;
-  std::uint64_t from = 1;
-  for (std::size_t i = 4; i < args.size(); ++i) {
-    if (args[i] == "--all") {
-      all = true;
-    } else if (args[i] == "--from" && i + 1 < args.size()) {
-      const auto v = parse_u64(args[++i]);
-      if (!v) {
-        return usage();
-      }
-      from = *v;
-    } else {
-      return usage();
+  const std::string mda = tier::client::to_hex(ref.mda);
+  std::vector<tier::cli::MultisigItem> items;
+  for (auto& it : store->ms_items(mda, "P")) {
+    if (std::none_of(items.begin(), items.end(),
+                     [&](const tier::cli::MultisigItem& x) { return x.subject == it.subject; })) {
+      items.push_back(std::move(it));
     }
   }
-  const auto ref_opt = resolve_multisig(args[3]);
-  if (!ref_opt) {
-    return 1;
-  }
-  const MultisigRef& ref = *ref_opt;
-  const auto cfg_opt = multisig_config(nullptr, ref.mda);
-  const auto list_opt = read_multisig<std::vector<ms::ProposalView>>(
-      nullptr, ref.mda, ms::query_proposals(from, 100, !all), ms::decode_proposals_view);
-  if (!cfg_opt || !list_opt) {
-    return 1;
-  }
-  const ms::ConfigView& cfg = *cfg_opt;
-  const std::vector<ms::ProposalView>& list = *list_opt;
-  std::printf("%zu %sproposal(s) from #%llu\n", list.size(), all ? "" : "open ",
-              static_cast<unsigned long long>(from));
-  for (const auto& p : list) {
-    print_proposal_line(p, cfg);
-  }
-  if (list.size() >= 100) {
-    const std::uint64_t next = list.back().id + 1;
-    std::printf("more: --from %llu\n", static_cast<unsigned long long>(next));
+  std::printf("  proposals known here: %zu\n", items.size());
+  for (const auto& it : items) {
+    print_proposal_line(*store, mda, it, &*cfg);
   }
   return 0;
 }
 
 int cmd_multisig_proposal(const Keyring& ring, const std::vector<std::string>& args) {
-  // wallet multisig proposal <multisig> <id> [--outputs]
-  if (args.size() != 5 && !(args.size() == 6 && args[5] == "--outputs")) {
+  // wallet multisig proposal <multisig> <id>
+  if (args.size() != 5) {
     return usage();
   }
-  const bool every = args.size() == 6;
   const auto ref_opt = resolve_multisig(args[3]);
-  const auto id_opt = parse_id(args[4]);
-  if (!ref_opt || !id_opt) {
+  if (!ref_opt) {
     return 1;
   }
-  const MultisigRef& ref = *ref_opt;
-  const std::uint64_t id = *id_opt;
-  const auto cfg_opt = multisig_config(nullptr, ref.mda);
-  if (!cfg_opt) {
+  auto store = unbound_wallet_store();
+  if (!store) {
     return 1;
   }
-  const auto p_opt = multisig_proposal(nullptr, ref.mda, id);
-  if (!p_opt) {
+  const std::string mda = tier::client::to_hex(ref_opt->mda);
+  const auto subject = find_proposal(*store, mda, args[4]);
+  if (!subject) {
     return 1;
   }
-  const ms::ProposalView* p = &*p_opt;
+  const auto cfg = registry_config(nullptr, *ref_opt);
+  const auto full = tier::client::load_proposal(*store, mda, *subject);
+  if (!full) {
+    return 1;
+  }
   const auto keys = ring.list();
-  print_proposal_line(*p, *cfg_opt);
-  std::printf("  created by [%u] (config epoch %llu), content %s\n",
-              static_cast<unsigned>(p->creator), static_cast<unsigned long long>(p->epoch),
-              tier::client::to_hex(p->digest).c_str());
-  if (p->kind == ms::kKindConfig) {
-    if (p->config) {
-      std::printf("  new signer set: ");
-      print_signers(*p->config, keys, "  ");
-    }
-    return 0;
+  const ms::Proposal& p = full->proposal;
+  std::printf("proposal %s (%s) of %s\n  by %s, epoch %llu\n", subject->c_str(),
+              kind_name(p.kind), display_name(*ref_opt).c_str(), who(keys, p.creator).c_str(),
+              static_cast<unsigned long long>(p.epoch));
+  if (!p.memo.empty()) {
+    std::printf("  memo: %s\n", p.memo.c_str());
   }
-  const std::uint32_t shown = every ? p->outputs : std::min<std::uint32_t>(p->outputs, 20);
-  const auto outs = multisig_outputs(nullptr, ref.mda, p->id, shown);
-  if (!outs) {
+  if (p.kind == ms::kKindPay) {
+    std::printf("  %u payment(s) in %u part(s), slot %llu%s\n", p.payments, p.parts,
+                static_cast<unsigned long long>(p.slot),
+                full->complete ? "" : " - payments not all here yet");
+    for (const auto& x : full->payments) {
+      std::printf("    %llu (asset %u) to %s\n", static_cast<unsigned long long>(x.output.amount),
+                  x.output.asset_id, payee_of(x, keys).c_str());
+    }
+  } else if (p.kind == ms::kKindRotate) {
+    std::printf("  new signers: ");
+    print_signers(p.next, keys, "  ");
+  } else {
+    std::printf("  executor: %s\n", p.executor ? std::to_string(*p.executor).c_str() : "none");
+  }
+  for (const auto& v : store->ms_items("", "V", *subject)) {
+    const auto vote = ms::decode_vote(v.data);
+    if (!vote) {
+      continue;
+    }
+    const bool ok = cfg && ms::vote_valid(*vote, cfg->signers);
+    std::printf("  %s by signer %u%s\n", vote->approve ? "approve" : "reject",
+                static_cast<unsigned>(vote->member), ok ? "" : " (not valid now)");
+  }
+  return 0;
+}
+
+int cmd_multisig_sync(const Keyring& ring, const std::vector<std::string>& args) {
+  // wallet multisig sync|balance <signer> <multisig>
+  if (args.size() != 5) {
+    return usage();
+  }
+  const auto ref = resolve_multisig(args[4]);
+  if (!ref) {
     return 1;
   }
-  for (const auto& o : *outs) {
-    std::printf("    %llu to %s\n", static_cast<unsigned long long>(o.amount),
-                recipient_of(o, keys).c_str());
+  auto a = act_as(ring, args[3], *ref);
+  if (!a || !sync_multisig(*a)) {
+    return 1;
   }
-  if (shown < p->outputs) {
-    std::printf("    ... %u more (--outputs lists all)\n", p->outputs - shown);
+  if (args[2] == "balance") {
+    std::map<std::uint32_t, std::uint64_t> by_asset;
+    std::uint64_t held = 0;
+    for (const auto& c : a->wallet.store.coins()) {
+      if (c.owner_id != mda_hex(*a)) {
+        continue;
+      }
+      if (c.status == 0) {
+        by_asset[c.asset_id] += c.amount;
+      } else if (c.status == 1) {
+        held += c.amount;
+      }
+    }
+    if (by_asset.empty()) {
+      std::printf("no spendable coins\n");
+    }
+    for (const auto& [asset, total] : by_asset) {
+      std::printf("asset %u: %llu\n", asset, static_cast<unsigned long long>(total));
+    }
+    if (held > 0) {
+      std::printf("in unconfirmed spends: %llu\n", static_cast<unsigned long long>(held));
+    }
   }
+  return 0;
+}
+
+std::optional<std::string> flag_value(std::vector<std::string>& rest, const std::string& flag) {
+  for (std::size_t i = 0; i + 1 < rest.size(); ++i) {
+    if (rest[i] == flag) {
+      std::string v = rest[i + 1];
+      rest.erase(rest.begin() + static_cast<std::ptrdiff_t>(i),
+                 rest.begin() + static_cast<std::ptrdiff_t>(i) + 2);
+      return v;
+    }
+  }
+  return std::nullopt;
+}
+
+bool take_flag(std::vector<std::string>& rest, const std::string& flag) {
+  const auto it = std::find(rest.begin(), rest.end(), flag);
+  if (it == rest.end()) {
+    return false;
+  }
+  rest.erase(it);
+  return true;
+}
+
+// Sign `p` as its creator and share it with our own approval (and its chunks).
+int put_proposal(Acting& a, ms::Proposal p, const std::vector<ms::Payment>& payments, bool keep) {
+  p.mda = a.ref.mda;
+  p.epoch = a.cfg.epoch;
+  p.creator = a.id.public_key();
+  p.created = static_cast<std::uint64_t>(std::time(nullptr));
+  if (p.memo.size() > ms::kMaxMemo) {
+    std::fputs("tier: memo too long\n", stderr);
+    return 2;
+  }
+  p.sig = sign_with(a.id, ms::proposal_digest(p));
+  const auto subject = ms::proposal_subject(p);
+  std::vector<std::vector<std::uint8_t>> parcels;
+  parcels.push_back(ms::encode_proposal(p));
+  for (std::size_t at = 0, i = 0; at < payments.size(); at += ms::kChunkPayments, ++i) {
+    ms::Chunk c;
+    c.subject = subject;
+    c.index = static_cast<std::uint32_t>(i);
+    c.payments.assign(payments.begin() + static_cast<std::ptrdiff_t>(at),
+                      payments.begin() + static_cast<std::ptrdiff_t>(
+                                             std::min(payments.size(), at + ms::kChunkPayments)));
+    parcels.push_back(ms::encode_chunk(c));
+  }
+  ms::Vote v;
+  v.subject = subject;
+  v.member = a.member;
+  v.approve = true;
+  v.sig = sign_with(a.id, subject);
+  parcels.push_back(ms::encode_vote(v));
+  const std::string id = tier::client::to_hex(subject);
+  std::printf("proposal %s (%s), with your approval\n", id.substr(0, 8).c_str(),
+              kind_name(p.kind));
+  share(a, parcels, keep);
+  if (p.kind != ms::kKindPay) {
+    return apply_config_proposal(a, p, id);
+  }
+  if (a.cfg.signers.threshold <= 1 && a.cfg.executor == a.member) {
+    (void)sync_multisig(a, true);
+    return execute_payout(a, id, keep);
+  }
+  std::printf("  other signers: tier wallet multisig approve <signer> %s %s\n",
+              display_name(a.ref).c_str(), id.substr(0, 8).c_str());
   return 0;
 }
 
 int cmd_multisig_propose(const Keyring& ring, const std::vector<std::string>& args) {
-  // wallet multisig propose|send <signer> <multisig> <address> <amount> [--memo <text>]
-  // wallet multisig propose <signer> <multisig> --csv <file> [--memo <text>]
-  if (args.size() < 7) {
+  // propose <signer> <multisig> <address> <amount> [--asset <n>] | --csv <file>
+  //   [--memo <text>] [--keep]
+  if (args.size() < 6) {
     return usage();
   }
-  const std::string& signer = args[3];
-  std::vector<ms::PayOutput> outs;
-  if (args[5] == "--csv") {
-    std::ifstream f(args[6]);
-    if (!f) {
-      std::fprintf(stderr, "tier: cannot read %s\n", args[6].c_str());
+  std::vector<std::string> rest(args.begin() + 5, args.end());
+  const bool keep = take_flag(rest, "--keep");
+  const auto memo = flag_value(rest, "--memo");
+  const auto csv = flag_value(rest, "--csv");
+  const auto asset = flag_value(rest, "--asset");
+  std::vector<ms::Payment> payments;
+  if (csv) {
+    if (!rest.empty() || asset) {
+      return usage();
+    }
+    std::ifstream in(*csv);
+    if (!in) {
+      std::fprintf(stderr, "tier: cannot read %s\n", csv->c_str());
       return 1;
     }
-    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     std::string err;
-    auto list = tier::client::parse_payouts(text, err);
+    auto list = tier::client::parse_payments(text, err);
     if (!list) {
-      std::fprintf(stderr, "tier: %s: %s\n", args[6].c_str(), err.c_str());
+      std::fprintf(stderr, "tier: %s: %s\n", csv->c_str(), err.c_str());
       return 2;
     }
-    outs = std::move(*list);
+    payments = std::move(*list);
   } else {
-    const auto amount = parse_u64(args[6]);
-    const auto o = amount ? tier::client::payout_to(args[5], *amount) : std::nullopt;
-    if (!o) {
-      std::fputs("tier: <address> must be a tier address (person or multisig) and <amount> a "
-                 "positive whole number\n",
+    if (rest.size() != 2) {
+      return usage();
+    }
+    const auto amount = parse_u64(rest[1]);
+    const auto asset_id = asset ? parse_u64(*asset) : std::optional<std::uint64_t>(0);
+    const auto pay = amount && asset_id && *asset_id <= 0xffffffffULL
+                         ? tier::client::payment_to(rest[0], *amount,
+                                                    static_cast<std::uint32_t>(*asset_id))
+                         : std::nullopt;
+    if (!pay) {
+      std::fputs("tier: need a tier (person or multisig) address and a positive amount\n",
                  stderr);
       return 2;
     }
-    outs.push_back(*o);
+    payments.push_back(*pay);
   }
-  tier::crypto::Digest256 memo{};
-  if (args.size() > 7) {
-    if (args.size() != 9 || args[7] != "--memo") {
-      return usage();
-    }
-    memo = tier::crypto::sha256(tier::crypto::ByteSpan(
-        reinterpret_cast<const std::uint8_t*>(args[8].data()), args[8].size()));
-  }
-  std::uint64_t total = 0;
-  for (const auto& o : outs) {
-    if (o.amount > std::numeric_limits<std::uint64_t>::max() - total) {
-      std::fputs("tier: the payout total overflows\n", stderr);
-      return 2;
-    }
-    total += o.amount;
-  }
-  const auto ref_opt = resolve_multisig(args[4]);
-  if (!ref_opt) {
+  const auto ref = resolve_multisig(args[4]);
+  if (!ref) {
     return 1;
   }
-  const MultisigRef& ref = *ref_opt;
-  auto a = act_as(ring, signer, ref);
+  auto a = act_as(ring, args[3], *ref);
   if (!a) {
     return 1;
   }
-  // One request carries at most kMaxOutputsPerRequest outputs: a longer list is
-  // created as a draft, appended to, and opened for votes at the end.
-  const std::size_t per = ms::kMaxOutputsPerRequest;
-  const bool one = outs.size() <= per;
-  std::vector<ms::PayOutput> first(outs.begin(),
-                                   outs.begin() + static_cast<std::ptrdiff_t>(std::min(per, outs.size())));
-  ms::CreateSpend cs;
-  cs.memo_hash = memo;
-  cs.outputs = first;
-  cs.open = one;
-  const std::uint64_t before = a->cfg.next_id;
-  if (send_requests(*a, ref, {{ms::kOpCreate, ms::encode_create_spend(cs)}}) != 1) {
-    return 1;
+  ms::Proposal p;
+  p.kind = ms::kKindPay;
+  p.memo = memo.value_or("");
+  std::array<std::uint8_t, 8> slot{};
+  tier::crypto::random_bytes(slot);
+  for (const auto b : slot) {
+    p.slot = (p.slot << 8) | b;
   }
-  // Find the proposal we just created: ours, its first chunk's content.
-  const tier::crypto::Digest256 want = ms::spend_digest(first);
-  std::uint64_t id = 0;  // 0: not found
-  const auto list = read_multisig<std::vector<ms::ProposalView>>(
-      &*a->session, ref.mda, ms::query_proposals(before, 200, false), ms::decode_proposals_view);
-  if (list) {
-    for (const auto& p : *list) {
-      if (p.creator == a->member && p.epoch == a->cfg.epoch && p.digest == want &&
-          p.outputs == first.size() && p.id > id) {
-        id = p.id;
-      }
-    }
-  }
-  if (id == 0) {
-    std::fputs("tier: the proposal was created but could not be found; see\n"
-               "  `tier wallet multisig proposals`\n",
-               stderr);
-    return 1;
-  }
-  if (!one) {
-    std::vector<std::pair<std::uint8_t, std::vector<std::uint8_t>>> reqs;
-    for (std::size_t at = per; at < outs.size(); at += per) {
-      const std::vector<ms::PayOutput> chunk(
-          outs.begin() + static_cast<std::ptrdiff_t>(at),
-          outs.begin() + static_cast<std::ptrdiff_t>(std::min(outs.size(), at + per)));
-      reqs.emplace_back(ms::kOpAppend, ms::encode_append(id, chunk));
-    }
-    reqs.emplace_back(ms::kOpOpen, ms::encode_open(id));
-    std::printf("proposal #%llu: adding %zu payments in %zu requests\n",
-                static_cast<unsigned long long>(id), outs.size(), reqs.size());
-    if (send_requests(*a, ref, reqs) != reqs.size()) {
-      std::fprintf(stderr,
-                   "tier: proposal #%llu stays a draft; withdraw it with\n"
-                   "  tier wallet multisig withdraw %s %s %llu\n",
-                   static_cast<unsigned long long>(id), signer.c_str(),
-                   display_name(ref).c_str(), static_cast<unsigned long long>(id));
-      return 1;
-    }
-  }
-  std::printf("proposal #%llu: %llu to %zu recipient(s), approved by %s\n",
-              static_cast<unsigned long long>(id), static_cast<unsigned long long>(total),
-              outs.size(), signer.c_str());
-  return after_vote(*a, ring, signer, ref, id);
+  p.part_size = tier::client::part_size_for(payments);
+  p.payments = static_cast<std::uint32_t>(payments.size());
+  const auto intent =
+      ms::make_intent(a->ref.mda, p.slot,
+                      ms::split_parts(tier::client::outputs_of(payments), p.part_size));
+  p.root = intent.root;
+  p.parts = intent.parts;
+  return put_proposal(*a, std::move(p), payments, keep);
 }
 
-int cmd_multisig_vote(const Keyring& ring, const std::vector<std::string>& args, bool approve) {
-  // wallet multisig approve|reject <signer> <multisig> <id> [--yes]
-  if (args.size() != 6 && !(args.size() == 7 && args[6] == "--yes")) {
+int cmd_multisig_cancel(const Keyring& ring, const std::vector<std::string>& args) {
+  // cancel <signer> <multisig> <id> [--keep]: an empty payout in the same slot
+  if (args.size() < 6) {
     return usage();
   }
-  const bool yes = args.size() == 7;
-  const std::string& signer = args[3];
-  const auto ref_opt = resolve_multisig(args[4]);
-  const auto id_opt = parse_id(args[5]);
-  if (!ref_opt || !id_opt) {
+  std::vector<std::string> rest(args.begin() + 6, args.end());
+  const bool keep = take_flag(rest, "--keep");
+  if (!rest.empty()) {
+    return usage();
+  }
+  const auto ref = resolve_multisig(args[4]);
+  if (!ref) {
     return 1;
   }
-  const MultisigRef& ref = *ref_opt;
-  const std::uint64_t id = *id_opt;
-  auto a = act_as(ring, signer, ref);
+  auto a = act_as(ring, args[3], *ref);
   if (!a) {
     return 1;
   }
-  const auto p = multisig_proposal(&*a->session, ref.mda, id);
-  if (!p) {
+  const auto subject = find_proposal(a->wallet.store, mda_hex(*a), args[5]);
+  const auto full = subject ? tier::client::load_proposal(a->wallet.store, mda_hex(*a), *subject)
+                            : std::nullopt;
+  if (!subject || !full || full->proposal.kind != ms::kKindPay) {
+    std::fputs("tier: only a payout can be cancelled\n", stderr);
     return 1;
   }
-  if (p->status != ms::Status::active) {
-    print_proposal_line(*p, a->cfg);
-    std::fprintf(stderr, "tier: proposal #%llu is not open for votes\n",
-                 static_cast<unsigned long long>(id));
-    return 1;
-  }
-  if (std::find(p->yes.begin(), p->yes.end(), a->member) != p->yes.end() ||
-      std::find(p->no.begin(), p->no.end(), a->member) != p->no.end()) {
-    std::printf("'%s' already voted on #%llu\n", signer.c_str(),
-                static_cast<unsigned long long>(id));
-    return 0;
-  }
-  const auto keys = ring.list();
-  print_proposal_line(*p, a->cfg);
-  // The vote binds the content we show: recompute it from what we read.
-  if (p->kind == ms::kKindConfig) {
-    if (!p->config || ms::config_digest(*p->config) != p->digest) {
-      std::fputs("tier: the proposal's signer set does not match its content hash\n", stderr);
-      return 1;
-    }
-    std::printf("  new signer set: ");
-    print_signers(*p->config, keys, "  ");
-  } else {
-    const auto outs = multisig_outputs(&*a->session, ref.mda, p->id, p->outputs);
-    if (!outs) {
-      return 1;
-    }
-    if (ms::spend_digest(*outs) != p->digest) {
-      std::fputs("tier: the proposal's outputs do not match its content hash\n", stderr);
-      return 1;
-    }
-    std::uint64_t shown = 0;
-    for (const auto& o : *outs) {
-      if (shown++ == 20) {
-        std::printf("    ... %zu more (see `proposal --outputs`)\n", outs->size() - 20);
-        break;
-      }
-      std::printf("    %llu to %s\n", static_cast<unsigned long long>(o.amount),
-                  recipient_of(o, keys).c_str());
-    }
-  }
-  if (!yes && !confirm(approve ? "approve this proposal?" : "reject this proposal?")) {
-    std::fputs("tier: no vote sent\n", stderr);
-    return 1;
-  }
-  if (send_requests(*a, ref, {{ms::kOpVote, ms::encode_vote(id, approve, p->digest)}}) != 1) {
-    return 1;
-  }
-  return after_vote(*a, ring, signer, ref, id);
-}
-
-int cmd_multisig_withdraw(const Keyring& ring, const std::vector<std::string>& args) {
-  // wallet multisig withdraw <signer> <multisig> <id>
-  if (args.size() != 6) {
-    return usage();
-  }
-  const auto ref_opt = resolve_multisig(args[4]);
-  const auto id_opt = parse_id(args[5]);
-  if (!ref_opt || !id_opt) {
-    return 1;
-  }
-  const MultisigRef& ref = *ref_opt;
-  const std::uint64_t id = *id_opt;
-  auto a = act_as(ring, args[3], ref);
-  if (!a) {
-    return 1;
-  }
-  const auto p = multisig_proposal(&*a->session, ref.mda, id);
-  if (!p) {
-    return 1;
-  }
-  if (p->creator != a->member || p->epoch != a->cfg.epoch || !ms::is_open(p->status)) {
-    std::fputs("tier: only the creator withdraws, and only an open proposal\n", stderr);
-    return 1;
-  }
-  if (send_requests(*a, ref, {{ms::kOpWithdraw, ms::encode_withdraw(id)}}) != 1) {
-    return 1;
-  }
-  std::printf("proposal #%llu withdrawn\n", static_cast<unsigned long long>(id));
-  return 0;
+  ms::Proposal p;
+  p.kind = ms::kKindPay;
+  p.memo = "cancel " + subject->substr(0, 8);
+  p.slot = full->proposal.slot;
+  p.part_size = static_cast<std::uint32_t>(ms::kMaxPartOutputs);
+  p.payments = 0;
+  const auto intent = ms::make_intent(a->ref.mda, p.slot, ms::split_parts({}, p.part_size));
+  p.root = intent.root;
+  p.parts = intent.parts;
+  std::printf("cancelling %s: an empty payout in its slot - once approved and executed, it\n"
+              "can never be paid\n",
+              subject->substr(0, 8).c_str());
+  return put_proposal(*a, std::move(p), {}, keep);
 }
 
 int cmd_multisig_set_config(const Keyring& ring, const std::vector<std::string>& args) {
-  // wallet multisig set-config <signer> <multisig> --threshold <n> --member <x>...
-  if (args.size() < 9) {
+  // set-config <signer> <multisig> --threshold <n> --member <x>... [--keep]
+  if (args.size() < 7) {
     return usage();
   }
-  const std::string& signer = args[3];
-  ms::SignerConfig next;
-  std::set<std::string> seen;
-  for (std::size_t i = 5; i < args.size(); i += 2) {
-    if (i + 1 >= args.size()) {
-      return usage();
-    }
-    const std::string& v = args[i + 1];
-    if (args[i] == "--threshold") {
-      const auto n = parse_u64(v);
-      if (!n || *n > 0xffff) {
-        return usage();
-      }
-      next.threshold = static_cast<std::uint16_t>(*n);
-    } else if (args[i] == "--member") {
-      std::optional<tier::crypto::Ed25519PublicKey> pk = tier::client::parse_pubkey(v);
-      if (!pk) {
-        if (const auto e = ring.find(v)) {
-          pk = e->pubkey;
-        }
-      }
-      if (!pk) {
-        std::fprintf(stderr,
-                     "tier: member '%s' is neither a tier address nor a wallet identity\n",
-                     v.c_str());
-        return 2;
-      }
-      if (!seen.insert(hex(*pk)).second) {
-        std::fprintf(stderr, "tier: member %s listed twice\n", addr(*pk).c_str());
-        return 2;
-      }
-      next.members.push_back(*pk);
-    } else {
-      return usage();
-    }
-  }
-  if (next.members.empty() || next.members.size() > ms::kMaxMembers || next.threshold == 0 ||
-      next.threshold > next.members.size()) {
-    std::fprintf(stderr, "tier: need 1..%zu --member and --threshold in 1..members\n",
-                 ms::kMaxMembers);
+  std::vector<std::string> rest;
+  const auto next = parse_signer_set(ring, args, 5, rest);
+  if (!next) {
     return 2;
   }
-  const auto ref_opt = resolve_multisig(args[4]);
-  if (!ref_opt) {
+  const bool keep = take_flag(rest, "--keep");
+  if (!rest.empty()) {
+    return usage();
+  }
+  const auto ref = resolve_multisig(args[4]);
+  if (!ref) {
     return 1;
   }
-  const MultisigRef& ref = *ref_opt;
-  auto a = act_as(ring, signer, ref);
+  auto a = act_as(ring, args[3], *ref);
   if (!a) {
     return 1;
   }
-  const std::uint64_t before = a->cfg.next_id;
-  if (send_requests(*a, ref, {{ms::kOpCreate, ms::encode_create_config(next, true)}}) != 1) {
-    return 1;
-  }
-  const auto list = read_multisig<std::vector<ms::ProposalView>>(
-      &*a->session, ref.mda, ms::query_proposals(before, 200, false), ms::decode_proposals_view);
-  std::uint64_t id = 0;  // 0: not found
-  if (list) {
-    for (const auto& p : *list) {
-      if (p.kind == ms::kKindConfig && p.creator == a->member &&
-          p.digest == ms::config_digest(next)) {
-        id = p.id;
-      }
-    }
-  }
-  std::printf("signer change proposed%s: ", id != 0 ? "" : " (number not found yet)");
-  print_signers(next, ring.list(), "  ");
-  if (id == 0) {
-    return 0;
-  }
-  std::printf("  proposal #%llu; the address stays the same\n",
-              static_cast<unsigned long long>(id));
-  return after_vote(*a, ring, signer, ref, id);
+  ms::Proposal p;
+  p.kind = ms::kKindRotate;
+  p.next = *next;
+  return put_proposal(*a, std::move(p), {}, keep);
 }
 
-int cmd_multisig_deliver(const Keyring& ring, const std::vector<std::string>& args) {
-  // wallet multisig deliver <label> <multisig> <id>
-  if (args.size() != 6) {
+int cmd_multisig_vote(const Keyring& ring, const std::vector<std::string>& args, bool approve) {
+  // approve|reject <signer> <multisig> <id> [--keep]
+  if (args.size() < 6) {
     return usage();
   }
-  const auto ref_opt = resolve_multisig(args[4]);
-  const auto id_opt = parse_id(args[5]);
-  auto w = wallet_for(ring, args[3]);
-  if (!ref_opt || !id_opt || !w) {
+  std::vector<std::string> rest(args.begin() + 6, args.end());
+  const bool keep = take_flag(rest, "--keep");
+  if (!rest.empty()) {
+    return usage();
+  }
+  const auto ref = resolve_multisig(args[4]);
+  if (!ref) {
     return 1;
   }
-  const MultisigRef& ref = *ref_opt;
-  const std::uint64_t id = *id_opt;
-  const auto me = unlock(ring, args[3]);
-  if (!me) {
+  auto a = act_as(ring, args[3], *ref);
+  if (!a) {
     return 1;
   }
-  auto session = open_session(*me);
-  if (!session) {
+  auto subject = find_proposal(a->wallet.store, mda_hex(*a), args[5]);
+  if (!subject) {
+    (void)sync_multisig(*a, true);
+    subject = find_proposal(a->wallet.store, mda_hex(*a), args[5]);
+    if (!subject) {
+      return 1;
+    }
+  }
+  const auto loaded = tier::client::load_proposal(a->wallet.store, mda_hex(*a), *subject);
+  const auto subj_opt = digest_from_hex(*subject);
+  if (!loaded || !subj_opt) {
     return 1;
   }
-  const auto p = multisig_proposal(&*session, ref.mda, id);
-  if (!p) {
+  const tier::client::FullProposal& fp = *loaded;
+  const std::string subject_hex = *subject;
+  if (fp.proposal.epoch != a->cfg.epoch) {
+    std::fputs("tier: the signer set changed since this proposal; it is stale\n", stderr);
     return 1;
   }
-  if (p->kind != ms::kKindSpend || p->paid == 0) {
-    std::fprintf(stderr, "tier: proposal #%llu has no committed payments yet (%s)\n",
-                 static_cast<unsigned long long>(id), ms::status_name(p->status));
+  if (approve && !fp.complete) {
+    std::fputs("tier: not all of the payout's payments are here - not approving what you\n"
+               "cannot see (`sync`, or ask the proposer to send it again)\n",
+               stderr);
     return 1;
   }
-  return deliver_payout(*session, *w, me->public_key(), ref, *p);
+  const tier::crypto::Digest256 subj = *subj_opt;
+  ms::Vote v;
+  v.subject = subj;
+  v.member = a->member;
+  v.approve = approve;
+  v.sig = sign_with(a->id, approve ? subj : ms::reject_digest(subj));
+  std::printf("%s %s\n", approve ? "approved" : "rejected", subject_hex.substr(0, 8).c_str());
+  share(*a, {ms::encode_vote(v)}, keep);
+  if (!approve) {
+    return 0;
+  }
+  const auto approvals = tier::client::approvals_of(a->wallet.store, a->cfg, subj);
+  if (fp.proposal.kind != ms::kKindPay) {
+    return apply_config_proposal(*a, fp.proposal, subject_hex);
+  }
+  if (approvals.size() < a->cfg.signers.threshold) {
+    std::printf("  %zu of %u approvals\n", approvals.size(),
+                static_cast<unsigned>(a->cfg.signers.threshold));
+    return 0;
+  }
+  if (a->cfg.executor == a->member) {
+    (void)sync_multisig(*a, true);  // the multisig's coins as keepers hold them now
+    return execute_payout(*a, subject_hex, keep);
+  }
+  std::printf("  approved by the threshold; the executor pays it out with\n"
+              "  tier wallet multisig execute <signer> %s %s\n",
+              display_name(a->ref).c_str(), subject_hex.substr(0, 8).c_str());
+  return 0;
+}
+
+int cmd_multisig_withdraw(const Keyring& ring, const std::vector<std::string>& args) {
+  // withdraw <signer> <multisig> <id> [--keep]
+  if (args.size() < 6) {
+    return usage();
+  }
+  std::vector<std::string> rest(args.begin() + 6, args.end());
+  const bool keep = take_flag(rest, "--keep");
+  if (!rest.empty()) {
+    return usage();
+  }
+  const auto ref = resolve_multisig(args[4]);
+  if (!ref) {
+    return 1;
+  }
+  auto a = act_as(ring, args[3], *ref);
+  if (!a) {
+    return 1;
+  }
+  const auto subject = find_proposal(a->wallet.store, mda_hex(*a), args[5]);
+  const auto full = subject ? tier::client::load_proposal(a->wallet.store, mda_hex(*a), *subject)
+                            : std::nullopt;
+  const auto subject_d = subject ? digest_from_hex(*subject) : std::nullopt;
+  if (!full || !subject || !subject_d) {
+    return 1;
+  }
+  if (full->proposal.creator != a->id.public_key()) {
+    std::fputs("tier: only the proposer withdraws a proposal (others reject it)\n", stderr);
+    return 1;
+  }
+  ms::Withdraw x;
+  x.subject = *subject_d;
+  x.creator = a->id.public_key();
+  x.sig = sign_with(a->id, ms::withdraw_digest(x.subject));
+  std::printf("withdrawn %s (a payout the executor has started can only be cancelled)\n",
+              subject->substr(0, 8).c_str());
+  share(*a, {ms::encode_withdraw(x)}, keep);
+  return 0;
+}
+
+int cmd_multisig_execute(const Keyring& ring, const std::vector<std::string>& args) {
+  // execute <signer> <multisig> <id> [--keep]
+  if (args.size() < 6) {
+    return usage();
+  }
+  std::vector<std::string> rest(args.begin() + 6, args.end());
+  const bool keep = take_flag(rest, "--keep");
+  if (!rest.empty()) {
+    return usage();
+  }
+  const auto ref = resolve_multisig(args[4]);
+  if (!ref) {
+    return 1;
+  }
+  auto a = act_as(ring, args[3], *ref);
+  if (!a || !sync_multisig(*a)) {
+    return 1;
+  }
+  const auto subject = find_proposal(a->wallet.store, mda_hex(*a), args[5]);
+  const auto full = subject ? tier::client::load_proposal(a->wallet.store, mda_hex(*a), *subject)
+                            : std::nullopt;
+  if (!full || !subject) {
+    return 1;
+  }
+  if (full->proposal.kind != ms::kKindPay) {
+    return apply_config_proposal(*a, full->proposal, *subject);
+  }
+  return execute_payout(*a, *subject, keep);
+}
+
+int cmd_multisig_consolidate(const Keyring& ring, const std::vector<std::string>& args) {
+  // consolidate <signer> <multisig> [--asset <n>]
+  if (args.size() < 5) {
+    return usage();
+  }
+  std::vector<std::string> rest(args.begin() + 5, args.end());
+  const auto asset = flag_value(rest, "--asset");
+  const auto asset_id = asset ? parse_u64(*asset) : std::optional<std::uint64_t>(0);
+  if (!rest.empty() || !asset_id || *asset_id > 0xffffffffULL) {
+    return usage();
+  }
+  const auto asset_u32 = static_cast<std::uint32_t>(*asset_id);
+  const auto ref = resolve_multisig(args[4]);
+  if (!ref) {
+    return 1;
+  }
+  auto a = act_as(ring, args[3], *ref);
+  if (!a || !sync_multisig(*a)) {
+    return 1;
+  }
+  const std::string owner = mda_hex(*a);
+  const std::string hint = "tier wallet multisig consolidate " + a->signer + " " +
+                           display_name(a->ref);
+  resend_pending_spends(*a->session, a->wallet, owner, a->id.public_key(), hint);
+  std::string err;
+  const auto spend = tier::client::plan_multisig_consolidation(
+      a->wallet, a->cfg, asset_u32, a->id, err);
+  if (!spend) {
+    std::fprintf(stderr, "tier: %s\n", err.c_str());
+    return 1;
+  }
+  std::printf("merging %zu coins of %s into one\n", spend->coins.size(),
+              display_name(a->ref).c_str());
+  const auto parcel =
+      submit_new_spend(*a->session, a->wallet, spend->transfer, owner, {}, a->id.public_key(), hint);
+  if (!parcel) {
+    return 1;
+  }
+  (void)tier::client::ingest_parcel_for(a->wallet, *parcel,
+                                        tier::ledger::Owner{tier::codec::kOwnerKindModule, a->ref.mda});
+  return 0;
+}
+
+int cmd_multisig_executor(const Keyring& ring, const std::vector<std::string>& args) {
+  // executor claim|release <signer> <multisig>
+  // executor assign <signer> <multisig> <member|none> [--keep]
+  if (args.size() < 6) {
+    return usage();
+  }
+  const std::string& op = args[3];
+  const auto ref = resolve_multisig(args[5]);
+  if (!ref) {
+    return 1;
+  }
+  auto a = act_as(ring, args[4], *ref);
+  if (!a) {
+    return 1;
+  }
+  const auto mda = a->ref.mda;
+  const std::uint64_t epoch = a->cfg.epoch;
+  const std::uint64_t lease = a->cfg.lease;
+  if (op == "claim" && args.size() == 6) {
+    if (a->cfg.executor) {
+      std::fprintf(stderr,
+                   "tier: signer %u is the executor; it releases, or the signers assign "
+                   "another (`executor assign`)\n",
+                   static_cast<unsigned>(a->cfg.executor.value_or(0)));
+      return 1;
+    }
+    const auto sig = sign_with(a->id, ms::claim_digest(mda, epoch, lease, a->member));
+    const std::uint16_t me = a->member;
+    if (!submit_registry(*a, ms::encode_claim(mda, epoch, lease, me, sig),
+                         [me](const ms::ConfigView& c) { return c.executor == me; })) {
+      return 1;
+    }
+    std::printf("'%s' is the executor of %s\n", a->signer.c_str(), display_name(a->ref).c_str());
+    return 0;
+  }
+  if (op == "release" && args.size() == 6) {
+    if (a->cfg.executor != a->member) {
+      std::fputs("tier: not the executor\n", stderr);
+      return 1;
+    }
+    const auto sig = sign_with(a->id, ms::release_digest(mda, epoch, lease));
+    if (!submit_registry(*a, ms::encode_release(mda, epoch, lease, sig),
+                         [](const ms::ConfigView& c) { return !c.executor.has_value(); })) {
+      return 1;
+    }
+    std::printf("released; %s has no executor now\n", display_name(a->ref).c_str());
+    return 0;
+  }
+  if (op == "assign" && args.size() >= 7) {
+    std::vector<std::string> rest(args.begin() + 7, args.end());
+    const bool keep = take_flag(rest, "--keep");
+    if (!rest.empty()) {
+      return usage();
+    }
+    ms::Proposal p;
+    p.kind = ms::kKindAssign;
+    p.lease = lease;
+    if (args[6] != "none") {
+      const auto key = member_key(ring, args[6]);
+      const auto idx = key ? tier::client::member_index(a->cfg.signers.members, *key)
+                           : std::nullopt;
+      if (!idx) {
+        std::fputs("tier: the executor must be a signer\n", stderr);
+        return 2;
+      }
+      p.executor = idx;
+    }
+    std::puts("note: assigning while the current executor is still paying out may leave a\n"
+              "payout half done; the new executor finishes it (`execute`)");
+    return put_proposal(*a, std::move(p), {}, keep);
+  }
+  return usage();
 }
 
 int cmd_wallet_multisig(const Keyring& ring, const std::vector<std::string>& args) {
@@ -2129,38 +2481,41 @@ int cmd_wallet_multisig(const Keyring& ring, const std::vector<std::string>& arg
   if (sub == "add") {
     return cmd_multisig_add(args);
   }
+  if (sub == "create") {
+    return cmd_multisig_create(ring, args);
+  }
   if (sub == "show") {
     return cmd_multisig_show(ring, args);
-  }
-  if (sub == "balance") {
-    return cmd_multisig_balance(args);
-  }
-  if (sub == "proposals") {
-    return cmd_multisig_proposals(args);
   }
   if (sub == "proposal") {
     return cmd_multisig_proposal(ring, args);
   }
-  if (sub == "propose" || sub == "send") {
+  if (sub == "sync" || sub == "balance") {
+    return cmd_multisig_sync(ring, args);
+  }
+  if (sub == "propose") {
     return cmd_multisig_propose(ring, args);
   }
-  if (sub == "approve") {
-    return cmd_multisig_vote(ring, args, true);
-  }
-  if (sub == "reject") {
-    return cmd_multisig_vote(ring, args, false);
+  if (sub == "approve" || sub == "reject") {
+    return cmd_multisig_vote(ring, args, sub == "approve");
   }
   if (sub == "withdraw") {
     return cmd_multisig_withdraw(ring, args);
   }
+  if (sub == "cancel") {
+    return cmd_multisig_cancel(ring, args);
+  }
+  if (sub == "execute") {
+    return cmd_multisig_execute(ring, args);
+  }
+  if (sub == "consolidate") {
+    return cmd_multisig_consolidate(ring, args);
+  }
   if (sub == "set-config") {
     return cmd_multisig_set_config(ring, args);
   }
-  if (sub == "deliver") {
-    return cmd_multisig_deliver(ring, args);
-  }
-  if (sub == "create") {
-    return cmd_multisig_create(ring, args);
+  if (sub == "executor") {
+    return cmd_multisig_executor(ring, args);
   }
   return usage();
 }

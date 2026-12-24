@@ -56,6 +56,7 @@
 #include "gateway_server.hpp"
 #include "transfer_proxy.hpp"
 #include "roles.hpp"
+#include "keeper_service.hpp"
 #include "shard_service.hpp"
 #include "witness_json.hpp"
 
@@ -543,8 +544,8 @@ struct PaymentState {
       local_vote;
   std::function<void(std::span<const tier::crypto::Byte>)> local_commit;
   std::vector<tier::codec::Output> genesis_outputs;  // by genesis index
-  // Called after each transfer this validator commits (set by wire_shard: the
-  // multisig shard takes in payments to it and settles its own spends).
+  // Called after each transfer this validator commits (the keeper service:
+  // keeps the transfers paying a multisig, drops records of spent coins).
   std::function<void(const tier::codec::TransferBody&, const tier::codec::Certificate&)>
       on_committed;
 };
@@ -761,25 +762,19 @@ int wire_shard(const tier::node::Config& config,
     std::printf("shard: node key not in committee 0 - shard not started\n");
     return 0;
   }
-  // The instance comes from the genesis "modules" list, not from config: pick
-  // the (single) multisig instance. Its initial members, threshold and salt are
-  // genesis content, identical on every node, so no two validators can diverge.
-  const tier::ledger::GenesisModule* instance = nullptr;
+  // The genesis multisigs (genesis "modules" of the multisig type) are the
+  // registry's initial state - genesis content, identical on every node. More
+  // register at run time.
+  namespace ms = tier::modules::multisig;
+  std::vector<ms::GenesisInstance> genesis;
   for (const auto& m : payments.modules) {
-    if (m.type == tier::modules::multisig::kType) {
-      if (instance != nullptr) {
-        std::fprintf(stderr,
-                     "shard: genesis declares more than one multisig module\n");
-        return 2;
-      }
-      instance = &m;
+    if (m.type == ms::kType) {
+      ms::GenesisInstance g;
+      g.mda = m.mda;
+      g.signers.threshold = m.threshold;
+      g.signers.members = m.members;
+      genesis.push_back(std::move(g));
     }
-  }
-  if (instance == nullptr) {
-    std::fprintf(stderr,
-                 "shard: [shard] is set but genesis declares no multisig "
-                 "module to run\n");
-    return 2;
   }
 
   auto send = [&node](const tier::core::PeerId& to,
@@ -787,30 +782,34 @@ int wire_shard(const tier::node::Config& config,
     (void)node.send_control(
         to, std::span<const tier::crypto::Byte>(bytes.data(), bytes.size()));
   };
-  namespace ms = tier::modules::multisig;
-  ms::SignerConfig signers;
-  signers.threshold = instance->threshold;
-  signers.members = instance->members;
-  // The genesis coins the instance owns are part of its initial state.
-  std::vector<ms::GenesisCoin> coins;
-  for (std::size_t i = 0; i < payments.genesis_outputs.size(); ++i) {
-    const auto& o = payments.genesis_outputs[i];
-    if (o.owner.kind == tier::codec::kOwnerKindModule && o.owner.id == instance->mda) {
-      coins.push_back(ms::GenesisCoin{static_cast<std::uint16_t>(i), o.asset_id, o.amount});
+  // Which transfer this validator bound a coin (a slot marker) to: the anchor
+  // check of a multisig payout's later parts.
+  ms::LockLookup locks = [&payments](const tier::crypto::Digest256& coin_id)
+      -> std::optional<tier::crypto::Digest256> {
+    if (!payments.store) {
+      return std::nullopt;
     }
-  }
+    const auto st = payments.store->lock_state(coin_id);
+    if (st.kind == tier::ledger::CoinLock::free) {
+      return std::nullopt;
+    }
+    return st.tx_hash;
+  };
   std::string err;
   const auto build = [&]() {
-    return tier::node::ShardService::create(payments.committee0, identity, signers,
-                                            instance->salt, coins, config.shard->log,
-                                            send, &err);
+    return tier::node::ShardService::create(payments.committee0, identity, genesis, locks,
+                                            config.shard->log, send, &err);
   };
   shard.service = build();
-  if (!shard.service && err.find(tier::consensus::ShardLog::kOldFormat) != std::string::npos) {
-    // A log of the v1 multisig (whole-state blobs): its state cannot be carried
-    // into the v2 module. Keep it as a backup and start the instance afresh
-    // from genesis (the network was reset together with this upgrade).
-    const std::string bak = config.shard->log + ".v1.bak";
+  const bool old_log =
+      err.find(tier::consensus::ShardLog::kOldFormat) != std::string::npos ||
+      err.find(tier::consensus::ShardLog::kOtherShard) != std::string::npos;
+  if (!shard.service && old_log) {
+    // A log of an earlier multisig shard (another format or module type): its
+    // state cannot be carried into the registry. Keep it as a backup and start
+    // the registry afresh from genesis (the network was reset together with
+    // this upgrade).
+    const std::string bak = config.shard->log + ".old.bak";
     std::error_code ec;
     std::filesystem::rename(config.shard->log, bak, ec);
     if (ec) {
@@ -822,8 +821,7 @@ int wire_shard(const tier::node::Config& config,
       std::error_code side_ec;
       std::filesystem::rename(config.shard->log + side, bak + side, side_ec);
     }
-    std::printf("shard: old (v1) log moved to %s - starting a fresh v2 state\n",
-                bak.c_str());
+    std::printf("shard: old log moved to %s - starting a fresh registry\n", bak.c_str());
     err.clear();
     shard.service = build();
   }
@@ -837,32 +835,18 @@ int wire_shard(const tier::node::Config& config,
     }
     return 2;
   }
-  // The address the node derived must equal the one genesis committed the coin
-  // to; if they differ the instance is misconfigured and the coin is unspendable.
-  if (shard.service->mda() != instance->mda) {
-    std::fprintf(stderr,
-                 "shard: derived MDA does not match the genesis module - "
-                 "refusing to run on an unspendable instance\n");
-    return 2;
-  }
-  payments.on_committed = [&shard](const tier::codec::TransferBody& body,
-                                   const tier::codec::Certificate& cert) {
-    if (shard.service) {
-      shard.service->on_transfer_committed(std::chrono::steady_clock::now(), body, cert);
-    }
-  };
   node.on_shard_message(
       [&shard](const tier::core::PeerId& from,
                std::span<const tier::crypto::Byte> payload) {
         shard.service->handle(std::chrono::steady_clock::now(), from,
                               tier::codec::ByteSpan(payload.data(), payload.size()));
       });
-  print_hex("shard: foundation MDA: ",
-            std::span<const tier::crypto::Byte>(shard.service->mda().data(),
-                                                shard.service->mda().size()));
-  std::printf("shard: active (log=%s, members=%zu, threshold=%u)\n",
-              config.shard->log.c_str(), instance->members.size(),
-              static_cast<unsigned>(instance->threshold));
+  for (const auto& g : genesis) {
+    print_hex("shard: genesis multisig: ",
+              std::span<const tier::crypto::Byte>(g.mda.data(), g.mda.size()));
+  }
+  std::printf("shard: multisig registry active (log=%s, genesis multisigs=%zu)\n",
+              config.shard->log.c_str(), genesis.size());
   return 0;
 }
 
@@ -1097,7 +1081,7 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   // A validator needs no [payments]/[shard] tables: when this network has a
   // genesis (the package ships mainnet's), the validator role implies the
   // payment layer at the packaged state path, and a committee-0 member also
-  // runs the shard when genesis declares the multisig. Membership in committee
+  // runs the multisig registry shard. Membership in committee
   // 0 (genesis), not this config, decides who votes. Explicit tables still
   // override the paths.
   tier::node::Config node_cfg = *config;
@@ -1113,12 +1097,9 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
       rc != 0) {
     return rc;
   }
-  const bool implicit_shard =
-      validator && !node_cfg.shard && payments.voting &&
-      std::any_of(payments.modules.begin(), payments.modules.end(),
-                  [](const tier::ledger::GenesisModule& m) {
-                    return m.type == tier::modules::multisig::kType;
-                  });
+  // Every committee-0 member runs the multisig registry: multisigs register
+  // at run time, so it is needed whether or not genesis declares one.
+  const bool implicit_shard = validator && !node_cfg.shard && payments.voting;
   if (implicit_shard) {
     node_cfg.shard = tier::node::ShardConfig{kDefaultShardLog};
   }
@@ -1131,6 +1112,24 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   register_payment_hooks(
       node_cfg, node, identity, payments,
       shard.service ? &shard.service->authority() : nullptr);
+
+  // Keeper storage on this node: a committee-0 validator that announces the
+  // keeper role keeps records (next to its coin store). Everyone else only
+  // carries its clients' keeper requests (the KeeperService below).
+  std::optional<tier::keeper::Store> keeper_store;
+  if (validator && tier::core::has_role(roles, tier::core::Role::keeper) && payments.voting &&
+      node_cfg.payments) {
+    const std::string path =
+        (std::filesystem::path(node_cfg.payments->store).parent_path() / "keeper.db").string();
+    keeper_store = tier::keeper::Store::open(path);
+    if (keeper_store) {
+      std::printf("keeper: storing records (%s)\n", path.c_str());
+    } else {
+      std::fprintf(stderr, "keeper: cannot open %s - not keeping records\n", path.c_str());
+    }
+  } else if (tier::core::has_role(roles, tier::core::Role::keeper)) {
+    std::printf("keeper: the keeper role needs a committee-0 validator - not keeping records\n");
+  }
 
   print_hex("node id:  ", node.peer_id());
   std::printf("listening on [::]:%u\n", static_cast<unsigned>(node.local_port()));
@@ -1469,6 +1468,7 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   // gateway answers submits with an error. A node that is itself a committee
   // member votes and commits locally through the hooks kept in `payments`.
   std::optional<tier::node::TransferProxy> transfer_proxy;
+  std::optional<tier::node::KeeperService> keeper_service;
   {
     std::optional<tier::codec::CommitteeVersion> committee;
     if (payments.loaded) {
@@ -1480,6 +1480,35 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
       }
     }
     if (committee) {
+      std::optional<tier::node::KeeperService::KeeperRole> keeper_role;
+      if (keeper_store) {
+        tier::node::KeeperService::KeeperRole kr;
+        kr.store = &*keeper_store;
+        kr.coins = payments.store.get();
+        kr.registry = [&shard]() -> const tier::state::StateView* {
+          return shard.service ? &shard.service->state() : nullptr;
+        };
+        for (std::size_t i = 0; i < payments.genesis_outputs.size(); ++i) {
+          const auto& o = payments.genesis_outputs[i];
+          if (o.owner.kind == tier::codec::kOwnerKindModule) {
+            kr.genesis_coins.emplace_back(static_cast<std::uint16_t>(i), o.owner.id);
+          }
+        }
+        keeper_role = std::move(kr);
+      }
+      keeper_service.emplace(node, *committee, std::move(keeper_role));
+      node.on_keeper_message([&keeper_service](const tier::core::PeerId& from,
+                                               std::span<const tier::crypto::Byte> payload) {
+        if (keeper_service) {
+          keeper_service->on_message(from, payload);
+        }
+      });
+      payments.on_committed = [&keeper_service](const tier::codec::TransferBody& body,
+                                                const tier::codec::Certificate& cert) {
+        if (keeper_service) {
+          keeper_service->on_committed(body, cert);
+        }
+      };
       transfer_proxy.emplace(node, std::move(*committee), payments.local_vote,
                              payments.local_commit);
       node.on_transfer_vote(
@@ -1489,16 +1518,8 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
               transfer_proxy->on_vote(payload, from);
             }
           });
-      // A shard replica feeds client approvals to its own ShardService too,
-      // and drives the transfers its shard authorizes (no client needed).
+      // A registry replica feeds client requests to its own ShardService too.
       if (shard.service) {
-        shard.service->set_transfer_submitter(
-            [&transfer_proxy](const tier::ledger::Transfer& t) {
-              if (transfer_proxy) {
-                const auto msg = tier::ledger::encode_transfer_submit(t);
-                transfer_proxy->submit(msg, [](bool, const std::vector<std::uint8_t>&) {});
-              }
-            });
         transfer_proxy->set_local_shard(
             [&shard, &node](std::span<const std::uint8_t> frame) {
               if (shard.service) {
@@ -1575,6 +1596,18 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
           std::copy(mda.begin(), mda.end(), d.begin());
           transfer_proxy->query_module(d, std::move(query), std::move(done));
         });
+    gateway->on_keeper([&keeper_service](const tier::gateway::KeeperRequest& req,
+                                         tier::node::GatewayServer::KeeperDone done) {
+      if (!keeper_service) {
+        tier::gateway::KeeperReply r;
+        r.op = req.op;
+        const std::string why = "no genesis for this network on this node";
+        r.data.assign(why.begin(), why.end());
+        done(std::move(r));
+        return;
+      }
+      keeper_service->request(req, std::move(done));
+    });
     gateway->on_delegate([&node](const tier::gateway::Pubkey& pk,
                                  std::span<const std::uint8_t> credential) {
       return node.add_client_delegation(
@@ -1634,6 +1667,7 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
   tier::node::GatewayServer* const gateway_server = ptr_or_null(gateway);
   tier::node::TransferProxy* const transfer_proxy_ptr =
       ptr_or_null(transfer_proxy);
+  tier::node::KeeperService* const keeper_service_ptr = ptr_or_null(keeper_service);
   tier::net::HttpListener* const status_listener = ptr_or_null(witness_http);
   tier::node::ShardService* const shard_service = shard.service.get();
   auto last_status = std::chrono::steady_clock::now();
@@ -1662,6 +1696,9 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
     }
     if (transfer_proxy_ptr != nullptr) {
       transfer_proxy_ptr->tick();
+    }
+    if (keeper_service_ptr != nullptr) {
+      keeper_service_ptr->tick();
     }
     if (status_listener != nullptr) {
       status_listener->serve(witness_handler);

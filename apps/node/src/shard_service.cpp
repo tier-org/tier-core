@@ -31,26 +31,21 @@ PeerId peer_of(const tier::crypto::Ed25519PublicKey& key) {
 
 }  // namespace
 
-bool MultisigAuthority::authorizes(const tier::codec::Owner& owner,
-                                   const Digest256& tx_hash) const {
-  if (owner.kind != tier::codec::kOwnerKindModule || owner.id != mda_) {
-    return false;
-  }
-  return ms::authorizes(state_(), tx_hash);
+bool MultisigAuthority::authorizes(const Digest256& module_id,
+                                   const tier::codec::TransferBody& body,
+                                   const Digest256& tx_hash, ByteSpan auth) const {
+  return ms::verify_spend(state_(), locks_, module_id, body, tx_hash, auth);
 }
 
 ShardService::ShardService(const tier::codec::CommitteeVersion& committee,
                            const tier::crypto::NodeIdentity& identity,
-                           std::uint16_t self_index,
-                           std::vector<Byte> config, Digest256 mda,
-                           std::optional<tier::consensus::ShardLog> log,
-                           SendFn send)
-    : module_(committee),
-      identity_(identity),
+                           std::uint16_t self_index, std::vector<Byte> config,
+                           std::optional<tier::consensus::ShardLog> log, SendFn send)
+    : identity_(identity),
       committee_(committee),
       self_index_(self_index),
       config_(std::move(config)),
-      mda_(mda),
+      mda_(ms::registry_id()),
       log_(std::move(log)),
       send_(std::move(send)) {
   peer_of_index_.reserve(committee_.members.size());
@@ -63,10 +58,10 @@ ShardService::ShardService(const tier::codec::CommitteeVersion& committee,
 
 std::unique_ptr<ShardService> ShardService::create(
     const tier::codec::CommitteeVersion& committee,
-    const tier::crypto::NodeIdentity& identity, const ms::SignerConfig& signers,
-    const Digest256& salt, const std::vector<ms::GenesisCoin>& coins,
+    const tier::crypto::NodeIdentity& identity,
+    const std::vector<ms::GenesisInstance>& genesis, ms::LockLookup locks,
     const std::string& log_path, SendFn send, std::string* error) {
-  const auto fail = [&](const char* m) -> std::unique_ptr<ShardService> {
+  const auto fail = [&](const std::string& m) -> std::unique_ptr<ShardService> {
     if (error != nullptr) {
       *error = m;
     }
@@ -84,28 +79,18 @@ std::unique_ptr<ShardService> ShardService::create(
   if (!self_index) {
     return fail("node key is not a member of the shard committee");
   }
-
-  std::vector<Byte> config =
-      ms::encode_config(signers, salt, committee.network_id, coins);
-  // The address is derived from the random salt alone (keyless, rotation-stable),
-  // NOT from the member set - the members live in the mutable shard state.
-  const Digest256 mda = tier::codec::compute_module_address(
-      ms::kType, ByteSpan(salt.data(), salt.size()));
+  std::vector<Byte> config = ms::encode_registry_config(genesis);
 
   std::string log_err;
   auto log = tier::consensus::ShardLog::open(
-      log_path, committee.network_id,
-      tier::codec::committee_version_hash(committee), ms::kType, &log_err);
+      log_path, committee.network_id, tier::codec::committee_version_hash(committee),
+      ms::kRegistryType, &log_err);
   if (!log) {
-    if (error != nullptr) {
-      *error = "shard log: " + log_err;
-    }
-    return nullptr;
+    return fail("shard log: " + log_err);
   }
 
   std::unique_ptr<ShardService> svc(new ShardService(
-      committee, identity, *self_index, std::move(config), mda, std::move(log),
-      std::move(send)));
+      committee, identity, *self_index, std::move(config), std::move(log), std::move(send)));
 
   // The shard's outbound PBFT messages go to committee peers by index.
   ShardService* raw = svc.get();
@@ -122,31 +107,11 @@ std::unique_ptr<ShardService> ShardService::create(
         raw->committee_, *self_index, raw->identity_.signer(), pcfg,
         std::move(shard_send), raw->log_ ? &*raw->log_ : nullptr);
   } catch (const std::exception& e) {
-    if (error != nullptr) {
-      *error = std::string("shard: ") + e.what();
-    }
-    return nullptr;
+    return fail(std::string("shard: ") + e.what());
   }
-
-  // Authorized transfers: queued here, submitted from tick() (never from inside
-  // the commit, which runs within the ordering engine).
-  svc->shard_->on_commit([raw](const tier::consensus::CommittedResult& cr) {
-    const std::size_t n = raw->committee_.members.size();
-    for (const auto& out : cr.outputs) {
-      if (out.type != ms::kOutputAuthorizeSpend) {
-        continue;
-      }
-      const auto tx = ms::decode_authorize_spend(
-          ByteSpan(out.payload.data(), out.payload.size()));
-      if (tx && n > 0 &&
-          (static_cast<std::size_t>((*tx)[0]) << 8 | (*tx)[1]) % n == raw->self_index_) {
-        raw->to_submit_.push_back(*tx);
-      }
-    }
-  });
-
   svc->authority_ = std::make_unique<MultisigAuthority>(
-      mda, [raw]() -> const tier::state::StateView& { return raw->shard_->state(); });
+      [raw]() -> const tier::state::StateView& { return raw->shard_->state(); },
+      std::move(locks));
   return svc;
 }
 
@@ -203,12 +168,12 @@ void ShardService::handle(Clock::time_point now, const PeerId& from,
       return;
     }
     case Kind::kSubmit:
-      // A client-submitted module request (an approve). The module validates it
-      // inside apply(); an invalid one is a clean reject under consensus.
+      // A client-submitted registry request (register, rotate, executor). The
+      // module validates it inside apply(); an invalid one is a clean reject.
       shard_->submit(now, payload);
       return;
     case Kind::kQuery: {
-      // Anyone may read the state: it is public (signer keys, proposals).
+      // Anyone may read the state: it is public (signer sets, executors).
       if (payload.size() <= 8) {
         return;
       }
@@ -239,67 +204,12 @@ std::optional<std::vector<Byte>> ShardService::answer_payload(
   return out;
 }
 
-void ShardService::on_transfer_committed(Clock::time_point now,
-                                         const tier::codec::TransferBody& body,
-                                         const tier::codec::Certificate& cert) {
-  const Digest256 tx = tier::codec::transfer_tx_hash(body);
-  bool relevant = ms::authorizes(shard_->state(), tx);
-  for (const auto& o : body.outputs) {
-    relevant = relevant ||
-               (o.owner.kind == tier::codec::kOwnerKindModule && o.owner.id == mda_);
-  }
-  if (!relevant) {
-    return;
-  }
-  const std::vector<Byte> b = tier::codec::encode_transfer_body(body);
-  const std::vector<Byte> c = tier::codec::encode_certificate(cert);
-  const std::vector<Byte> req = ms::encode_committed(ByteSpan(b.data(), b.size()),
-                                                     ByteSpan(c.data(), c.size()));
-  shard_->submit(now, ByteSpan(req.data(), req.size()));
-}
-
 void ShardService::submit(Clock::time_point now, ByteSpan request) {
   shard_->submit(now, request);
 }
 
-void ShardService::submit_transfers(Clock::time_point now) {
-  if (!submit_transfer_) {
-    to_submit_.clear();
-    return;
-  }
-  std::vector<Digest256> batch;
-  batch.swap(to_submit_);
-  if (last_resubmit_ == Clock::time_point{}) {
-    last_resubmit_ = now;  // the first sweep one interval after start
-  }
-  if (now - last_resubmit_ >= kResubmitInterval) {
-    // Everything still in flight, a page per interval (wrapping around).
-    last_resubmit_ = now;
-    const auto page = ms::read_txs(shard_->state(), resubmit_from_, kResubmitBatch);
-    for (const auto& t : page) {
-      batch.push_back(t.tx_hash);
-    }
-    if (page.size() < kResubmitBatch) {
-      resubmit_from_ = Digest256{};
-    } else {
-      resubmit_from_ = page.back().tx_hash;
-      for (auto it = resubmit_from_.rbegin(); it != resubmit_from_.rend(); ++it) {
-        if (++*it != 0) {
-          break;  // the next hash after the last one read
-        }
-      }
-    }
-  }
-  for (const auto& tx : batch) {
-    if (const auto t = ms::build_transfer(shard_->state(), tx)) {
-      submit_transfer_(*t);
-    }
-  }
-}
-
 void ShardService::tick(Clock::time_point now) {
   shard_->tick(now);
-  submit_transfers(now);
   // Catch-up: periodically ask the next committee peer for any tail past our
   // committed seq. Over-asking is harmless (an in-sync peer replies with
   // nothing); a lagging or restarted replica converges from it.

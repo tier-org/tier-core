@@ -65,6 +65,16 @@ constexpr const char* kSchema =
     "  transfer   BLOB NOT NULL,"
     "  recipients TEXT NOT NULL,"  // space-separated 64-hex pubkeys
     "  ts         INTEGER NOT NULL"
+    ");"
+    // Multisig coordination items (see MultisigItem).
+    "CREATE TABLE IF NOT EXISTS ms_items("
+    "  mda     TEXT NOT NULL,"
+    "  kind    TEXT NOT NULL,"
+    "  subject TEXT NOT NULL,"
+    "  key     TEXT NOT NULL,"
+    "  data    BLOB NOT NULL,"
+    "  ts      INTEGER NOT NULL,"
+    "  PRIMARY KEY(mda, kind, subject, key)"
     ");";
 
 void bind_text(sqlite3_stmt* st, int idx, const std::string& s) {
@@ -701,6 +711,71 @@ std::vector<WalletMultisig> WalletStore::multisigs() const {
     m.members = split_members(column_text(st, 3));
     m.mda = column_text(st, 4);
     out.push_back(std::move(m));
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
+void WalletStore::set_coin_status(const std::string& coin_id, std::uint8_t status,
+                                  const std::string& tx_hex) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_, "UPDATE coins SET status=?2, spent_tx=?3 WHERE coin_id=?1", -1,
+                         &st, nullptr) != SQLITE_OK) {
+    return;
+  }
+  bind_text(st, 1, coin_id);
+  sqlite3_bind_int(st, 2, status);
+  bind_text(st, 3, tx_hex);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+bool WalletStore::put_ms_item(const MultisigItem& item, bool replace) {
+  sqlite3_stmt* st = nullptr;
+  const char* sql = replace ? "INSERT OR REPLACE INTO ms_items(mda, kind, subject, key, data, ts) "
+                              "VALUES(?1,?2,?3,?4,?5,?6)"
+                            : "INSERT OR IGNORE INTO ms_items(mda, kind, subject, key, data, ts) "
+                              "VALUES(?1,?2,?3,?4,?5,?6)";
+  if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  bind_text(st, 1, item.mda);
+  bind_text(st, 2, item.kind);
+  bind_text(st, 3, item.subject);
+  bind_text(st, 4, item.key);
+  sqlite3_bind_blob(st, 5, item.data.data(), static_cast<int>(item.data.size()), kTransient);
+  sqlite3_bind_int64(st, 6, item.ts);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(db_) > 0;
+  sqlite3_finalize(st);
+  return ok;
+}
+
+std::vector<MultisigItem> WalletStore::ms_items(const std::string& mda, const std::string& kind,
+                                                const std::string& subject) const {
+  std::vector<MultisigItem> out;
+  sqlite3_stmt* st = nullptr;
+  const char* sql = subject.empty()
+                        ? "SELECT mda, kind, subject, key, data, ts FROM ms_items "
+                          "WHERE mda=?1 AND kind=?2 ORDER BY ts, subject, key"
+                        : "SELECT mda, kind, subject, key, data, ts FROM ms_items "
+                          "WHERE mda=?1 AND kind=?2 AND subject=?3 ORDER BY key";
+  if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) {
+    return out;
+  }
+  bind_text(st, 1, mda);
+  bind_text(st, 2, kind);
+  if (!subject.empty()) {
+    bind_text(st, 3, subject);
+  }
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    MultisigItem it;
+    it.mda = column_text(st, 0);
+    it.kind = column_text(st, 1);
+    it.subject = column_text(st, 2);
+    it.key = column_text(st, 3);
+    it.data = column_blob(st, 4);
+    it.ts = sqlite3_column_int64(st, 5);
+    out.push_back(std::move(it));
   }
   sqlite3_finalize(st);
   return out;

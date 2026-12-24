@@ -92,6 +92,10 @@ enum class ControlType : std::uint8_t {
   // other nodes ignore an unknown type (it falls through to the SWIM/membership
   // path, which rejects it), so adding this tag is backward compatible.
   shard_message = 21,
+  // Keeper storage (see docs-internal/multisig-v2-design.md section 4): records
+  // stored with, read from and synced between keepers. One opaque type; the
+  // codec (a kind byte inside) lives in libs/keeper.
+  keeper_message = 22,
 };
 
 // Peek the control type of a received message without decoding it. Returns

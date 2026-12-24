@@ -1,0 +1,401 @@
+#include "tier/keeper/store.hpp"
+
+#include <algorithm>
+#include <utility>
+
+#include "sqlite3.h"
+
+namespace tier::keeper {
+namespace {
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
+// NOLINTNEXTLINE(performance-no-int-to-ptr)
+const sqlite3_destructor_type kTransient = SQLITE_TRANSIENT;
+#pragma GCC diagnostic pop
+
+constexpr const char* kSchema =
+    "PRAGMA journal_mode=WAL;"
+    "PRAGMA synchronous=NORMAL;"
+    "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL);"
+    "INSERT OR IGNORE INTO meta(k, v) VALUES('seq', 0);"
+    "CREATE TABLE IF NOT EXISTS records("
+    "  id        BLOB PRIMARY KEY,"
+    "  seq       INTEGER NOT NULL UNIQUE,"
+    "  type      INTEGER NOT NULL,"
+    "  recipient BLOB NOT NULL,"
+    "  expires   INTEGER NOT NULL,"
+    "  payer     BLOB NOT NULL,"
+    "  data      BLOB NOT NULL"
+    ");"
+    "CREATE INDEX IF NOT EXISTS records_by_recipient ON records(recipient, seq);"
+    "CREATE INDEX IF NOT EXISTS records_by_expiry ON records(expires) WHERE expires <> 0;"
+    "CREATE TABLE IF NOT EXISTS coins(coin_id BLOB PRIMARY KEY, id BLOB NOT NULL);"
+    "CREATE INDEX IF NOT EXISTS coins_by_record ON coins(id);"
+    "CREATE TABLE IF NOT EXISTS tombs("
+    "  id        BLOB PRIMARY KEY,"
+    "  seq       INTEGER NOT NULL UNIQUE,"
+    "  recipient BLOB NOT NULL,"
+    "  until     INTEGER NOT NULL"
+    ");"
+    "CREATE TABLE IF NOT EXISTS cursors(peer BLOB PRIMARY KEY, seq INTEGER NOT NULL);";
+
+// A prepared statement, finalized on scope exit.
+class Stmt {
+ public:
+  Stmt(sqlite3* db, const char* sql) {
+    if (sqlite3_prepare_v2(db, sql, -1, &st_, nullptr) != SQLITE_OK) {
+      st_ = nullptr;
+    }
+  }
+  Stmt(const Stmt&) = delete;
+  Stmt& operator=(const Stmt&) = delete;
+  Stmt(Stmt&&) = delete;
+  Stmt& operator=(Stmt&&) = delete;
+  ~Stmt() { sqlite3_finalize(st_); }
+  [[nodiscard]] bool ok() const { return st_ != nullptr; }
+  void blob(int i, ByteSpan b) {
+    sqlite3_bind_blob(st_, i, b.data(), static_cast<int>(b.size()), kTransient);
+  }
+  void i64(int i, std::uint64_t v) {
+    sqlite3_bind_int64(st_, i, static_cast<sqlite3_int64>(v));
+  }
+  bool row() { return st_ != nullptr && sqlite3_step(st_) == SQLITE_ROW; }
+  bool done() { return st_ != nullptr && sqlite3_step(st_) == SQLITE_DONE; }
+  void reset() {
+    sqlite3_reset(st_);
+    sqlite3_clear_bindings(st_);
+  }
+  [[nodiscard]] std::uint64_t col_u64(int i) const {
+    return static_cast<std::uint64_t>(sqlite3_column_int64(st_, i));
+  }
+  [[nodiscard]] Bytes col_blob(int i) const {
+    const auto* p = static_cast<const Byte*>(sqlite3_column_blob(st_, i));
+    const int n = sqlite3_column_bytes(st_, i);
+    return p == nullptr ? Bytes{} : Bytes(p, p + n);
+  }
+  [[nodiscard]] Digest256 col_digest(int i) const {
+    Digest256 d{};
+    const Bytes b = col_blob(i);
+    if (b.size() == d.size()) {
+      std::copy(b.begin(), b.end(), d.begin());
+    }
+    return d;
+  }
+
+ private:
+  sqlite3_stmt* st_ = nullptr;
+};
+
+ByteSpan span(const Digest256& d) { return ByteSpan(d.data(), d.size()); }
+ByteSpan span(const Bytes& b) { return ByteSpan(b.data(), b.size()); }
+
+void exec(sqlite3* db, const char* sql) { sqlite3_exec(db, sql, nullptr, nullptr, nullptr); }
+
+// One record's size on a page (its encoding plus slack).
+std::size_t page_size(const Record& r) { return r.data.size() + 128; }
+
+Record record_from(const Stmt& st, int type, int recipient, int expires, int payer, int data) {
+  Record r;
+  r.type = static_cast<RecordType>(st.col_u64(type));
+  r.recipient = st.col_digest(recipient);
+  r.expires = st.col_u64(expires);
+  r.payer = st.col_digest(payer);
+  r.data = st.col_blob(data);
+  return r;
+}
+
+}  // namespace
+
+std::optional<Store> Store::open(const std::string& path) {
+  sqlite3* db = nullptr;
+  const std::string where = path.empty() ? ":memory:" : path;
+  if (sqlite3_open(where.c_str(), &db) != SQLITE_OK) {
+    sqlite3_close(db);
+    return std::nullopt;
+  }
+  if (sqlite3_exec(db, kSchema, nullptr, nullptr, nullptr) != SQLITE_OK) {
+    sqlite3_close(db);
+    return std::nullopt;
+  }
+  return Store(db);
+}
+
+Store::Store(Store&& o) noexcept : db_(o.db_) { o.db_ = nullptr; }
+
+Store& Store::operator=(Store&& o) noexcept {
+  if (this != &o) {
+    sqlite3_close(db_);
+    db_ = o.db_;
+    o.db_ = nullptr;
+  }
+  return *this;
+}
+
+Store::~Store() { sqlite3_close(db_); }
+
+std::uint64_t Store::next_seq() {
+  exec(db_, "UPDATE meta SET v = v + 1 WHERE k = 'seq';");
+  Stmt st(db_, "SELECT v FROM meta WHERE k = 'seq';");
+  return st.row() ? st.col_u64(0) : 0;
+}
+
+Store::PutResult Store::put(const Record& r, const std::vector<Digest256>& coins,
+                            std::uint64_t now) {
+  const Digest256 id = record_id(r);
+  {
+    Stmt t(db_, "SELECT 1 FROM tombs WHERE id = ?1;");
+    t.blob(1, span(id));
+    if (t.row()) {
+      return PutResult::deleted;
+    }
+  }
+  if (has(id)) {
+    return PutResult::duplicate;
+  }
+  if (r.expires != 0 && r.expires <= now) {
+    return PutResult::deleted;
+  }
+  if (r.type == RecordType::message || r.type == RecordType::proposal) {
+    if (usage(r.recipient) + r.data.size() > kMaxRecipientBytes) {
+      return PutResult::full;
+    }
+  }
+  exec(db_, "BEGIN IMMEDIATE;");
+  const std::uint64_t seq = next_seq();
+  bool ok = seq != 0;
+  if (ok) {
+    Stmt ins(db_,
+             "INSERT INTO records(id, seq, type, recipient, expires, payer, data) "
+             "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);");
+    ins.blob(1, span(id));
+    ins.i64(2, seq);
+    ins.i64(3, static_cast<std::uint64_t>(r.type));
+    ins.blob(4, span(r.recipient));
+    ins.i64(5, r.expires);
+    ins.blob(6, span(r.payer));
+    ins.blob(7, span(r.data));
+    ok = ins.done();
+  }
+  if (ok) {
+    Stmt c(db_, "INSERT OR IGNORE INTO coins(coin_id, id) VALUES(?1, ?2);");
+    for (const auto& coin : coins) {
+      c.blob(1, span(coin));
+      c.blob(2, span(id));
+      ok = ok && c.done();
+      c.reset();
+    }
+  }
+  exec(db_, ok ? "COMMIT;" : "ROLLBACK;");
+  return ok ? PutResult::stored : PutResult::error;
+}
+
+bool Store::has(const Digest256& id) const {
+  Stmt st(db_, "SELECT 1 FROM records WHERE id = ?1;");
+  st.blob(1, span(id));
+  return st.row();
+}
+
+Page Store::get(const Digest256& recipient, std::uint64_t from, std::uint64_t now) const {
+  constexpr int kBatch = 256;
+  Page p;
+  p.next = from;
+  Stmt st(db_,
+          "SELECT seq, type, recipient, expires, payer, data FROM records "
+          "WHERE recipient = ?1 AND seq > ?2 AND (expires = 0 OR expires > ?3) "
+          "ORDER BY seq LIMIT ?4;");
+  st.blob(1, span(recipient));
+  st.i64(2, from);
+  st.i64(3, now);
+  st.i64(4, kBatch);
+  std::size_t bytes = 0;
+  int rows = 0;
+  while (st.row()) {
+    ++rows;
+    Record r = record_from(st, 1, 2, 3, 4, 5);
+    if (!p.records.empty() && bytes + page_size(r) > kMaxPageBytes) {
+      p.more = true;
+      return p;
+    }
+    bytes += page_size(r);
+    p.next = st.col_u64(0);
+    p.records.push_back(std::move(r));
+  }
+  p.more = rows == kBatch;
+  return p;
+}
+
+void Store::delete_record(const Digest256& id, const Digest256& recipient, std::uint64_t now) {
+  {
+    Stmt d(db_, "DELETE FROM records WHERE id = ?1;");
+    d.blob(1, span(id));
+    (void)d.done();
+  }
+  {
+    Stmt d(db_, "DELETE FROM coins WHERE id = ?1;");
+    d.blob(1, span(id));
+    (void)d.done();
+  }
+  const std::uint64_t seq = next_seq();
+  Stmt t(db_, "INSERT OR REPLACE INTO tombs(id, seq, recipient, until) VALUES(?1, ?2, ?3, ?4);");
+  t.blob(1, span(id));
+  t.i64(2, seq);
+  t.blob(3, span(recipient));
+  t.i64(4, now + kTombstoneTtl);
+  (void)t.done();
+}
+
+std::size_t Store::ack(const Digest256& recipient, const std::vector<Digest256>& ids,
+                       std::uint64_t now) {
+  std::size_t n = 0;
+  exec(db_, "BEGIN IMMEDIATE;");
+  for (const auto& id : ids) {
+    Stmt st(db_, "SELECT 1 FROM records WHERE id = ?1 AND recipient = ?2;");
+    st.blob(1, span(id));
+    st.blob(2, span(recipient));
+    if (st.row()) {
+      delete_record(id, recipient, now);
+      ++n;
+    }
+  }
+  exec(db_, "COMMIT;");
+  return n;
+}
+
+void Store::spent(const std::vector<Digest256>& coins, std::uint64_t now) {
+  exec(db_, "BEGIN IMMEDIATE;");
+  for (const auto& coin : coins) {
+    Digest256 id{};
+    {
+      Stmt st(db_, "SELECT id FROM coins WHERE coin_id = ?1;");
+      st.blob(1, span(coin));
+      if (!st.row()) {
+        continue;
+      }
+      id = st.col_digest(0);
+    }
+    {
+      Stmt d(db_, "DELETE FROM coins WHERE coin_id = ?1;");
+      d.blob(1, span(coin));
+      (void)d.done();
+    }
+    Stmt left(db_, "SELECT 1 FROM coins WHERE id = ?1 LIMIT 1;");
+    left.blob(1, span(id));
+    if (left.row()) {
+      continue;
+    }
+    Stmt rec(db_, "SELECT recipient FROM records WHERE id = ?1;");
+    rec.blob(1, span(id));
+    if (rec.row()) {
+      const Digest256 recipient = rec.col_digest(0);
+      delete_record(id, recipient, now);
+    }
+  }
+  exec(db_, "COMMIT;");
+}
+
+void Store::expire(std::uint64_t now) {
+  std::vector<std::pair<Digest256, Digest256>> gone;
+  {
+    Stmt st(db_, "SELECT id, recipient FROM records WHERE expires <> 0 AND expires <= ?1 LIMIT 4096;");
+    st.i64(1, now);
+    while (st.row()) {
+      gone.emplace_back(st.col_digest(0), st.col_digest(1));
+    }
+  }
+  exec(db_, "BEGIN IMMEDIATE;");
+  for (const auto& [id, recipient] : gone) {
+    delete_record(id, recipient, now);
+  }
+  {
+    Stmt d(db_, "DELETE FROM tombs WHERE until < ?1;");
+    d.i64(1, now);
+    (void)d.done();
+  }
+  exec(db_, "COMMIT;");
+}
+
+Changes Store::changes_after(std::uint64_t from, std::uint64_t now,
+                             const std::function<bool(const Digest256&)>& wanted) const {
+  constexpr int kBatch = 512;
+  Changes c;
+  c.next = from;
+  Stmt st(db_,
+          "SELECT seq, 0, id, type, recipient, expires, payer, data FROM records WHERE seq > ?1 "
+          "UNION ALL "
+          "SELECT seq, 1, id, 0, recipient, 0, x'', x'' FROM tombs WHERE seq > ?1 "
+          "ORDER BY 1 LIMIT ?2;");
+  st.i64(1, from);
+  st.i64(2, kBatch);
+  std::size_t bytes = 0;
+  int rows = 0;
+  while (st.row()) {
+    ++rows;
+    const std::uint64_t seq = st.col_u64(0);
+    const bool deleted = st.col_u64(1) != 0;
+    const Digest256 recipient = st.col_digest(4);
+    Change ch;
+    ch.seq = seq;
+    ch.deleted = deleted;
+    if (deleted) {
+      ch.id = st.col_digest(2);
+      ch.recipient = recipient;
+    } else {
+      ch.record = record_from(st, 3, 4, 5, 6, 7);
+    }
+    const bool keep = (!wanted || wanted(recipient)) &&
+                      (deleted || ch.record.type != RecordType::genesis) &&
+                      (deleted || ch.record.expires == 0 || ch.record.expires > now);
+    if (keep) {
+      const std::size_t size = deleted ? 96 : page_size(ch.record);
+      if (!c.changes.empty() && bytes + size > kMaxPageBytes) {
+        c.more = true;
+        return c;
+      }
+      bytes += size;
+      c.changes.push_back(std::move(ch));
+    }
+    c.next = seq;
+  }
+  c.more = rows == kBatch;
+  return c;
+}
+
+void Store::apply_delete(const Digest256& id, const Digest256& recipient, std::uint64_t now) {
+  Stmt t(db_, "SELECT 1 FROM tombs WHERE id = ?1;");
+  t.blob(1, span(id));
+  if (t.row()) {
+    return;
+  }
+  exec(db_, "BEGIN IMMEDIATE;");
+  delete_record(id, recipient, now);
+  exec(db_, "COMMIT;");
+}
+
+std::uint64_t Store::cursor(const Ed25519PublicKey& peer) const {
+  Stmt st(db_, "SELECT seq FROM cursors WHERE peer = ?1;");
+  st.blob(1, ByteSpan(peer.data(), peer.size()));
+  return st.row() ? st.col_u64(0) : 0;
+}
+
+void Store::set_cursor(const Ed25519PublicKey& peer, std::uint64_t seq) {
+  Stmt st(db_, "INSERT OR REPLACE INTO cursors(peer, seq) VALUES(?1, ?2);");
+  st.blob(1, ByteSpan(peer.data(), peer.size()));
+  st.i64(2, seq);
+  (void)st.done();
+}
+
+std::uint64_t Store::usage(const Digest256& recipient) const {
+  Stmt st(db_,
+          "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM records "
+          "WHERE recipient = ?1 AND type IN (1, 3);");
+  st.blob(1, span(recipient));
+  return st.row() ? st.col_u64(0) : 0;
+}
+
+std::size_t Store::size() const {
+  Stmt st(db_, "SELECT COUNT(*) FROM records;");
+  return st.row() ? static_cast<std::size_t>(st.col_u64(0)) : 0;
+}
+
+}  // namespace tier::keeper

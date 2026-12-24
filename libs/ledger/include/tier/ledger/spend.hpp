@@ -35,16 +35,27 @@ struct InputProof {
   Certificate cert;
 };
 
+// The authorization of one module instance (MDA) for a transfer: an opaque
+// blob its module's authority checks (for the multisig: the config epoch, the
+// signed intent and the members' signatures). Outside tx_hash, like witnesses.
+struct ModuleAuth {
+  Digest256 module_id{};
+  std::vector<tier::crypto::Byte> auth;
+};
+
 // A transaction as transmitted for submission.
 struct Transfer {
   TransferBody body;
   std::vector<Signature> witnesses;      // one per input, owner sig over tx_hash
   std::vector<InputProof> input_proofs;  // one per transaction-kind input, in order
+  // One per module instance whose coins or markers the transfer spends.
+  std::vector<ModuleAuth> module_auths;
 };
 
 // [body_len:u32][body][witness:64] x inputs
 //   then per transaction-kind input: [parent_len:u32][parent][cert_len:u32][cert]
-// Counts are derived from the body, not stored. The wrapper is not hashed.
+//   then [module_auth_count:1] x ( [module_id:32][auth_len:u32][auth] )
+// Witness and proof counts are derived from the body. The wrapper is not hashed.
 [[nodiscard]] std::vector<tier::crypto::Byte> encode_transfer(const Transfer& t);
 [[nodiscard]] std::optional<Transfer> decode_transfer(tier::crypto::ByteSpan input);
 
@@ -75,12 +86,13 @@ class GenesisCoins {
       std::uint16_t genesis_index) const = 0;
 };
 
-// Authority oracle for kind=module (MDA-owned) input coins. A module coin has no
-// key, so its spend is authorized not by a signature but by the shard that runs
-// the module having decided, under consensus, to move the funds. The node wires
-// this to the owning shard's committed module state (for the multisig module,
-// its authorize-spend set keyed by the instance's MDA). Pure; no store. A null
-// authority (the default) means no module coin can be spent.
+// Authority oracle for module instances (MDA owners). A module coin has no key;
+// a transfer that spends module coins or markers carries one ModuleAuth per
+// module instance, and the module decides from it, the body and the tx_hash
+// whether the instance authorizes the transfer (for the multisig: enough
+// members' signatures under its current config, which the node reads from the
+// module shard). Pure; no store. A null authority (the default) means no
+// module coin can be spent.
 class ModuleAuthority {
  public:
   ModuleAuthority() = default;
@@ -89,10 +101,13 @@ class ModuleAuthority {
   ModuleAuthority(ModuleAuthority&&) = delete;
   ModuleAuthority& operator=(ModuleAuthority&&) = delete;
   virtual ~ModuleAuthority() = default;
-  // Does the module instance owning `module_owner` (its MDA) authorize spending
-  // in the transaction identified by `tx_hash`?
-  [[nodiscard]] virtual bool authorizes(const Owner& module_owner,
-                                        const Digest256& tx_hash) const = 0;
+  // Does module instance `module_id` (its MDA) authorize `body` (whose hash is
+  // `tx_hash`) with authorization `auth`? Called once per instance the transfer
+  // spends from.
+  [[nodiscard]] virtual bool authorizes(const Digest256& module_id,
+                                        const TransferBody& body,
+                                        const Digest256& tx_hash,
+                                        tier::crypto::ByteSpan auth) const = 0;
 };
 
 struct ValidateResult {

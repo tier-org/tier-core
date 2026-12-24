@@ -79,6 +79,10 @@ class GatewayServer {
       const gateway::Pubkey& mda, std::vector<Byte> query, ModuleStateDone)>;
   using DelegateFn = std::function<bool(const gateway::Pubkey&,
                                         std::span<const Byte> credential)>;
+  // A keeper request (gateway::KeeperRequest), answered asynchronously with the
+  // reply to send back (its tag set by the server).
+  using KeeperDone = std::function<void(gateway::KeeperReply)>;
+  using KeeperFn = std::function<void(const gateway::KeeperRequest&, KeeperDone)>;
 
   // Binds the client socket and opens the mailbox. Throws std::runtime_error if
   // either fails, so the daemon can decide to run without the gateway.
@@ -114,6 +118,7 @@ class GatewayServer {
   void set_node_id(const gateway::Pubkey& node_id) { node_id_ = node_id; }
   void on_delegate(DelegateFn fn) { delegate_ = std::move(fn); }
   void on_module_query(ModuleQueryFn fn) { module_query_ = std::move(fn); }
+  void on_keeper(KeeperFn fn) { keeper_ = std::move(fn); }
 
   // Stored delegations, for re-enrolling the clients after a restart.
   [[nodiscard]] std::vector<MailboxStore::Delegation> delegations() const {
@@ -160,6 +165,7 @@ class GatewayServer {
   LookupFn lookup_;
   DelegateFn delegate_;
   ModuleQueryFn module_query_;
+  KeeperFn keeper_;
   std::optional<gateway::Pubkey> node_id_;
   std::map<ConnId, Session> sessions_;
   // Authed pubkey -> its live connections. One identity may have several at

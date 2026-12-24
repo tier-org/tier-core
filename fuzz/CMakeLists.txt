@@ -89,12 +89,19 @@ target_link_libraries(fuzz_shard_sync PRIVATE tier::consensus tier::codec tier::
 target_compile_options(fuzz_shard_sync PRIVATE -fsanitize=fuzzer)
 target_link_options(fuzz_shard_sync PRIVATE -fsanitize=fuzzer)
 
-# The multisig module's request/state decoders (client- and consensus-supplied
-# bytes folded by apply()), plus its output-payload and state helpers.
+# The multisig registry's requests and records (folded by apply()), its
+# queries, the spend authorization every validator decodes (verify_spend), and
+# the members' coordination parcels.
 add_executable(fuzz_multisig fuzz_multisig.cpp)
 target_link_libraries(fuzz_multisig PRIVATE tier::module_multisig tier::state tier::codec tier::crypto tier::options)
 target_compile_options(fuzz_multisig PRIVATE -fsanitize=fuzzer)
 target_link_options(fuzz_multisig PRIVATE -fsanitize=fuzzer)
+
+# Keeper records, signed access, peer frames, pages and sync changes.
+add_executable(fuzz_keeper fuzz_keeper.cpp)
+target_link_libraries(fuzz_keeper PRIVATE tier::keeper tier::codec tier::crypto tier::options)
+target_compile_options(fuzz_keeper PRIVATE -fsanitize=fuzzer)
+target_link_options(fuzz_keeper PRIVATE -fsanitize=fuzzer)
 
 # The one list of fuzz targets: every target above. `fuzz_all` builds them and
 # fuzz_targets.txt names them for the runner (test/ci/fuzz-targets.sh), so a

@@ -332,6 +332,12 @@ Node::Node(tier::crypto::NodeIdentity identity, tier::core::RoleSet roles,
       handle_shard_message(from, payload);
       return;
     }
+    if (ctype == tier::core::ControlType::keeper_message) {
+      if (on_keeper_message_) {
+        on_keeper_message_(from, payload);
+      }
+      return;
+    }
     if (fd_.handle(std::chrono::steady_clock::now(), from, payload)) {
       return;  // consumed as a SWIM probe message
     }
@@ -2255,6 +2261,13 @@ void Node::on_shard_message(
                        std::span<const tier::crypto::Byte>)>
         cb) {
   on_shard_message_ = std::move(cb);
+}
+
+void Node::on_keeper_message(
+    std::function<void(const tier::core::PeerId&,
+                       std::span<const tier::crypto::Byte>)>
+        cb) {
+  on_keeper_message_ = std::move(cb);
 }
 
 std::optional<std::string> Node::select_dial_candidate(

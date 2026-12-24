@@ -156,6 +156,32 @@ void test_each_message() {
           "ModuleState round-trips");
   }
   {
+    KeeperRequest r;
+    r.tag = 0x01020304;
+    r.op = kKeeperGet;
+    r.replica = 3;
+    r.body = {1, 2, 3};
+    const auto* g = round_trip<KeeperRequest>(r);
+    check(g && g->tag == r.tag && g->op == r.op && g->replica == 3 && g->body == r.body,
+          "KeeperRequest round-trips");
+    r.op = 9;
+    const auto bad = encode(r);
+    check(!decode(ByteSpan(bad.data(), bad.size())), "KeeperRequest with an unknown op refused");
+  }
+  {
+    KeeperReply r;
+    r.tag = 7;
+    r.op = kKeeperPut;
+    r.ok = true;
+    r.replica = 1;
+    r.replicas = 5;
+    r.data = {'o', 'k'};
+    const auto* g = round_trip<KeeperReply>(r);
+    check(g && g->tag == 7 && g->op == kKeeperPut && g->ok && g->replica == 1 &&
+              g->replicas == 5 && g->data == r.data,
+          "KeeperReply round-trips");
+  }
+  {
     // Empty variable fields are valid.
     SendSealed s;
     s.recipient = pk(0x01);

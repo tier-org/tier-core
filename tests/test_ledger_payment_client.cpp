@@ -269,13 +269,15 @@ void test_scan_owned_outputs() {
         "stranger owns no outputs");
 }
 
-// A ModuleAuthority that authorizes exactly one (owner, tx_hash) pair.
+// A ModuleAuthority that authorizes exactly one (module, tx_hash) pair.
 class StubAuthority final : public tier::ledger::ModuleAuthority {
  public:
   StubAuthority(Owner owner, Digest256 tx) : owner_(owner), tx_(tx) {}
-  [[nodiscard]] bool authorizes(const Owner& owner,
-                                const Digest256& tx_hash) const override {
-    return owner.kind == owner_.kind && owner.id == owner_.id && tx_hash == tx_;
+  [[nodiscard]] bool authorizes(const Digest256& module_id,
+                                const tier::codec::TransferBody& /*body*/,
+                                const Digest256& tx_hash,
+                                tier::crypto::ByteSpan auth) const override {
+    return module_id == owner_.id && tx_hash == tx_ && auth.size() == 1 && auth[0] == 0x01;
   }
 
  private:
@@ -314,24 +316,40 @@ void test_module_spend() {
   versions.push_back(cv);
   tier::ledger::VectorCommitteeSet committees(std::move(versions));
   tier::ledger::VectorGenesisCoins genesis(std::vector<Output>{coin});
+  // The module's authorization travels outside the hashed body.
+  auto authed = *t;
+  authed.module_auths.push_back(tier::ledger::ModuleAuth{mda.id, {0x01}});
 
   // With no module authority, a module coin cannot be spent.
-  check(!tier::ledger::validate_transfer(*t, committees, genesis, 0,
+  check(!tier::ledger::validate_transfer(authed, committees, genesis, 0,
                                          cv.network_id, nullptr)
              .ok,
         "module spend rejected without authority");
   // An authority that attests the wrong tx_hash does not authorize it.
   StubAuthority wrong(mda, filled(0x00));
-  check(!tier::ledger::validate_transfer(*t, committees, genesis, 0,
+  check(!tier::ledger::validate_transfer(authed, committees, genesis, 0,
                                          cv.network_id, &wrong)
              .ok,
         "module spend rejected under wrong tx_hash");
-  // The owning shard attests this tx_hash: the spend validates.
+  // The module attests this tx_hash: the spend validates.
   StubAuthority right(mda, tx);
-  check(tier::ledger::validate_transfer(*t, committees, genesis, 0,
+  check(tier::ledger::validate_transfer(authed, committees, genesis, 0,
                                         cv.network_id, &right)
             .ok,
         "module spend validates with authority");
+  // Without its authorization entry (or with one for another module) it does not.
+  check(!tier::ledger::validate_transfer(*t, committees, genesis, 0, cv.network_id, &right).ok,
+        "module spend rejected without its authorization");
+  auto other = *t;
+  other.module_auths.push_back(tier::ledger::ModuleAuth{filled(0xcd), {0x01}});
+  check(!tier::ledger::validate_transfer(other, committees, genesis, 0, cv.network_id, &right).ok,
+        "module spend rejected with another module's authorization");
+  // The authorization survives the wire.
+  const auto wire = tier::ledger::encode_transfer(authed);
+  const auto back = tier::ledger::decode_transfer(tier::crypto::ByteSpan(wire.data(), wire.size()));
+  check(back && back->module_auths.size() == 1 && back->module_auths[0].module_id == mda.id &&
+            back->module_auths[0].auth == std::vector<tier::crypto::Byte>{0x01},
+        "module authorization round-trips");
 
   // Conservation is still enforced: amount + fee must fit the coin.
   check(!tier::ledger::build_genesis_module_spend(cv, 0, coin, owner_of(bob),
@@ -448,10 +466,12 @@ void test_multi_input() {
     tier::ledger::VectorCommitteeSet committees(std::move(versions));
     tier::ledger::VectorGenesisCoins genesis(mgen);
     StubAuthority right(mda, tier::ledger::transfer_hash(*mt));
-    check(tier::ledger::validate_transfer(*mt, committees, genesis, 0,
+    auto authed = *mt;
+    authed.module_auths.push_back(tier::ledger::ModuleAuth{mda.id, {0x01}});
+    check(tier::ledger::validate_transfer(authed, committees, genesis, 0,
                                           cv.network_id, &right)
               .ok,
-          "two-input module spend validates with authority");
+          "two-input module spend validates with one authorization");
   }
   check(!tier::ledger::build_spend(cv, nullptr, {m0, g0}, owner_of(bob), 10, 0)
              .has_value(),

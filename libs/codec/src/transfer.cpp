@@ -30,6 +30,10 @@ void encode_input_ref(Encoder& e, const InputRef& in) {
       e.fixed(in.parent_tx_hash);
       e.u16(in.output_index);
       break;
+    case InputSource::marker:
+      e.fixed(in.module_id);
+      e.fixed(in.marker);
+      break;
   }
 }
 
@@ -47,6 +51,11 @@ InputRef decode_input_ref(Decoder& d) {
       in.source = InputSource::transaction;
       in.parent_tx_hash = d.fixed<tier::crypto::kDigest256Size>();
       in.output_index = d.u16();
+      break;
+    case static_cast<std::uint8_t>(InputSource::marker):
+      in.source = InputSource::marker;
+      in.module_id = d.fixed<tier::crypto::kDigest256Size>();
+      in.marker = d.fixed<tier::crypto::kDigest256Size>();
       break;
     default:
       throw CodecError("transfer: unknown input source tag");

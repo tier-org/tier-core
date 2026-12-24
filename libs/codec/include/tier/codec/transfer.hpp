@@ -30,6 +30,7 @@ inline constexpr std::size_t kMaxTransferOutputs = 16;
 enum class InputSource : std::uint8_t {
   genesis = 0,      // created at genesis; referenced by genesis_index
   transaction = 1,  // created by a transaction; referenced by parent_tx_hash + output_index
+  marker = 2,       // a module's zero-value one-time marker (compute_marker_coin_id)
 };
 
 struct InputRef {
@@ -39,6 +40,8 @@ struct InputRef {
   std::uint16_t genesis_index = 0;              // when source == genesis
   tier::crypto::Digest256 parent_tx_hash{};     // when source == transaction
   std::uint16_t output_index = 0;               // when source == transaction
+  tier::crypto::Digest256 module_id{};          // when source == marker: the module's MDA
+  tier::crypto::Digest256 marker{};             // when source == marker
 };
 
 struct Output {
@@ -58,7 +61,8 @@ struct TransferBody {
 
 // [format:1=1][network_id:32][committee_hash:32]
 //   [input_count:1] inputs x ( [coin_id:32][owner_pub:32][src:1]
-//       src==0: [genesis_index:2]   src==1: [parent_tx_hash:32][output_index:2] )
+//       src==0: [genesis_index:2]   src==1: [parent_tx_hash:32][output_index:2]
+//       src==2: [module_id:32][marker:32] )
 //   [output_count:1] outputs x ( [owner.kind:1][owner.id:32][asset_id:4][amount:8] )
 //   [fee:8][memo_hash:32]
 // encode throws CodecError on an invalid body (empty/oversize input or output
