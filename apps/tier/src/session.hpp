@@ -65,12 +65,16 @@ class Session {
   enum class SendStatus : std::uint8_t {
     sent,               // handed to tierd (queued or forwarded)
     unknown_recipient,  // no verifiable enc keys for the peer
-    no_route,           // tierd could not forward it
+    no_route,           // tierd could not forward it, nor could keepers keep it
+    kept,               // no route now: left with the recipient's keepers
     failed,             // connection lost or the frame did not fit
   };
 
   // Seal `frame` to `peer` under `suite` and hand it to tierd. Waits until tierd
-  // has processed it, so a routing refusal is reported as no_route.
+  // has processed it. When tierd has no route (the recipient is offline), the
+  // sealed message is left with the recipient's keepers (a message record,
+  // kept up to kMaxTtl) and the result is kept; the recipient takes it with
+  // fetch_kept(). no_route only when the keepers did not take it either.
   SendStatus send(const Ed25519PublicKey& peer, tier::msg::Suite suite,
                   const tier::app::AppFrame& frame);
 
@@ -82,6 +86,8 @@ class Session {
     Ed25519PublicKey sender{};
     tier::msg::Suite suite{};
     tier::app::AppFrame frame;
+    // Set when it came from keepers (fetch_kept): ack it with ack_kept.
+    std::optional<tier::crypto::Digest256> kept_id;
   };
 
   // The next delivered message that opens, waiting up to `timeout_ms`. Blobs
@@ -144,6 +150,21 @@ class Session {
   std::optional<KeeperOutcome> keeper_ack(const tier::crypto::Digest256& recipient,
                                           const std::vector<tier::crypto::Digest256>& ids,
                                           int timeout_ms = 15000);
+
+  // Messages left for us with keepers while we were offline: the message
+  // records among `records` (from keeper_fetch of our own owner id) that open.
+  // Ones that do not open (corrupt, forged sender) are added to `unopened` so
+  // the caller can delete them too.
+  [[nodiscard]] std::vector<Incoming> open_kept(
+      const std::vector<std::vector<std::uint8_t>>& records,
+      std::vector<tier::crypto::Digest256>* unopened = nullptr) const;
+  // keeper_fetch of our own records, then open_kept. nullopt with `err`.
+  std::optional<std::vector<Incoming>> fetch_kept(
+      std::string& err, std::vector<tier::crypto::Digest256>* unopened = nullptr);
+  // Delete taken messages (by kept_id) from the keepers.
+  bool ack_kept(const std::vector<tier::crypto::Digest256>& ids);
+  // Our owner id (sha256 of our key): the recipient of our keeper records.
+  [[nodiscard]] tier::crypto::Digest256 owner_id() const;
 
   [[nodiscard]] bool connected() const noexcept { return !client_.closed(); }
   [[nodiscard]] std::size_t dropped() const noexcept { return dropped_; }

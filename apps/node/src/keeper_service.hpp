@@ -66,6 +66,12 @@ class KeeperService {
   // A client request from the gateway.
   void request(const gateway::KeeperRequest& req, Done done);
 
+  // A client's sealed message this node could not carry to the recipient's
+  // home node (net::Node::on_client_blob_undelivered): left with the
+  // recipient's keepers as a message record, kept up to kMaxTtl, so the
+  // recipient takes it when it is back (Session::fetch_kept).
+  void keep_message(const core::PeerId& user, std::span<const Byte> blob);
+
   // A keeper_message frame from a peer.
   void on_message(const core::PeerId& from, std::span<const Byte> payload);
 

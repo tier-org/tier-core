@@ -7,8 +7,10 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "session.hpp"
 #include "tier/crypto/identity.hpp"
@@ -22,6 +24,10 @@ namespace tier::client {
 // thread queues (send, receipt, ack) between receives. The connection heals:
 // on a drop the worker reconnects on a backoff and re-subscribes, and tierd
 // redelivers whatever was not acked.
+//
+// Messages sent while we were offline wait with our keepers: the worker takes
+// them on every connect and once a minute, and deletes each from the keepers
+// once the UI has stored it (ack).
 //
 // Ids are identity public keys. Only text frames and delivery receipts are
 // taken; other frame types (a payment parcel sent to this key by mistake) are
@@ -54,6 +60,8 @@ class SessionTransport final : public tier::messenger::Transport {
   using Task = std::function<void(Session*)>;
   void post(Task t);
   void run();
+  // Queue the messages kept for us with keepers (worker only).
+  void take_kept(Session& session);
   void wake() {
     if (wake_) {
       wake_();
@@ -75,6 +83,11 @@ class SessionTransport final : public tier::messenger::Transport {
 
   // Worker-only: mailbox ids of delivered-but-not-yet-stored messages.
   std::map<std::uint64_t, gateway::MsgId> unacked_;
+  // Worker-only: keeper record ids of kept messages handed to the UI but not
+  // yet acked, and every kept id already handed over (not handed twice).
+  std::map<std::uint64_t, tier::crypto::Digest256> kept_unacked_;
+  std::set<tier::crypto::Digest256> kept_seen_;
+  std::vector<tier::crypto::Digest256> kept_to_ack_;  // acks that did not go through yet
   std::uint64_t next_token_ = 1;
 };
 

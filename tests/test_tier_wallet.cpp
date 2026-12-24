@@ -453,6 +453,25 @@ void run_multisig(const fs::path& dir) {
   check(part.has_value(), "part 1 planned");
   if (part) {
     check(valid(part->transfer), "part 1 passes the ledger against its anchor");
+    // Another member's wallet learns the executed part from the keepers' part
+    // record (a proposal record holding the bare commit), with or without
+    // change: once it holds the proposal, part 1 shows as done.
+    const auto part_parcel = certify(c, part->transfer);
+    const auto part_msg = tier::ledger::decode_transfer_commit(
+        tier::crypto::ByteSpan(part_parcel.data(), part_parcel.size()));
+    if (part_msg) {
+      (void)tier::client::store_coordination(*w2, proposal);
+      const auto bare_part = tier::client::encode_bare_commit(part->transfer.body, part_msg->cert);
+      const auto in2 = tier::client::ingest_multisig_records(
+          *w2, mod.mda, {keeper_record(tier::keeper::RecordType::proposal, mod.mda, bare_part)});
+      bool stored = in2.parcels.size() == 1;
+      for (const auto& parcel : in2.parcels) {
+        stored = stored && tier::client::store_coordination(*w2, parcel);
+      }
+      const auto done = w2->store.ms_items(mda_hex, "D", subject_hex);
+      check(stored && done.size() == 1 && done[0].key == "0000000001",
+            "a keepers' part record marks the part done in another wallet");
+    }
     locks.clear();
     check(!valid(part->transfer), "part 1 refused while the slot is not bound to the anchor");
   }

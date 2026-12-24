@@ -13,6 +13,8 @@ namespace tier::client {
 namespace {
 
 constexpr int kRecvSliceMs = 200;  // max latency for a queued request
+// How often to ask the keepers for messages kept while we were offline.
+constexpr auto kKeptPoll = std::chrono::seconds(60);
 constexpr auto kSendWait = std::chrono::seconds(15);
 
 std::optional<tier::msg::Suite> to_suite(std::uint8_t s) {
@@ -88,6 +90,13 @@ void SessionTransport::ack(const tier::messenger::InboundEvent& ev) {
     return;
   }
   post([this, token](Session* s) {
+    if (const auto k = kept_unacked_.find(token); k != kept_unacked_.end()) {
+      if (s == nullptr || !s->ack_kept({k->second})) {
+        kept_to_ack_.push_back(k->second);  // deleted at the next keeper poll
+      }
+      kept_unacked_.erase(k);
+      return;
+    }
     const auto it = unacked_.find(token);
     if (it == unacked_.end()) {
       return;
@@ -131,6 +140,10 @@ tier::messenger::Transport::SendResult SessionTransport::send_text(
       case Session::SendStatus::unknown_recipient:
         res.detail = "recipient unknown to tierd - it must connect once first";
         break;
+      case Session::SendStatus::kept:
+        res.outcome = SendOutcome::accepted;
+        res.detail = "recipient offline: left with keepers";
+        break;
       case Session::SendStatus::no_route:
         res.detail = "tierd has no route to the recipient";
         break;
@@ -167,6 +180,49 @@ void SessionTransport::send_receipt(const tier::core::PeerId& to,
   });
 }
 
+void SessionTransport::take_kept(Session& session) {
+  std::string err;
+  std::vector<tier::crypto::Digest256> drop;
+  drop.swap(kept_to_ack_);
+  const auto kept = session.fetch_kept(err, &drop);
+  if (!kept) {
+    kept_to_ack_ = std::move(drop);
+    return;
+  }
+  for (const auto& in : *kept) {
+    if (!in.kept_id || !kept_seen_.insert(*in.kept_id).second) {
+      continue;
+    }
+    tier::messenger::InboundEvent ev;
+    if (in.frame.type == tier::app::AppType::text) {
+      ev.kind = tier::messenger::InboundEvent::Kind::message;
+      ev.sender = in.sender;
+      ev.type = static_cast<std::uint16_t>(in.frame.type);
+      ev.suite = static_cast<std::uint8_t>(in.suite);
+      ev.msg_id = in.frame.msg_id;
+      ev.payload = in.frame.payload;
+      ev.token = next_token_++;
+      kept_unacked_[ev.token] = *in.kept_id;
+    } else if (in.frame.type == tier::app::AppType::delivery_receipt &&
+               in.frame.payload.size() == ev.msg_id.size()) {
+      ev.kind = tier::messenger::InboundEvent::Kind::receipt;
+      std::copy(in.frame.payload.begin(), in.frame.payload.end(), ev.msg_id.begin());
+      drop.push_back(*in.kept_id);
+    } else {
+      kept_seen_.erase(*in.kept_id);  // not ours (a payment parcel): left there
+      continue;
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      events_.push_back(std::move(ev));
+    }
+    wake();
+  }
+  if (!session.ack_kept(drop)) {
+    kept_to_ack_ = std::move(drop);
+  }
+}
+
 void SessionTransport::run() {
   using namespace std::chrono_literals;
   constexpr auto kMinBackoff = 250ms;
@@ -175,6 +231,7 @@ void SessionTransport::run() {
   // unique_ptr, not optional: the reconnect loop is too long for clang-tidy's
   // optional-access analysis to follow.
   std::unique_ptr<Session> session;
+  auto next_kept = std::chrono::steady_clock::time_point{};
 
   const auto run_tasks = [&] {
     std::deque<Task> batch;
@@ -196,6 +253,7 @@ void SessionTransport::run() {
         }
         connected_ = true;
         backoff = kMinBackoff;
+        next_kept = std::chrono::steady_clock::time_point{};  // ask the keepers now
         wake();
       } catch (const std::exception&) {
         session.reset();
@@ -212,6 +270,10 @@ void SessionTransport::run() {
     }
 
     run_tasks();
+    if (std::chrono::steady_clock::now() >= next_kept) {
+      take_kept(*session);
+      next_kept = std::chrono::steady_clock::now() + kKeptPoll;
+    }
     auto next = session->next(kRecvSliceMs);
     if (!next) {
       if (!session->connected()) {

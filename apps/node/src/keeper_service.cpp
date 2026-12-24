@@ -1,6 +1,7 @@
 #include "keeper_service.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <ctime>
 #include <utility>
 
@@ -87,6 +88,26 @@ std::vector<Ed25519PublicKey> KeeperService::keepers() const {
 bool KeeperService::is_keeper() const { return role_ != nullptr; }
 
 // ---- Client side ----
+
+void KeeperService::keep_message(const core::PeerId& user, std::span<const Byte> blob) {
+  if (blob.empty() || blob.size() > kp::kMaxRecordData) {
+    return;
+  }
+  kp::Record r;
+  r.type = kp::RecordType::message;
+  std::copy(user.begin(), user.end(), r.recipient.begin());
+  r.expires = unix_now() + kp::kMaxTtl;
+  r.data.assign(blob.begin(), blob.end());
+  gateway::KeeperRequest req;
+  req.op = gateway::kKeeperPut;
+  req.body = kp::encode_record(r);
+  request(req, [](const gateway::KeeperReply& reply) {
+    if (!reply.ok) {
+      std::fprintf(stderr, "keeper: an undelivered message was not kept: %s\n",
+                   std::string(reply.data.begin(), reply.data.end()).c_str());
+    }
+  });
+}
 
 void KeeperService::request(const gateway::KeeperRequest& req, Done done) {
   gateway::KeeperReply fail;
@@ -506,13 +527,23 @@ void KeeperService::on_committed(const tier::codec::TransferBody& body,
   }
   role_->store->spent(spent, now);
 
-  std::set<Digest256> mdas;
+  // Multisigs paid (their coins: a utxo record, gone once spent) and
+  // multisigs whose markers this spends (a part of a payout: a proposal record
+  // kept for kMaxTtl whatever happens to the coins, so a later executor sees
+  // every executed part - also one without change - and the anchor).
+  std::set<Digest256> paid;
   for (const auto& o : body.outputs) {
     if (o.owner.kind == tier::codec::kOwnerKindModule) {
-      mdas.insert(o.owner.id);
+      paid.insert(o.owner.id);
     }
   }
-  if (mdas.empty()) {
+  std::set<Digest256> parts;
+  for (const auto& in : body.inputs) {
+    if (in.source == tier::codec::InputSource::marker) {
+      parts.insert(in.module_id);
+    }
+  }
+  if (paid.empty() && parts.empty()) {
     return;
   }
   const auto set = keepers();
@@ -520,24 +551,37 @@ void KeeperService::on_committed(const tier::codec::TransferBody& body,
   if (!self) {
     return;
   }
+  const auto bare = kp::encode_bare_commit(body, cert);
+  if (bare.size() > kp::kMaxRecordData) {
+    return;
+  }
   const Digest256 tx = cert.tx_hash;
-  for (const auto& mda : mdas) {
+  for (const auto& mda : paid) {
     if (!contains(kp::responsible(set, mda), *self)) {
       continue;
     }
     kp::Record r;
     r.type = kp::RecordType::utxo;
     r.recipient = mda;
-    r.data = kp::encode_bare_commit(body, cert);
+    r.data = bare;
     std::vector<Digest256> coins;
     for (std::size_t i = 0; i < body.outputs.size(); ++i) {
       if (body.outputs[i].owner.id == mda) {
         coins.push_back(tier::codec::compute_coin_id(tx, static_cast<std::uint16_t>(i)));
       }
     }
-    if (r.data.size() <= kp::kMaxRecordData) {
-      (void)role_->store->put(r, coins, now);
+    (void)role_->store->put(r, coins, now);
+  }
+  for (const auto& mda : parts) {
+    if (!contains(kp::responsible(set, mda), *self)) {
+      continue;
     }
+    kp::Record r;
+    r.type = kp::RecordType::proposal;
+    r.recipient = mda;
+    r.expires = now + kp::kMaxTtl;
+    r.data = bare;
+    (void)role_->store->put(r, {}, now);
   }
 }
 

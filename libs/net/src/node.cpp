@@ -476,6 +476,7 @@ void Node::poll(int timeout_ms) {
   // are a communicator).
   register_user(now, unow);
   service_user_sends(now);
+  flush_undelivered();  // client blobs that timed out in either queue
   service_client_lookups(now);
   service_presence(now);
   user_directory_.prune(unow);
@@ -1134,10 +1135,23 @@ void Node::service_pending_sends(std::chrono::steady_clock::time_point now) {
       queue.clear();
     }
 
-    // Drop timed-out messages.
+    // Drop timed-out messages. A gateway client's blob
+    // ([kAppKindClient][user][src][blob]) goes to the undelivered hook first.
     queue.erase(std::remove_if(queue.begin(), queue.end(),
                                [&](const PendingSend& m) {
-                                 return now >= m.deadline;
+                                 if (now < m.deadline) {
+                                   return false;
+                                 }
+                                 constexpr std::size_t kHead = 1 + 2 * sizeof(tier::core::PeerId);
+                                 if (on_client_blob_undelivered_ && m.plaintext.size() > kHead &&
+                                     m.plaintext[0] == kAppKindClient) {
+                                   tier::core::PeerId user{};
+                                   std::copy_n(m.plaintext.begin() + 1, user.size(), user.begin());
+                                   undelivered_.emplace_back(
+                                       user, std::vector<tier::crypto::Byte>(
+                                                 m.plaintext.begin() + kHead, m.plaintext.end()));
+                                 }
+                                 return true;
                                }),
                 queue.end());
 
@@ -2067,7 +2081,16 @@ void Node::service_user_sends(std::chrono::steady_clock::time_point now) {
 
     queue.erase(std::remove_if(queue.begin(), queue.end(),
                                [&](const PendingUserSend& m) {
-                                 return now >= m.deadline;
+                                 if (now < m.deadline) {
+                                   return false;
+                                 }
+                                 // A client blob whose recipient was never
+                                 // found: the undelivered hook (keepers).
+                                 if (m.kind == PendingUserSend::Kind::client_blob &&
+                                     m.delivered.empty() && on_client_blob_undelivered_) {
+                                   undelivered_.emplace_back(user, m.plaintext);
+                                 }
+                                 return true;
                                }),
                 queue.end());
     if (queue.empty()) {
@@ -2261,6 +2284,23 @@ void Node::on_shard_message(
                        std::span<const tier::crypto::Byte>)>
         cb) {
   on_shard_message_ = std::move(cb);
+}
+
+void Node::flush_undelivered() {
+  // Called after the queues are walked: the hook may send (keepers), which
+  // must not touch a queue being iterated.
+  std::vector<std::pair<tier::core::PeerId, std::vector<tier::crypto::Byte>>> batch;
+  batch.swap(undelivered_);
+  for (const auto& [user, blob] : batch) {
+    if (on_client_blob_undelivered_) {
+      on_client_blob_undelivered_(user, std::span<const tier::crypto::Byte>(blob));
+    }
+  }
+}
+
+void Node::on_client_blob_undelivered(
+    std::function<void(const tier::core::PeerId&, std::span<const tier::crypto::Byte>)> cb) {
+  on_client_blob_undelivered_ = std::move(cb);
 }
 
 void Node::on_keeper_message(

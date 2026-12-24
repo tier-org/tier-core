@@ -17,6 +17,10 @@
 #      the old set is stale, two approvals no longer pass, three do.
 #   8. cancel: an empty payout in the same slot, once executed, makes the
 #      original impossible to pay.
+#   9. the background executor (`multisig run --once`) pays an approved payout
+#      it found with keepers, and skips the cancelled, stale and withdrawn ones.
+#  10. a message to bob while bob's node is down is left with keepers by the
+#      sender's node; bob takes it when he is back.
 #
 # Topology (docker-compose.multisig.yml): four validators (validator roles plus
 # keeper) and one client node, bob. Keys and genesis are the playground's
@@ -448,10 +452,71 @@ else
 fi
 
 echo
+echo "== 9. the background executor =="
+propose val3 "$bob_addr" 5 --keep >/dev/null || true
+bg="$proposal"
+receive_signers
+vote val4 approve "$bg" --keep >/dev/null 2>&1 || true
+vote val1 approve "$bg" --keep >/dev/null 2>&1 || true
+out="$(t val2 wallet multisig run signer "$ms" --once 2>&1 || true)"
+printf '%s\n' "$out" | tail -n 6
+if printf '%s\n' "$out" | grep -q "^payout $bg done (1 payment"; then
+  ok "run took the votes and paid the approved payout"
+else
+  bad "run did not pay the approved payout"
+fi
+if printf '%s\n' "$out" | grep -q "paying out $orig"; then
+  bad "run tried the cancelled payout"
+else
+  ok "run skipped the cancelled payout"
+fi
+want_bob=$((want_bob + 5))
+ms_want=$((ms_want - 5))
+if receive_until bob bob "$want_bob" && wait_ms_free "$ms_want"; then
+  ok "bob got 5, the multisig keeps $ms_want"
+else
+  bad "balances wrong after the background payout"
+fi
+
+echo
+echo "== 10. a message while the recipient's node is down =="
+t bob id import bobm /etc/tier/keys/bob.seed >/dev/null 2>&1 || true
+t val1 id import v1 /etc/tier/keys/signer.seed >/dev/null 2>&1 || true
+t bob msg recv bobm --wait 1 >/dev/null 2>&1 || true
+# While bob is up: tierd on val1 learns bob's keys (cached for 10 minutes).
+t val1 msg send v1 "$bob_addr" online-hello >/dev/null 2>&1 || true
+t bob msg recv bobm --wait 3 >/dev/null 2>&1 || true
+compose stop bob >/dev/null 2>&1
+out="$(t val1 msg send v1 "$bob_addr" offline-hello 2>&1 || true)"
+printf '%s\n' "$out"
+echo "  (waiting for the undelivered message to reach the keepers)"
+sleep 30
+compose start bob >/dev/null 2>&1
+start=$(date +%s)
+until [ "$(connected_count bob)" -ge 1 ] 2>/dev/null; do
+  [ "$(( $(date +%s) - start ))" -ge "$ready_timeout" ] && break
+  sleep 1
+done
+out=""
+deadline=$(( $(date +%s) + delivery_timeout ))
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  out="$(t bob msg recv bobm --wait 3 2>&1 || true)"
+  printf '%s\n' "$out" | grep -q "offline-hello" && break
+  sleep 2
+done
+printf '%s\n' "$out" | grep "offline-hello" || true
+if printf '%s\n' "$out" | grep "offline-hello" | grep -q "kept by keepers"; then
+  ok "bob took the message the keepers kept while his node was down"
+else
+  bad "the message sent while bob was down did not arrive through keepers"
+fi
+
+echo
 if [ "$failures" -eq 0 ]; then
   echo "multisig e2e OK: executor lease, keepers' coins, deposits, a 1000-payment"
-  echo "payout through keepers, withdraw, handover, a signer change and a cancel"
-  echo "all held through the live committee, registry and keepers"
+  echo "payout through keepers, withdraw, handover, a signer change, a cancel, the"
+  echo "background executor and an offline message all held through the live"
+  echo "committee, registry and keepers"
   exit 0
 fi
 echo "multisig e2e FAILED: $failures check(s) failed"

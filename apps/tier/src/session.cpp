@@ -194,7 +194,70 @@ Session::SendStatus Session::send(const Ed25519PublicKey& peer,
   if (!client_.send(ss) || !sync()) {
     return SendStatus::failed;
   }
-  return last_error_ ? SendStatus::no_route : SendStatus::sent;
+  if (!last_error_) {
+    return SendStatus::sent;
+  }
+  // No route now (the recipient is offline): leave it with its keepers.
+  if (ss.sealed.size() > tier::keeper::kMaxRecordData) {
+    return SendStatus::no_route;
+  }
+  tier::keeper::Record r;
+  r.type = tier::keeper::RecordType::message;
+  const auto to = tier::crypto::sha256(tier::crypto::ByteSpan(peer.data(), peer.size()));
+  r.recipient = to;
+  r.expires = static_cast<std::uint64_t>(std::time(nullptr)) + tier::keeper::kMaxTtl;
+  r.payer = owner_id();
+  r.data = std::move(ss.sealed);
+  const auto kept = keeper_put(tier::keeper::encode_record(r));
+  return kept && kept->ok ? SendStatus::kept : SendStatus::no_route;
+}
+
+tier::crypto::Digest256 Session::owner_id() const {
+  const auto& k = self_.public_key();
+  return tier::crypto::sha256(tier::crypto::ByteSpan(k.data(), k.size()));
+}
+
+std::vector<Session::Incoming> Session::open_kept(
+    const std::vector<std::vector<std::uint8_t>>& records,
+    std::vector<tier::crypto::Digest256>* unopened) const {
+  std::vector<Incoming> out;
+  const auto self = owner_id();
+  for (const auto& bytes : records) {
+    auto r = tier::keeper::decode_record(tier::crypto::ByteSpan(bytes.data(), bytes.size()));
+    if (!r || r->type != tier::keeper::RecordType::message || r->recipient != self) {
+      continue;
+    }
+    const auto id = tier::keeper::record_id(*r);
+    gateway::Deliver d;
+    d.sealed = std::move(r->data);
+    auto in = open_delivery(d);
+    if (!in) {
+      if (unopened != nullptr) {
+        unopened->push_back(id);
+      }
+      continue;
+    }
+    in->kept_id = id;
+    out.push_back(std::move(*in));
+  }
+  return out;
+}
+
+std::optional<std::vector<Session::Incoming>> Session::fetch_kept(
+    std::string& err, std::vector<tier::crypto::Digest256>* unopened) {
+  const auto records = keeper_fetch(owner_id(), err);
+  if (!records) {
+    return std::nullopt;
+  }
+  return open_kept(*records, unopened);
+}
+
+bool Session::ack_kept(const std::vector<tier::crypto::Digest256>& ids) {
+  if (ids.empty()) {
+    return true;
+  }
+  const auto r = keeper_ack(owner_id(), ids);
+  return r && r->ok;
 }
 
 bool Session::subscribe() { return client_.send(gateway::Subscribe{}); }
@@ -425,7 +488,8 @@ bool Session::send_receipt(const Incoming& in) {
   r.flags = 0;
   r.msg_id = new_msg_id();
   r.payload.assign(in.frame.msg_id.begin(), in.frame.msg_id.end());
-  return send(in.sender, in.suite, r) == SendStatus::sent;
+  const auto st = send(in.sender, in.suite, r);
+  return st == SendStatus::sent || st == SendStatus::kept;
 }
 
 std::string to_hex(tier::crypto::ByteSpan bytes) {

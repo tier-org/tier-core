@@ -104,6 +104,18 @@ Other commands: `reject`, `withdraw` (the creator takes back a proposal),
 never be paid), `consolidate` (the executor merges small coins),
 `executor release|assign`.
 
+A signer can stay on instead: `run` takes in parcels every 10 s (`--every`),
+applies signer set and executor changes once approved, and on the executor
+pays out every approved payout as soon as it is approved:
+
+```sh
+tier wallet multisig run signer foundation
+```
+
+A message or parcel sent to someone offline is left with their keepers;
+`tier msg recv`, `tier wallet receive` and the messenger take it when they
+are back.
+
 ## 3a. Pay into the fund
 
 Anyone can pay to the multisig address; the keepers keep the coin by

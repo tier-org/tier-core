@@ -251,6 +251,15 @@ class Node {
                          std::span<const tier::crypto::Byte> payload)>
           cb);
 
+  // A gateway client's sealed blob (forward_client_sealed) that never reached
+  // the recipient's home node before its deadline: the recipient user id and
+  // the blob, so the node can leave it with the recipient's keepers instead of
+  // dropping it.
+  void on_client_blob_undelivered(
+      std::function<void(const tier::core::PeerId& user,
+                         std::span<const tier::crypto::Byte> blob)>
+          cb);
+
   // Send pre-encoded control-plane bytes to a connected peer (the client uses
   // this to push a transfer_submit or transfer_commit; the bytes are opaque to
   // libs/net). Returns false if there is no live connection to `peer` - the
@@ -782,6 +791,11 @@ class Node {
       on_shard_message_;
   std::function<void(const tier::core::PeerId&, std::span<const tier::crypto::Byte>)>
       on_keeper_message_;
+  std::function<void(const tier::core::PeerId&, std::span<const tier::crypto::Byte>)>
+      on_client_blob_undelivered_;
+  // Client blobs that timed out, handed to the hook after the queue walk.
+  std::vector<std::pair<tier::core::PeerId, std::vector<tier::crypto::Byte>>> undelivered_;
+  void flush_undelivered();
   // Per reporting peer, the set of addresses it has observed us at
   // (observed_addr). A peer that has connected to us over both IPv4 and IPv6
   // reports each, so this accumulates rather than overwrites.

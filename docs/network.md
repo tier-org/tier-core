@@ -18,8 +18,9 @@ Communicators are not message mailboxes: both sender and recipient must be
 online.
 
 A **keeper** stores data for others on demand: the coins of a multisig
-(certified transfers paying it), parcels its signers leave, and other records
-a client asks to keep. Only a validator of the committee can be a keeper (the
+(certified transfers paying it), the payout parts it executed, parcels its
+signers leave, messages for a recipient that was offline when they were sent,
+and other records a client asks to keep. Only a validator of the committee can be a keeper (the
 role is opt-in: add `keeper` to `roles`). Each record is kept by the 7 keepers
 ranked highest for its recipient (rendezvous hashing over the keeper set), and
 keepers sync with each other. Records are signed objects, so a keeper can lose

@@ -1509,6 +1509,15 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
           keeper_service->on_committed(body, cert);
         }
       };
+      // A client's message this node could not carry to the recipient's home
+      // node goes to the recipient's keepers instead of being dropped.
+      node.on_client_blob_undelivered(
+          [&keeper_service](const tier::core::PeerId& user,
+                            std::span<const std::uint8_t> blob) {
+            if (keeper_service) {
+              keeper_service->keep_message(user, blob);
+            }
+          });
       transfer_proxy.emplace(node, std::move(*committee), payments.local_vote,
                              payments.local_commit);
       node.on_transfer_vote(

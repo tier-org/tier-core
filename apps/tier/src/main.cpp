@@ -121,6 +121,10 @@ int usage() {
       "                             executed, the original can never be paid\n"
       "  wallet multisig execute <signer> <multisig> <id> [--keep]\n"
       "                             executor: pay out an approved payout (resumes)\n"
+      "  wallet multisig run <signer> <multisig> [--every <seconds>] [--once] [--keep]\n"
+      "                             stay on: take in parcels, apply signer set /\n"
+      "                             executor changes at the threshold, and as the\n"
+      "                             executor pay out approved payouts (default 10 s)\n"
       "  wallet multisig consolidate <signer> <multisig> [--asset <n>]\n"
       "                             executor: merge up to 16 small coins into one\n"
       "  wallet multisig set-config <signer> <multisig> --threshold <n>\n"
@@ -407,8 +411,13 @@ int cmd_msg_send(const Keyring& ring, const std::vector<std::string>& args) {
                  "this network through a reachable node yet)\n",
                  stderr);
       return 1;
+    case Session::SendStatus::kept:
+      std::printf("kept %s for %s with keepers (offline now; it takes it on its next receive)\n",
+                  tier::client::to_hex(frame.msg_id).c_str(), addr(*peer).c_str());
+      return 0;
     case Session::SendStatus::no_route:
-      std::fputs("tier: tierd has no route to the recipient\n", stderr);
+      std::fputs("tier: tierd has no route to the recipient, and keepers did not take it\n",
+                 stderr);
       return 1;
     case Session::SendStatus::failed:
       break;
@@ -454,6 +463,40 @@ int cmd_msg_recv(const Keyring& ring, const std::vector<std::string>& args) {
     std::fputs("tier: lost connection to tierd\n", stderr);
     return 1;
   }
+  const auto show = [&sess](const Session::Incoming& in) {
+    const std::string from = addr(in.sender);
+    const char* const kept = in.kept_id ? " [kept by keepers]" : "";
+    if (in.frame.type == tier::app::AppType::text) {
+      const std::string text(in.frame.payload.begin(), in.frame.payload.end());
+      std::printf("msg %s from %s (%s)%s: %s\n", tier::client::to_hex(in.frame.msg_id).c_str(),
+                  from.c_str(), suite_name(in.suite), kept, text.c_str());
+      (void)sess.send_receipt(in);
+    } else if (in.frame.type == tier::app::AppType::delivery_receipt) {
+      std::printf("receipt from %s for %s%s\n", from.c_str(),
+                  tier::client::to_hex(in.frame.payload).c_str(), kept);
+    } else {
+      std::printf("frame type %u from %s (%zu bytes, ignored)\n",
+                  static_cast<unsigned>(in.frame.type), from.c_str(), in.frame.payload.size());
+    }
+    std::fflush(stdout);
+  };
+  // Messages left with keepers while we were offline: shown, then deleted
+  // there. Other frame types (a payment parcel) stay for `wallet receive`.
+  {
+    std::string err;
+    std::vector<tier::crypto::Digest256> done;
+    if (const auto kept = sess.fetch_kept(err, &done)) {
+      for (const auto& in : *kept) {
+        if ((in.frame.type == tier::app::AppType::text ||
+             in.frame.type == tier::app::AppType::delivery_receipt) &&
+            in.kept_id) {
+          show(in);
+          done.push_back(*in.kept_id);
+        }
+      }
+    }
+    (void)sess.ack_kept(done);
+  }
   for (;;) {
     auto next = sess.next(follow ? 1000 : wait_ms);
     if (!next) {
@@ -467,22 +510,7 @@ int cmd_msg_recv(const Keyring& ring, const std::vector<std::string>& args) {
       break;
     }
     const Session::Incoming* const in = &*next;
-    const std::string from = addr(in->sender);
-    if (in->frame.type == tier::app::AppType::text) {
-      const std::string text(in->frame.payload.begin(), in->frame.payload.end());
-      std::printf("msg %s from %s (%s): %s\n",
-                  tier::client::to_hex(in->frame.msg_id).c_str(), from.c_str(),
-                  suite_name(in->suite), text.c_str());
-      (void)sess.send_receipt(*in);
-    } else if (in->frame.type == tier::app::AppType::delivery_receipt) {
-      std::printf("receipt from %s for %s\n", from.c_str(),
-                  tier::client::to_hex(in->frame.payload).c_str());
-    } else {
-      std::printf("frame type %u from %s (%zu bytes, ignored)\n",
-                  static_cast<unsigned>(in->frame.type), from.c_str(),
-                  in->frame.payload.size());
-    }
-    std::fflush(stdout);
+    show(*in);
     (void)sess.ack(in->mail_id);
   }
   if (sess.dropped() > 0) {
@@ -574,8 +602,8 @@ bool deliver_parcel(Session& session, const tier::crypto::Ed25519PublicKey& to,
   frame.flags = tier::app::kFlagWantsReceipt;
   frame.msg_id = msg_id;
   frame.payload = parcel;
-  return session.send(to, tier::msg::Suite::hybrid, frame) ==
-         Session::SendStatus::sent;
+  const auto st = session.send(to, tier::msg::Suite::hybrid, frame);
+  return st == Session::SendStatus::sent || st == Session::SendStatus::kept;
 }
 
 // Hand a committed parcel to each distinct key in `to` (except `self`),
@@ -978,7 +1006,40 @@ int cmd_wallet_receive(const Keyring& ring,
   // Bind past the optional checks (see cmd_msg_recv).
   Session& sess = *session;
   tier::client::Wallet& wallet = *w;
-  // Payments kept for us with keepers (a payer's --keep).
+  // One incoming payment frame or receipt (delivered now, or kept by keepers
+  // while we were offline). false: not a wallet frame (left for others).
+  const auto take = [&sess, &wallet](const Session::Incoming& in) {
+    const char* const kept = in.kept_id ? " (kept by keepers)" : "";
+    if (in.frame.type == tier::app::AppType::payment) {
+      const auto coins = tier::client::ingest_parcel(wallet, in.frame.payload);
+      for (const auto& c : coins) {
+        std::printf("received coin %s amount=%llu from %s%s\n", c.coin_id.c_str(),
+                    static_cast<unsigned long long>(c.amount), addr(in.sender).c_str(), kept);
+      }
+      // Multisig coordination: proposals, votes, a payout's committed part.
+      std::string what;
+      const bool coordination = tier::client::store_coordination(wallet, in.frame.payload, &what);
+      if (coordination) {
+        std::printf("multisig: %s from %s%s\n", what.c_str(), addr(in.sender).c_str(), kept);
+      }
+      if (coins.empty() && !coordination) {
+        std::printf("ignored a parcel from %s (invalid, known, or not for us)\n",
+                    addr(in.sender).c_str());
+      } else {
+        (void)sess.send_receipt(in);
+      }
+    } else if (in.frame.type == tier::app::AppType::delivery_receipt) {
+      const std::string acked = tier::client::to_hex(in.frame.payload);
+      wallet.store.mark_delivered(acked);
+      std::printf("receipt from %s for %s\n", addr(in.sender).c_str(), acked.c_str());
+    } else {
+      return false;
+    }
+    std::fflush(stdout);
+    return true;
+  };
+  // Kept for us with keepers: payments (a payer's --keep) and parcels sent
+  // while we were offline (deleted there once taken).
   {
     std::string err;
     if (const auto records = sess.keeper_fetch(wallet.owner_id, err)) {
@@ -993,6 +1054,13 @@ int cmd_wallet_receive(const Keyring& ring,
                       static_cast<unsigned long long>(c.amount));
         }
       }
+      std::vector<tier::crypto::Digest256> done;
+      for (const auto& in : sess.open_kept(*records, &done)) {
+        if (take(in) && in.kept_id) {
+          done.push_back(*in.kept_id);
+        }
+      }
+      (void)sess.ack_kept(done);
     }
   }
   for (;;) {
@@ -1008,35 +1076,11 @@ int cmd_wallet_receive(const Keyring& ring,
       break;
     }
     const Session::Incoming* const in = &*next;
-    if (in->frame.type == tier::app::AppType::payment) {
-      const auto coins = tier::client::ingest_parcel(wallet, in->frame.payload);
-      for (const auto& c : coins) {
-        std::printf("received coin %s amount=%llu from %s\n", c.coin_id.c_str(),
-                    static_cast<unsigned long long>(c.amount), addr(in->sender).c_str());
-      }
-      // Multisig coordination: proposals, votes, a payout's committed part.
-      std::string what;
-      const bool coordination =
-          tier::client::store_coordination(wallet, in->frame.payload, &what);
-      if (coordination) {
-        std::printf("multisig: %s from %s\n", what.c_str(), addr(in->sender).c_str());
-      }
-      if (coins.empty() && !coordination) {
-        std::printf("ignored a parcel from %s (invalid, known, or not for us)\n",
-                    addr(in->sender).c_str());
-      } else {
-        (void)sess.send_receipt(*in);
-      }
-    } else if (in->frame.type == tier::app::AppType::delivery_receipt) {
-      const std::string acked = tier::client::to_hex(in->frame.payload);
-      wallet.store.mark_delivered(acked);
-      std::printf("receipt from %s for %s\n", addr(in->sender).c_str(),
-                  acked.c_str());
-    } else {
-      std::printf("ignored frame type %u from %s\n",
-                  static_cast<unsigned>(in->frame.type), addr(in->sender).c_str());
+    if (!take(*in)) {
+      std::printf("ignored frame type %u from %s\n", static_cast<unsigned>(in->frame.type),
+                  addr(in->sender).c_str());
+      std::fflush(stdout);
     }
-    std::fflush(stdout);
     (void)sess.ack(in->mail_id);
   }
   return 0;
@@ -1487,6 +1531,24 @@ std::set<std::uint32_t> done_parts(const tier::cli::WalletStore& store, const st
   return out;
 }
 
+// Another payout of this multisig whose first part took `slot`, if the wallet
+// knows one (from its own execution or the keepers' part records).
+std::optional<std::string> slot_taken_by(const tier::cli::WalletStore& store,
+                                         const std::string& mda, std::uint64_t slot,
+                                         const std::string& except) {
+  for (const auto& it : store.ms_items(mda, "P")) {
+    if (it.subject == except) {
+      continue;
+    }
+    const auto q = ms::decode_proposal(it.data);
+    if (q && q->kind == ms::kKindPay && q->slot == slot &&
+        done_parts(store, mda, it.subject).count(0) != 0) {
+      return it.subject;
+    }
+  }
+  return std::nullopt;
+}
+
 const char* kind_name(std::uint8_t k) {
   return k == ms::kKindPay ? "payout" : k == ms::kKindRotate ? "signers" : "executor";
 }
@@ -1592,6 +1654,16 @@ int execute_payout(Acting& a, const std::string& subject_hex, bool keep) {
   const std::string owner = mda_hex(a);
   const std::string hint = "tier wallet multisig execute " + a.signer + " " +
                            display_name(a.ref) + " " + subject_hex.substr(0, 8);
+  // The slot is taken once for good: when another payout (a cancel, or a
+  // rival proposal) has its first part executed in it, this one can never be
+  // paid - and sending its first part would only lock coins in vain.
+  if (done_parts(a.wallet.store, owner, subject_hex).count(0) == 0) {
+    if (const auto rival = slot_taken_by(a.wallet.store, owner, p.slot, subject_hex)) {
+      std::fprintf(stderr, "tier: slot %llu is taken by payout %s; this one can no longer be paid\n",
+                   static_cast<unsigned long long>(p.slot), rival->substr(0, 8).c_str());
+      return 1;
+    }
+  }
   resend_pending_spends(*a.session, a.wallet, owner, a.id.public_key(), hint);
   const auto parts = ms::split_parts(tier::client::outputs_of(payments), p.part_size);
   const tier::ledger::Owner self{tier::codec::kOwnerKindModule, a.ref.mda};
@@ -2470,6 +2542,169 @@ int cmd_multisig_executor(const Keyring& ring, const std::vector<std::string>& a
   return usage();
 }
 
+// Take in what the signers sent us: parcels delivered now and ones kept for
+// us with keepers while we were offline. Returns how many were new.
+std::size_t take_parcels(Acting& a) {
+  std::size_t n = 0;
+  const auto take = [&](const Session::Incoming& in) {
+    if (in.frame.type != tier::app::AppType::payment) {
+      return false;
+    }
+    std::string what;
+    const bool coordination = tier::client::store_coordination(a.wallet, in.frame.payload, &what);
+    const bool coins = !tier::client::ingest_parcel(a.wallet, in.frame.payload).empty();
+    if (coordination) {
+      std::printf("multisig: %s from %s\n", what.c_str(), addr(in.sender).c_str());
+    }
+    if (coordination || coins) {
+      ++n;
+      (void)a.session->send_receipt(in);
+    }
+    return true;
+  };
+  std::string err;
+  std::vector<tier::crypto::Digest256> done;
+  if (const auto kept = a.session->fetch_kept(err, &done)) {
+    for (const auto& in : *kept) {
+      if (take(in) && in.kept_id) {
+        done.push_back(*in.kept_id);
+      }
+    }
+  }
+  (void)a.session->ack_kept(done);
+  while (auto next = a.session->next(200)) {
+    const Session::Incoming* const in = &*next;
+    if (take(*in)) {
+      (void)a.session->ack(in->mail_id);
+    }
+  }
+  return n;
+}
+
+int cmd_multisig_run(const Keyring& ring, const std::vector<std::string>& args) {
+  // run <signer> <multisig> [--every <seconds>] [--once] [--keep]
+  if (args.size() < 5) {
+    return usage();
+  }
+  std::vector<std::string> rest(args.begin() + 5, args.end());
+  const bool keep = take_flag(rest, "--keep");
+  const bool once = take_flag(rest, "--once");
+  const auto every_s = flag_value(rest, "--every");
+  const auto every = every_s ? parse_u64(*every_s) : std::optional<std::uint64_t>(10);
+  if (!rest.empty() || !every || *every == 0 || *every > 86400) {
+    return usage();
+  }
+  const std::uint64_t period = *every;
+  const auto ref = resolve_multisig(args[4]);
+  if (!ref) {
+    return 1;
+  }
+  auto a = act_as(ring, args[3], *ref);
+  if (!a || !a->session->subscribe()) {
+    return 1;
+  }
+  Acting& act = *a;
+  const std::string owner = mda_hex(act);
+  // Proposals that failed: retried after a growing pause, not every round.
+  struct Retry {
+    std::chrono::steady_clock::time_point at;
+    std::chrono::seconds wait{0};
+  };
+  std::map<std::string, Retry> retry;
+  std::set<std::string> finished;  // paid out, applied, stale or slot taken
+  std::printf("running for %s as '%s' (every %llus)\n", display_name(act.ref).c_str(),
+              act.signer.c_str(), static_cast<unsigned long long>(period));
+  std::fflush(stdout);
+  for (;;) {
+    (void)take_parcels(act);
+    if (const auto cfg = registry_config(act.session.get(), act.ref)) {
+      act.cfg = *cfg;
+      const auto me = tier::client::member_index(act.cfg.signers.members, act.id.public_key());
+      if (!me) {
+        std::fprintf(stderr, "tier: '%s' is no longer a signer of %s\n", act.signer.c_str(),
+                     display_name(act.ref).c_str());
+        return 1;
+      }
+      act.member = *me;
+    }
+    (void)sync_multisig(act, true);
+    std::set<std::string> subjects;
+    for (const auto& it : act.wallet.store.ms_items(owner, "P")) {
+      subjects.insert(it.subject);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& subject : subjects) {
+      if (finished.count(subject) != 0) {
+        continue;
+      }
+      if (const auto r = retry.find(subject); r != retry.end() && now < r->second.at) {
+        continue;
+      }
+      const auto full = tier::client::load_proposal(act.wallet.store, owner, subject);
+      if (!full || !full->complete) {
+        continue;
+      }
+      const ms::Proposal& p = full->proposal;
+      if (p.epoch != act.cfg.epoch || withdrawn(act.wallet.store, p, subject) ||
+          (p.kind == ms::kKindAssign && p.lease != act.cfg.lease)) {
+        finished.insert(subject);
+        continue;
+      }
+      const auto subject_d = digest_from_hex(subject);
+      if (!subject_d ||
+          tier::client::approvals_of(act.wallet.store, act.cfg, *subject_d).size() <
+              act.cfg.signers.threshold) {
+        continue;
+      }
+      int rc = 0;
+      if (p.kind != ms::kKindPay) {
+        std::printf("applying %s %s\n", kind_name(p.kind), subject.substr(0, 8).c_str());
+        rc = apply_config_proposal(act, p, subject);
+        if (rc == 0) {
+          finished.insert(subject);
+        }
+      } else {
+        if (act.cfg.executor != act.member) {
+          continue;  // the executor pays; we only take part in the votes
+        }
+        if (done_parts(act.wallet.store, owner, subject).size() >= p.parts) {
+          finished.insert(subject);
+          continue;
+        }
+        if (done_parts(act.wallet.store, owner, subject).count(0) == 0 &&
+            slot_taken_by(act.wallet.store, owner, p.slot, subject)) {
+          std::printf("payout %s: its slot is taken; it can no longer be paid\n",
+                      subject.substr(0, 8).c_str());
+          finished.insert(subject);
+          continue;
+        }
+        std::printf("paying out %s\n", subject.substr(0, 8).c_str());
+        rc = execute_payout(act, subject, keep);
+        if (rc == 0) {
+          finished.insert(subject);
+        }
+      }
+      if (rc != 0) {
+        auto& r = retry[subject];
+        r.wait = std::min(std::chrono::seconds(3600),
+                          r.wait.count() == 0 ? std::chrono::seconds(30) : r.wait * 2);
+        r.at = std::chrono::steady_clock::now() + r.wait;
+        std::printf("  %s: retrying in %llds\n", subject.substr(0, 8).c_str(),
+                    static_cast<long long>(r.wait.count()));
+      }
+    }
+    std::fflush(stdout);
+    if (once) {
+      return 0;
+    }
+    if (!act.session->connected()) {
+      std::fputs("tier: lost connection to tierd\n", stderr);
+      return 1;
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(period));
+  }
+}
+
 int cmd_wallet_multisig(const Keyring& ring, const std::vector<std::string>& args) {
   if (args.size() < 3) {
     return usage();
@@ -2507,6 +2742,9 @@ int cmd_wallet_multisig(const Keyring& ring, const std::vector<std::string>& arg
   }
   if (sub == "execute") {
     return cmd_multisig_execute(ring, args);
+  }
+  if (sub == "run") {
+    return cmd_multisig_run(ring, args);
   }
   if (sub == "consolidate") {
     return cmd_multisig_consolidate(ring, args);
