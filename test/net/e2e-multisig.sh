@@ -81,15 +81,36 @@ network = "localnet"
 seeds = $seeds
 EOF
 
-# `tier` in a container, non-interactive (passphrase from env).
+# Every `tier` run since the last PASS/FAIL, with its full stdout and stderr:
+# printed whole under a FAIL, so the cause is visible even where a step
+# discards the output (>/dev/null) or only greps it.
+check_log="$work/check.log"
+: >"$check_log"
+
+# `tier` in a container, non-interactive (passphrase from env). Output goes to
+# the caller as usual and to check_log.
 t() {  # $1 = service, rest = tier args
   local svc="$1"; shift
-  compose exec -T -e TIER_PASSPHRASE="$pass" "$svc" tier "$@"
+  printf '$ [%s] tier %s\n' "$svc" "$*" >>"$check_log"
+  local rc=0
+  compose exec -T -e TIER_PASSPHRASE="$pass" "$svc" tier "$@" \
+    2> >(tee -a "$check_log" >&2) | tee -a "$check_log" || rc="${PIPESTATUS[0]}"
+  wait "$!" 2>/dev/null || true  # the stderr tee has written everything
+  return "$rc"
 }
 
 failures=0
-ok()  { echo "PASS: $1"; }
-bad() { echo "FAIL: $1"; failures=$((failures + 1)); }
+ok()  { echo "PASS: $1"; : >"$check_log"; }
+bad() {
+  echo "FAIL: $1"
+  if [ -s "$check_log" ]; then
+    echo "  --- tier runs since the last check (full output):"
+    sed 's/^/  | /' "$check_log"
+    echo "  ---"
+  fi
+  : >"$check_log"
+  failures=$((failures + 1))
+}
 
 count_logs() {  # $1 = pattern -> how many validators logged it
   local n=0 s
@@ -175,7 +196,8 @@ propose() {
   local svc="$1" out; shift
   out="$(t "$svc" wallet multisig propose signer "$ms" "$@" 2>&1)" || {
     printf '%s\n' "$out"; proposal=""; return 1; }
-  printf '%s\n' "$out" | tail -n 4
+  printf '%s
+' "$out"
   proposal="$(printf '%s\n' "$out" | sed -n 's/^proposal \([0-9a-f]\{8\}\) .*/\1/p' | tail -n1)"
   [ -n "$proposal" ]
 }
@@ -226,7 +248,8 @@ sleep "$settle_seconds"
 echo
 echo "== 1. executor and coins =="
 out="$(t val1 wallet multisig executor claim signer "$ms" 2>&1 || true)"
-printf '%s\n' "$out" | tail -n 2
+printf '%s
+' "$out"
 if t val1 wallet multisig show "$ms" | grep -q "^  executor: \["; then
   ok "signer 1 is the executor (registry)"
 else
@@ -254,7 +277,8 @@ first="$proposal"
 if [ -n "$first" ]; then
   t val1 wallet receive signer --wait 3 >/dev/null 2>&1 || true
   out="$(vote val1 approve "$first" || true)"
-  printf '%s\n' "$out" | tail -n 3
+  printf '%s
+' "$out"
   if printf '%s\n' "$out" | grep -q "^payout $first done"; then
     ok "the executor's approval paid it out"
   else
@@ -281,7 +305,8 @@ want_bob="$pay1"
 echo
 echo "== 3. bob pays $deposit into the multisig =="
 out="$(t bob wallet pay bob "$ms_addr" "$deposit" 2>&1 || true)"
-printf '%s\n' "$out" | tail -n 2
+printf '%s
+' "$out"
 if printf '%s\n' "$out" | grep -q "^committed tx"; then
   ok "bob paid $deposit into the multisig"
 else
@@ -312,7 +337,8 @@ big="$proposal"
 if [ -n "$big" ]; then
   # The executor has not received the parcels: approve finds them with keepers.
   out="$(vote val1 approve "$big" --keep || true)"
-  printf '%s\n' "$out" | tail -n 3
+  printf '%s
+' "$out"
   if printf '%s\n' "$out" | grep -q "^payout $big done ($payout_n payment"; then
     ok "the executor found it with keepers and paid it out"
   else
@@ -384,7 +410,8 @@ for s in $signers; do
   members+=(--member "$(t "$s" wallet id show signer | tail -n1)")
 done
 out="$(t val1 wallet multisig set-config signer "$ms" --threshold 3 "${members[@]}" 2>&1 || true)"
-printf '%s\n' "$out" | tail -n 2
+printf '%s
+' "$out"
 cfgp="$(printf '%s\n' "$out" | sed -n 's/^proposal \([0-9a-f]\{8\}\) .*/\1/p' | head -n1)"
 receive_signers
 if [ -n "$cfgp" ] && vote val2 approve "$cfgp" 2>&1 | grep -q "^signer set changed"; then
@@ -430,7 +457,8 @@ receive_signers
 vote val4 approve "$orig" >/dev/null 2>&1 || true
 vote val1 approve "$orig" >/dev/null 2>&1 || true
 out="$(t val3 wallet multisig cancel signer "$ms" "$orig" 2>&1 || true)"
-printf '%s\n' "$out" | tail -n 2
+printf '%s
+' "$out"
 cancel="$(printf '%s\n' "$out" | sed -n 's/^proposal \([0-9a-f]\{8\}\) .*/\1/p' | head -n1)"
 receive_signers
 vote val4 approve "$cancel" >/dev/null 2>&1 || true
@@ -459,7 +487,8 @@ receive_signers
 vote val4 approve "$bg" --keep >/dev/null 2>&1 || true
 vote val1 approve "$bg" --keep >/dev/null 2>&1 || true
 out="$(t val2 wallet multisig run signer "$ms" --once 2>&1 || true)"
-printf '%s\n' "$out" | tail -n 6
+printf '%s
+' "$out"
 if printf '%s\n' "$out" | grep -q "^payout $bg done (1 payment"; then
   ok "run took the votes and paid the approved payout"
 else

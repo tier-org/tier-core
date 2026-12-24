@@ -2914,6 +2914,9 @@ int cmd_wallet(const std::vector<std::string>& args) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // Line by line even into a pipe: progress shows as it happens, and an error
+  // on stderr stays in its place among the stdout lines.
+  (void)std::setvbuf(stdout, nullptr, _IOLBF, 0);
   std::vector<std::string> args(argv + 1, argv + argc);
   if (args.size() == 1 && args[0] == "--version") {
     std::printf("tier %.*s\n", static_cast<int>(tier::core::version().size()),
