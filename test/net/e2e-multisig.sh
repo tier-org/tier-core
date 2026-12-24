@@ -90,12 +90,16 @@ check_log="$work/check.log"
 # `tier` in a container, non-interactive (passphrase from env). Output goes to
 # the caller as usual and to check_log.
 t() {  # $1 = service, rest = tier args
+  # tee -p: a reader that stops early (grep -q) must not fail the run.
   local svc="$1"; shift
   printf '$ [%s] tier %s\n' "$svc" "$*" >>"$check_log"
-  local rc=0
-  compose exec -T -e TIER_PASSPHRASE="$pass" "$svc" tier "$@" \
-    2> >(tee -a "$check_log" >&2) | tee -a "$check_log" || rc="${PIPESTATUS[0]}"
-  wait "$!" 2>/dev/null || true  # the stderr tee has written everything
+  local rc=0 err="$work/t.err"
+  compose exec -T -e TIER_PASSPHRASE="$pass" "$svc" tier "$@" 2>"$err" \
+    | tee -p -a "$check_log" || rc="${PIPESTATUS[0]}"
+  if [ -s "$err" ]; then
+    sed 's/^/[stderr] /' "$err" >>"$check_log"
+    cat "$err" >&2
+  fi
   return "$rc"
 }
 

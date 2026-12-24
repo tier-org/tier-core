@@ -718,7 +718,10 @@ std::optional<std::vector<std::uint8_t>> submit_new_spend(
   std::vector<std::string> coin_ids;
   coin_ids.reserve(t.body.inputs.size());
   for (const auto& in : t.body.inputs) {
-    coin_ids.push_back(tier::client::to_hex(in.coin_id));
+    // A module's marker is no coin of the wallet: the validators guard it.
+    if (in.source != tier::codec::InputSource::marker) {
+      coin_ids.push_back(tier::client::to_hex(in.coin_id));
+    }
   }
   if (!w.store.reserve_spend(p, coin_ids)) {
     std::fputs("tier: a coin of this spend is already spent or in another "
@@ -1478,7 +1481,9 @@ bool sync_multisig(Acting& a, bool quiet = false) {
   const auto in = tier::client::ingest_multisig_records(a.wallet, a.ref.mda, *records);
   std::size_t parcels = 0;
   for (const auto& p : in.parcels) {
-    parcels += tier::client::store_coordination(a.wallet, p) ? 1 : 0;
+    if (tier::client::store_coordination(a.wallet, p)) {
+      ++parcels;
+    }
   }
   if (!quiet) {
     std::printf("synced %s: %zu spendable coin(s) (%zu new, %zu spent), %zu new parcel(s)\n",
@@ -1489,7 +1494,8 @@ bool sync_multisig(Acting& a, bool quiet = false) {
 
 // The proposal of this multisig whose subject starts with `id` (4+ hex chars).
 std::optional<std::string> find_proposal(const tier::cli::WalletStore& store,
-                                         const std::string& mda, const std::string& id) {
+                                         const std::string& mda, const std::string& id,
+                                         bool quiet = false) {
   if (id.size() < 4) {
     std::fputs("tier: give at least 4 hex characters of the proposal id\n", stderr);
     return std::nullopt;
@@ -1500,6 +1506,9 @@ std::optional<std::string> find_proposal(const tier::cli::WalletStore& store,
         std::find(hits.begin(), hits.end(), it.subject) == hits.end()) {
       hits.push_back(it.subject);
     }
+  }
+  if (hits.empty() && quiet) {
+    return std::nullopt;
   }
   if (hits.size() != 1) {
     std::fprintf(stderr,
@@ -2301,7 +2310,7 @@ int cmd_multisig_vote(const Keyring& ring, const std::vector<std::string>& args,
   if (!a) {
     return 1;
   }
-  auto subject = find_proposal(a->wallet.store, mda_hex(*a), args[5]);
+  auto subject = find_proposal(a->wallet.store, mda_hex(*a), args[5], true);
   if (!subject) {
     (void)sync_multisig(*a, true);
     subject = find_proposal(a->wallet.store, mda_hex(*a), args[5]);

@@ -91,7 +91,9 @@ void test_responsible() {
   const auto b = kp::responsible(minus, filled(1));
   std::size_t kept = 0;
   for (const auto& k : b) {
-    kept += std::find(a.begin(), a.end(), k) != a.end() ? 1 : 0;
+    if (std::find(a.begin(), a.end(), k) != a.end()) {
+      ++kept;
+    }
   }
   check(kept == kp::kReplicas - 1, "a responsible keeper leaving replaces one");
   const std::vector<Ed25519PublicKey> few(keepers.begin(), keepers.begin() + 3);

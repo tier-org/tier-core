@@ -1149,7 +1149,9 @@ void Node::service_pending_sends(std::chrono::steady_clock::time_point now) {
                                    std::copy_n(m.plaintext.begin() + 1, user.size(), user.begin());
                                    undelivered_.emplace_back(
                                        user, std::vector<tier::crypto::Byte>(
-                                                 m.plaintext.begin() + kHead, m.plaintext.end()));
+                                                 m.plaintext.begin() +
+                                                     static_cast<std::ptrdiff_t>(kHead),
+                                                 m.plaintext.end()));
                                  }
                                  return true;
                                }),
