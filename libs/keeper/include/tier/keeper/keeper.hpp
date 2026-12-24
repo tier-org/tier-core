@@ -158,7 +158,7 @@ struct Frame {
   std::uint64_t nonce = 0;
   Bytes body;
 };
-// `payload` is the keeper_message payload (after the ControlType byte).
+// `payload` is the whole keeper_message, its ControlType byte included.
 [[nodiscard]] std::optional<Frame> parse_frame(ByteSpan payload);
 
 [[nodiscard]] Bytes encode_result(bool ok, const std::string& text);

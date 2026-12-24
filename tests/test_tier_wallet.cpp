@@ -143,7 +143,7 @@ void run(const fs::path& dir) {
   const auto got = tier::client::ingest_parcel(*bw, parcel);
   check(got.size() == 1 && got[0].amount == 400, "bob ingests 400");
   check(balance(*bw) == 400, "bob's balance is 400");
-  check(tier::client::ingest_parcel(*bw, parcel).size() == 1 && balance(*bw) == 400,
+  check(tier::client::ingest_parcel(*bw, parcel).empty() && balance(*bw) == 400,
         "re-ingesting the same parcel does not double count");
 
   // Bob spends the received (transaction-kind) coin.

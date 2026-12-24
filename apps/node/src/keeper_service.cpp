@@ -101,8 +101,12 @@ void KeeperService::keep_message(const core::PeerId& user, std::span<const Byte>
   gateway::KeeperRequest req;
   req.op = gateway::kKeeperPut;
   req.body = kp::encode_record(r);
+  std::fprintf(stderr, "keeper: keeping an undelivered message (%zu bytes) for %02x%02x%02x%02x\n",
+               blob.size(), user[0], user[1], user[2], user[3]);
   request(req, [](const gateway::KeeperReply& reply) {
-    if (!reply.ok) {
+    if (reply.ok) {
+      std::fputs("keeper: the undelivered message is kept\n", stderr);
+    } else {
       std::fprintf(stderr, "keeper: an undelivered message was not kept: %s\n",
                    std::string(reply.data.begin(), reply.data.end()).c_str());
     }

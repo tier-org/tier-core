@@ -97,8 +97,9 @@ std::vector<KeyValue> Overlay::scan(ByteSpan prefix, ByteSpan from,
   // `limit` remain whenever the base has them.
   const std::size_t want = limit + erases + puts.size();
   std::vector<KeyValue> base = base_->scan(prefix, start, want);
+  // A copy: the base entries are moved into `merged` below.
   const bool truncated = base.size() == want;
-  const Bytes* last = truncated ? &base.back().key : nullptr;
+  const Bytes last = truncated ? base.back().key : Bytes{};
 
   std::vector<KeyValue> merged;
   merged.reserve(base.size() + puts.size());
@@ -110,7 +111,7 @@ std::vector<KeyValue> Overlay::scan(ByteSpan prefix, ByteSpan from,
   for (auto& kv : puts) {
     // Past the end of a truncated base scan, base keys are unknown: a put
     // there could jump ahead of base keys that were not read.
-    if (last == nullptr || kv.key <= *last) {
+    if (!truncated || kv.key <= last) {
       merged.push_back(std::move(kv));
     }
   }

@@ -137,10 +137,10 @@ void test_bare_commit_and_frames() {
   const auto f = kp::frame(kp::Kind::kGet, 0x0102030405060708ULL,
                            ByteSpan(body_bytes.data(), body_bytes.size()));
   check(f[0] == static_cast<Byte>(tier::core::ControlType::keeper_message), "frame control byte");
-  const auto p = kp::parse_frame(ByteSpan(f.data() + 1, f.size() - 1));
+  const auto p = kp::parse_frame(ByteSpan(f.data(), f.size()));
   check(p && p->kind == kp::Kind::kGet && p->nonce == 0x0102030405060708ULL && p->body == body_bytes,
         "frame round-trips");
-  const std::vector<Byte> junk{99, 0, 0, 0, 0, 0, 0, 0, 0};
+  const std::vector<Byte> junk{static_cast<Byte>(tier::core::ControlType::keeper_message), 99, 0, 0, 0, 0, 0, 0, 0, 0};
   check(!kp::parse_frame(ByteSpan(junk.data(), junk.size())), "unknown kind refused");
 
   const auto r = kp::encode_result(false, "full");

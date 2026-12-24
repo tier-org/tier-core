@@ -209,6 +209,13 @@ vote() {  # $1 = signer svc, $2 = approve|reject, $3 = id, rest = flags
   local svc="$1" how="$2" id="$3"; shift 3
   t "$svc" wallet multisig "$how" signer "$ms" "$id" "$@" 2>&1
 }
+# says <pattern> <cmd...>: the command's output (stdout + stderr) matches,
+# whatever its exit code - for refusals, which exit non-zero by design.
+says() {
+  local pat="$1" out; shift
+  out="$("$@" 2>&1)" || true
+  grep -q -- "$pat" <<<"$out"
+}
 
 echo "== bringing up 4 validators + bob =="
 compose up -d
@@ -368,7 +375,7 @@ propose val2 "$bob_addr" 1 >/dev/null || true
 wd="$proposal"
 t val2 wallet multisig withdraw signer "$ms" "$wd" >/dev/null 2>&1 || true
 receive_signers
-if vote val1 approve "$wd" 2>&1 | grep -q "withdrawn"; then
+if says "withdrawn" vote val1 approve "$wd"; then
   ok "the executor does not pay a withdrawn proposal"
 else
   bad "a withdrawn proposal was not refused"
@@ -430,7 +437,7 @@ else
 fi
 receive_signers
 vote val4 approve "$old" >/dev/null 2>&1 || true
-if t val2 wallet multisig execute signer "$ms" "$old" 2>&1 | grep -q "stale"; then
+if says "stale" t val2 wallet multisig execute signer "$ms" "$old"; then
   ok "the old set's proposal is stale"
 else
   bad "the old set's proposal is not stale"
@@ -440,7 +447,7 @@ three="$proposal"
 receive_signers
 vote val4 approve "$three" >/dev/null 2>&1 || true
 receive_signers
-if t val2 wallet multisig execute signer "$ms" "$three" 2>&1 | grep -q "not approved yet"; then
+if says "not approved yet" t val2 wallet multisig execute signer "$ms" "$three"; then
   ok "two approvals no longer pass"
 else
   bad "two approvals passed under threshold 3"
@@ -542,6 +549,8 @@ if printf '%s\n' "$out" | grep "offline-hello" | grep -q "kept by keepers"; then
   ok "bob took the message the keepers kept while his node was down"
 else
   bad "the message sent while bob was down did not arrive through keepers"
+  echo "  --- val1 tierd: keeper lines (none: tierd never saw it undelivered)"
+  compose logs val1 2>&1 | grep -E "keeper: (keeping|the undelivered|an undelivered)" | sed 's/^/  | /' || true
 fi
 
 echo
