@@ -6,13 +6,16 @@
 // isolation, as the design intends.
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 #include "tier/codec/decoder.hpp"
 #include "tier/codec/defs.hpp"
 #include "tier/codec/encoder.hpp"
 #include "tier/state/instance.hpp"
+#include "tier/state/kv.hpp"
 #include "tier/state/registry.hpp"
 
 namespace {
@@ -54,18 +57,26 @@ class CounterModule final : public Module {
     return kType;
   }
 
-  [[nodiscard]] std::vector<Byte> init(ByteSpan config) const override {
+  [[nodiscard]] tier::state::WriteSet init(ByteSpan config) const override {
     Decoder d(config);
     const std::uint64_t start = d.u64();  // throws CodecError on bad config
     d.expect_end();
-    return enc_u64(start);
+    tier::state::WriteSet w;
+    w[key()] = enc_u64(start);
+    return w;
   }
 
-  [[nodiscard]] ApplyResult apply(ByteSpan state,
+  static tier::state::Bytes key() { return {'c'}; }
+
+  [[nodiscard]] ApplyResult apply(const tier::state::StateView& state,
                                   ByteSpan request) const override {
     ApplyResult r;
     try {
-      Decoder ds(state);
+      const auto raw = state.get(ByteSpan(key().data(), key().size()));
+      if (!raw) {
+        return r;
+      }
+      Decoder ds(ByteSpan(raw->data(), raw->size()));
       const std::uint64_t cur = ds.u64();
       ds.expect_end();
       Decoder dr(request);
@@ -79,7 +90,7 @@ class CounterModule final : public Module {
       }
       const std::uint64_t next = cur + inc;
       r.ok = true;
-      r.state = enc_u64(next);
+      r.writes[key()] = enc_u64(next);
       if (cur < kThreshold && next >= kThreshold) {
         r.outputs.push_back({1, enc_u64(next)});
       }
@@ -90,11 +101,17 @@ class CounterModule final : public Module {
   }
 };
 
-std::uint64_t counter_of(ByteSpan state) {
-  Decoder d(state);
+std::uint64_t counter_of(ByteSpan raw) {
+  Decoder d(raw);
   const std::uint64_t v = d.u64();
   d.expect_end();
   return v;
+}
+
+std::uint64_t counter_of(const tier::state::StateView& state) {
+  const auto k = CounterModule::key();
+  const auto raw = state.get(ByteSpan(k.data(), k.size()));
+  return raw ? counter_of(ByteSpan(raw->data(), raw->size())) : UINT64_MAX;
 }
 
 void test_registry() {
@@ -116,7 +133,7 @@ void test_registry() {
 
 void test_fold_and_outputs() {
   CounterModule mod;
-  Instance inst = Instance::create(mod, enc_u64(0));
+  Instance inst(mod, enc_u64(0));
   check(counter_of(inst.state()) == 0, "init state is zero");
 
   ApplyResult r1 = inst.submit(enc_u64(40));
@@ -137,12 +154,12 @@ void test_fold_and_outputs() {
 
 void test_reject_leaves_state_unchanged() {
   CounterModule mod;
-  Instance inst = Instance::create(mod, enc_u64(10));
+  Instance inst(mod, enc_u64(10));
 
   ApplyResult z = inst.submit(enc_u64(0));  // reject: zero increment
   check(!z.ok, "zero increment rejected");
-  check(counter_of(z.state) == 10 && counter_of(inst.state()) == 10,
-        "state unchanged after reject, result echoes current state");
+  check(z.writes.empty() && counter_of(inst.state()) == 10,
+        "state unchanged after reject, no writes");
   check(z.outputs.empty(), "no outputs on reject");
 
   ApplyResult o = inst.submit(enc_u64(UINT64_MAX));  // reject: overflow
@@ -163,16 +180,100 @@ void test_init_rejects_bad_config() {
   std::vector<Byte> bad = {0x00};  // too short for a u64
   bool threw = false;
   try {
-    Instance::create(mod, ByteSpan(bad.data(), bad.size()));
+    const Instance inst(mod, ByteSpan(bad.data(), bad.size()));
+    (void)inst;
   } catch (const tier::codec::CodecError&) {
     threw = true;
   }
   check(threw, "init throws CodecError on malformed config");
 }
 
+// The key-value layer under every module: MemStore, Overlay reads through
+// pending writes (puts, erases, scans across both), and the commitment chain
+// depends on exactly what changed.
+tier::state::Bytes b(std::initializer_list<int> v) {
+  tier::state::Bytes out;
+  for (const int x : v) {
+    out.push_back(static_cast<Byte>(x));
+  }
+  return out;
+}
+
+void test_kv() {
+  using tier::state::Bytes;
+  tier::state::MemStore base;
+  tier::state::WriteSet w;
+  for (int i = 0; i < 10; ++i) {
+    w[b({'k', i})] = b({i});
+  }
+  w[b({'z', 1})] = b({1});
+  base.apply(w);
+  const Bytes pk = b({'k'});
+  const ByteSpan pfx(pk.data(), pk.size());
+  check(base.scan(pfx, {}, 100).size() == 10, "prefix scan sees only its prefix");
+  const Bytes from = b({'k', 7});
+  const auto tail = base.scan(pfx, ByteSpan(from.data(), from.size()), 100);
+  check(tail.size() == 3 && tail[0].key == from, "scan from a key, inclusive");
+  check(base.scan(pfx, {}, 4).size() == 4, "scan honours the limit");
+
+  tier::state::Overlay ov(base);
+  const Bytes k3 = b({'k', 3});
+  const Bytes k4 = b({'k', 4});
+  const Bytes k20 = b({'k', 20});
+  const Bytes v9 = b({9});
+  ov.erase(ByteSpan(k3.data(), k3.size()));
+  ov.put(ByteSpan(k4.data(), k4.size()), ByteSpan(v9.data(), v9.size()));
+  ov.put(ByteSpan(k20.data(), k20.size()), ByteSpan(v9.data(), v9.size()));
+  check(!ov.get(ByteSpan(k3.data(), k3.size())), "overlay hides an erased key");
+  check(ov.get(ByteSpan(k4.data(), k4.size())) == v9, "overlay reads its own put");
+  check(base.get(ByteSpan(k4.data(), k4.size())) == b({4}),
+        "the base is untouched until applied");
+  const auto all = ov.scan(pfx, {}, 100);
+  check(all.size() == 10, "scan merges puts and erases (10 - 1 + 1)");
+  bool sorted = true;
+  for (std::size_t i = 1; i < all.size(); ++i) {
+    sorted = sorted && all[i - 1].key < all[i].key;
+  }
+  check(sorted, "merged scan is in key order");
+  // Small pages over the merge must still walk every key exactly once.
+  std::vector<Bytes> walked;
+  Bytes cursor;
+  for (int guard = 0; guard < 20; ++guard) {
+    const auto page = ov.scan(pfx, ByteSpan(cursor.data(), cursor.size()), 3);
+    for (const auto& kv : page) {
+      walked.push_back(kv.key);
+    }
+    if (page.size() < 3) {
+      break;
+    }
+    cursor = tier::state::key_after(
+        ByteSpan(page.back().key.data(), page.back().key.size()));
+  }
+  check(walked.size() == all.size(), "paged scan walks every merged key once");
+
+  base.apply(ov.take());
+  check(!base.get(ByteSpan(k3.data(), k3.size())) &&
+            base.get(ByteSpan(k20.data(), k20.size())) == v9,
+        "applying the writes moves them into the base");
+
+  tier::state::WriteSet a;
+  a[b({1})] = b({1});
+  tier::state::WriteSet c = a;
+  c[b({2})] = std::nullopt;
+  const auto g = tier::state::genesis_commitment(a);
+  const Bytes req = b({7});
+  check(tier::state::next_commitment(g, ByteSpan(req.data(), req.size()), a, {}) !=
+            tier::state::next_commitment(g, ByteSpan(req.data(), req.size()), c, {}),
+        "the commitment binds the exact writes");
+  check(tier::state::prefix_end(ByteSpan(pk.data(), pk.size())) == b({'l'}) &&
+            !tier::state::prefix_end({}),
+        "prefix_end");
+}
+
 }  // namespace
 
 int main() {
+  test_kv();
   test_registry();
   test_fold_and_outputs();
   test_reject_leaves_state_unchanged();

@@ -9,32 +9,32 @@
 #include "tier/codec/certificate.hpp"
 #include "tier/codec/defs.hpp"  // Byte, ByteSpan
 #include "tier/crypto/primitives.hpp"
+#include "tier/state/kv.hpp"
 
 struct sqlite3;
 
-// Durable, consensus-ordered shard log (design section 4): a SQLite database in
-// WAL mode with synchronous=FULL, holding the append-only committed request log
-// plus a single periodic state snapshot. The log is the source of truth - state
-// is the deterministic fold of it - so losing or reordering one entry would move
-// money; synchronous=FULL makes each append durable before it is acknowledged.
-//
-// On restart the owning shard replays this: it loads the latest snapshot into
-// the instance, then re-applies the log tail after that snapshot's seq, reaching
-// the exact committed state it left. The same tail-read serves a lagging peer a
+// Durable, consensus-ordered shard log and the module state it folds to
+// (docs-internal/multisig-v2-design.md section 2): a SQLite database in WAL mode
+// with synchronous=FULL holding the append-only committed request log, the
+// module's key-value state and the head of the commitment chain. A commit adds
+// the log entry, applies the request's writes and stores the new head in ONE
+// transaction, so the state on disk is always exactly the fold of the log - no
+// snapshots, no replay on restart. The same tail-read serves a lagging peer a
 // range during catch-up (design section 6).
+//
+// The database records format 2. A database of the earlier blob format is
+// refused (error kOldFormat) so the owner can move it aside.
 namespace tier::consensus {
 
 using tier::codec::Byte;
 using tier::codec::ByteSpan;
 using tier::crypto::Digest256;
 
-class ShardLog {
+class ShardLog final : public tier::state::StateView {
  public:
   // One committed, totally-ordered entry: the request, the result commitment the
-  // shard certified, and the shard certificate over that commitment. The folded
-  // output effects are NOT stored - they are recomputed by re-applying the
-  // request during replay, and a module keeps any retained authorizations in its
-  // own state (so the snapshot captures them).
+  // shard certified, and the shard certificate over that commitment. The output
+  // effects are NOT stored; a module keeps whatever it must remember in state.
   struct Entry {
     std::uint64_t seq = 0;
     std::vector<Byte> request;
@@ -42,12 +42,9 @@ class ShardLog {
     tier::codec::Certificate certificate;
   };
 
-  // The latest state snapshot: the folded state after applying every entry up to
-  // and including `seq`.
-  struct Snapshot {
-    std::uint64_t seq = 0;
-    std::vector<Byte> state;
-  };
+  // open() error text for a database written by the earlier (blob) format.
+  static constexpr const char* kOldFormat =
+      "shard log is in the old format (v1); move it aside to start fresh";
 
   // Open (creating if needed) the database at `path`. An empty path opens a
   // private in-memory database (tests). On first open the shard identity
@@ -65,29 +62,34 @@ class ShardLog {
   ShardLog& operator=(ShardLog&&) noexcept;
   ShardLog(const ShardLog&) = delete;
   ShardLog& operator=(const ShardLog&) = delete;
-  ~ShardLog();
+  ~ShardLog() override;
 
-  // Append one committed entry, durably. `entry.seq` must be exactly
-  // last_seq() + 1 (strictly sequential, gapless); any other seq is a caller bug
-  // and returns false without writing. Returns false on a storage error too.
-  [[nodiscard]] bool append(const Entry& entry);
+  // The module state (StateView).
+  [[nodiscard]] std::optional<tier::state::Bytes> get(ByteSpan key) const override;
+  [[nodiscard]] std::vector<tier::state::KeyValue> scan(
+      ByteSpan prefix, ByteSpan from, std::size_t limit) const override;
 
-  // Record a state snapshot taken after applying up to and including `seq`,
-  // replacing any previous snapshot (only the latest is kept). `seq` must be
-  // <= last_seq(); returns false otherwise or on a storage error.
-  [[nodiscard]] bool write_snapshot(std::uint64_t seq, ByteSpan state);
+  // Head of the commitment chain, or nullopt before init_state().
+  [[nodiscard]] std::optional<Digest256> head() const;
+
+  // Write the instance's initial state and c_0 (only on an empty database).
+  [[nodiscard]] bool init_state(const tier::state::WriteSet& writes,
+                                const Digest256& head);
+
+  // Commit one entry durably and atomically: append it to the log, apply its
+  // writes to the state and store the new head. `entry.seq` must be exactly
+  // last_seq() + 1; anything else, or a storage error, returns false and
+  // changes nothing.
+  [[nodiscard]] bool commit(const Entry& entry, const tier::state::WriteSet& writes,
+                            const Digest256& head);
 
   // Highest entry seq in the log, or 0 when empty.
   [[nodiscard]] std::uint64_t last_seq() const;
 
-  // The latest snapshot, or nullopt when none has been written.
-  [[nodiscard]] std::optional<Snapshot> snapshot() const;
-
-  // Entries with seq in (after, after + max], ascending by seq. Used for replay
-  // (after = snapshot seq) and to serve a lagging peer a bounded range during
-  // catch-up. A seq gap or a decode failure stops the scan, returning the
-  // contiguous prefix read so far - a caller folding the result never skips a
-  // seq.
+  // Entries with seq in (after, after + max], ascending by seq. Used to serve a
+  // lagging peer a bounded range during catch-up. A seq gap or a decode failure
+  // stops the scan, returning the contiguous prefix read so far - a caller
+  // folding the result never skips a seq.
   [[nodiscard]] std::vector<Entry> entries_after(std::uint64_t after,
                                                  std::size_t max) const;
 

@@ -1,13 +1,15 @@
-// M3 + M4 end to end: the foundation multisig as a module instance running under
-// a 4-replica PBFT shard, authorizing a spend of the genesis coin it owns
-// (owner.kind=module / MDA), and the ledger's validate_transfer accepting that
-// spend on the strength of the shard's authorization.
+// End to end: the multisig v2 as a module instance running under a 4-replica
+// PBFT shard, spending the genesis coin it owns (owner.kind=module / MDA), and
+// the ledger's validate_transfer accepting the transfer the module built on the
+// strength of the shard's authorization.
 //
-// Flow: build the genesis MDA coin; t=2 of 3 multisig members submit approve
-// requests to the shard; consensus orders them and the module emits an
-// authorize-spend output for the transfer's tx_hash; a ModuleAuthority backed by
-// the shard's committed state then lets validate_transfer accept the MDA-coin
-// spend. Also covers the MDA derivation and the negative (unauthorized tx).
+// Flow: a 2-of-3 proposal is created and approved through the shard; the
+// module builds and authorizes the transfer (coin selection, change); the
+// ledger accepts it with an authority backed by the committed state; the
+// payment committee's commit is reported back (Committed) and settles it; a
+// second spend from the change coin carries the parent commit as its input
+// proof and is accepted too. Also covers the MDA derivation and the negatives
+// (unauthorized tx, non-keyless module input).
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -20,9 +22,11 @@
 #include <set>
 #include <vector>
 
+#include "tier/codec/certificate.hpp"
 #include "tier/codec/coin.hpp"
 #include "tier/codec/committee.hpp"
 #include "tier/codec/transfer.hpp"
+#include "tier/codec/vote.hpp"
 #include "tier/consensus/shard.hpp"
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/identity.hpp"
@@ -121,6 +125,21 @@ class SetAuthority final : public tier::ledger::ModuleAuthority {
   std::set<Digest256> authorized_;
 };
 
+// Authority backed by a shard's committed multisig state (what the node wires).
+class StateAuthority final : public tier::ledger::ModuleAuthority {
+ public:
+  StateAuthority(Digest256 mda, const tier::consensus::Shard& shard)
+      : mda_(mda), shard_(&shard) {}
+  bool authorizes(const Owner& owner, const Digest256& tx_hash) const override {
+    return owner.kind == tier::codec::kOwnerKindModule && owner.id == mda_ &&
+           ms::authorizes(shard_->state(), tx_hash);
+  }
+
+ private:
+  Digest256 mda_;
+  const tier::consensus::Shard* shard_;
+};
+
 // In-memory network of shards (same module instance logic per replica).
 struct ShardNet {
   std::size_t n;
@@ -170,32 +189,38 @@ struct ShardNet {
   }
 };
 
-TransferBody make_spend_body(const Committee& c, const Digest256& mda,
-                             const Ed25519PublicKey& recipient) {
-  TransferBody body;
-  body.network_id = c.version.network_id;
-  body.committee_hash = tier::codec::committee_version_hash(c.version);
-  tier::codec::InputRef in;
-  in.coin_id = tier::codec::compute_coin_id(c.version.network_id, 0);
-  in.owner_pub = Ed25519PublicKey{};  // module coin: keyless, zero
-  in.source = tier::codec::InputSource::genesis;
-  in.genesis_index = 0;
-  body.inputs = {in};
-  (void)mda;
-  body.outputs = {Output{Owner{tier::codec::kOwnerKindSingleKey,
-                               tier::crypto::sha256(recipient)},
-                         0, kSupply}};
-  body.fee = 0;
-  return body;
+// Signed multisig requests of the members, nonces counted per member.
+struct Members {
+  std::vector<NodeIdentity> ids;
+  std::vector<Ed25519PublicKey> pubs;
+  std::map<std::uint16_t, std::uint64_t> nonce;
+  Digest256 mda{};
+  std::vector<Byte> req(std::uint16_t member, std::uint8_t op, const std::vector<Byte>& body) {
+    const std::uint64_t n = nonce[member]++;
+    const Digest256 d =
+        ms::request_digest(mda, op, 0, member, n, ByteSpan(body.data(), body.size()));
+    const auto sig = ids[member].signer().sign(ByteSpan(d.data(), d.size()));
+    return ms::encode_signed(op, 0, member, n, ByteSpan(body.data(), body.size()),
+                             ByteSpan(sig.data(), sig.size()));
+  }
+};
+
+ms::PayOutput pay_key(const Ed25519PublicKey& pub, std::uint64_t amount) {
+  ms::PayOutput o;
+  o.owner = Owner{tier::codec::kOwnerKindSingleKey, tier::crypto::sha256(pub)};
+  o.amount = amount;
+  o.hint = pub;
+  return o;
 }
 
-std::vector<Byte> approve_for(const std::vector<NodeIdentity>& members,
-                              std::uint16_t member_index,
-                              const Digest256& tx_hash) {
-  const std::vector<Byte> sig = members[member_index].signer().sign(
-      ByteSpan(tx_hash.data(), tx_hash.size()));
-  return ms::encode_spend_approve(tx_hash, member_index,
-                                  ByteSpan(sig.data(), sig.size()));
+// The payment committee commits a transfer: its certificate.
+tier::codec::Certificate certify(const Committee& c, const TransferBody& body) {
+  const Digest256 tx = tier::codec::transfer_tx_hash(body);
+  std::vector<tier::codec::Vote> votes;
+  for (const auto& id : c.ids) {
+    votes.push_back(tier::ledger::make_vote(id.signer(), c.version, tx));
+  }
+  return *tier::ledger::assemble_certificate(votes, c.version, tx);
 }
 
 Digest256 salt_filled(Byte b) {
@@ -222,62 +247,73 @@ void test_mda_deterministic() {
   check(a != d, "mda: differs by module type");
 }
 
-void test_e2e() {
-  const ms::MultisigModule module;
-  const Committee c = make_committee(4);
+// Approve a spend through the shard and return the transfer it authorized.
+std::optional<tier::ledger::Transfer> approve_spend(ShardNet& net, Members& m,
+                                                    const ms::PayOutput& out) {
+  const std::uint64_t id = ms::read_config(net.shards[0]->state())->next_id;
+  ms::CreateSpend cs;
+  cs.outputs = {out};
+  cs.open = true;
+  net.client_broadcast(m.req(0, ms::kOpCreate, ms::encode_create_spend(cs)));
+  net.pump();
+  const auto p = ms::read_proposal(net.shards[0]->state(), id);
+  if (!p) {
+    return std::nullopt;
+  }
+  net.client_broadcast(m.req(1, ms::kOpVote, ms::encode_vote(id, true, p->digest)));
+  net.pump();
+  const auto txs = ms::read_txs(net.shards[0]->state(), Digest256{}, 10);
+  if (txs.size() != 1) {
+    return std::nullopt;
+  }
+  return ms::build_transfer(net.shards[0]->state(), txs[0].tx_hash);
+}
 
-  // Three foundation members, threshold 2.
-  std::vector<NodeIdentity> members;
-  std::vector<Ed25519PublicKey> member_pubs;
+void test_e2e() {
+  const Committee c = make_committee(4);
+  const ms::MultisigModule module(c.version);
+
+  Members m;
+  ms::SignerConfig signers;
+  signers.threshold = 2;
   for (int i = 0; i < 3; ++i) {
-    members.push_back(NodeIdentity::generate());
-    member_pubs.push_back(members.back().public_key());
+    m.ids.push_back(NodeIdentity::generate());
+    signers.members.push_back(m.ids.back().public_key());
   }
   const Digest256 salt = salt_filled(0x5A);
-  const std::vector<Byte> config = ms::encode_config(2, member_pubs, salt);
-  const Digest256 mda = tier::codec::compute_module_address(
-      ms::kType, ByteSpan(salt.data(), salt.size()));
+  const std::vector<Byte> config =
+      ms::encode_config(signers, salt, c.version.network_id, {ms::GenesisCoin{0, 0, kSupply}});
+  m.mda = tier::codec::compute_module_address(ms::kType, ByteSpan(salt.data(), salt.size()));
 
   // Genesis emission: one coin, full supply, owned by the module's MDA.
-  const Output genesis_coin{Owner{tier::codec::kOwnerKindModule, mda}, 0, kSupply};
+  const Output genesis_coin{Owner{tier::codec::kOwnerKindModule, m.mda}, 0, kSupply};
   OneGenesisCoin genesis(0, genesis_coin);
   OneCommittee committees(c.version);
 
-  // The spend the foundation wants to make.
-  const auto recipient = NodeIdentity::generate();
-  const TransferBody body = make_spend_body(c, mda, recipient.public_key());
-  const Digest256 tx_hash = tier::codec::transfer_tx_hash(body);
-
-  // Run the shard: two members approve the exact tx_hash.
   ShardNet net(module, config, c);
-  net.client_broadcast(approve_for(members, 0, tx_hash));
-  net.client_broadcast(approve_for(members, 1, tx_hash));
-  net.pump();
-
-  bool all_two = true;
-  for (auto& s : net.shards) {
-    all_two = all_two && s->last_committed_seq() == 2;
+  const auto recipient = NodeIdentity::generate();
+  const auto t = approve_spend(net, m, pay_key(recipient.public_key(), kSupply / 4));
+  check(t.has_value(), "e2e: the shard authorized a transfer");
+  if (!t) {
+    return;
   }
-  check(all_two, "e2e: all shards committed both approvals");
+  const Digest256 tx_hash = tier::codec::transfer_tx_hash(t->body);
 
-  // Every replica's module state agrees and holds the authorization.
-  bool state_ok = true;
+  bool agree = true;
   for (auto& s : net.shards) {
-    const std::optional<ms::MultisigState> st = ms::decode_state(s->state());
-    state_ok = state_ok && st && st->authorized.size() == 1 &&
-               st->authorized.front() == tx_hash;
+    agree = agree && s->last_committed_seq() == 2 && ms::authorizes(s->state(), tx_hash) &&
+            s->head() == net.shards[0]->head();
   }
-  check(state_ok, "e2e: multisig state authorized the tx on every replica");
+  check(agree, "e2e: every replica committed and authorizes the same transfer");
 
-  // Collect the authorize-spend outputs the shard committed, with their shard
-  // certificates, and verify one certificate against the committee.
+  // The authorize-spend output comes with a shard certificate.
   std::set<Digest256> authorized;
   bool cert_ok = false;
   for (const tier::consensus::CommittedResult& cr : net.shards[0]->committed()) {
     for (const tier::state::Output& o : cr.outputs) {
       if (o.type == ms::kOutputAuthorizeSpend) {
-        const std::optional<Digest256> h = ms::decode_authorize_spend(
-            ByteSpan(o.payload.data(), o.payload.size()));
+        const std::optional<Digest256> h =
+            ms::decode_authorize_spend(ByteSpan(o.payload.data(), o.payload.size()));
         if (h) {
           authorized.insert(*h);
           cert_ok = tier::ledger::verify_certificate(cr.certificate, c.version);
@@ -288,44 +324,60 @@ void test_e2e() {
   check(authorized.count(tx_hash) != 0, "e2e: shard emitted authorize-spend for tx");
   check(cert_ok, "e2e: shard certificate over the authorizing result verifies");
 
-  // The ledger accepts the MDA-coin spend given the shard's authorization.
-  tier::ledger::Transfer t;
-  t.body = body;
-  t.witnesses = {tier::codec::Signature{}};  // module input: zero witness
-  const SetAuthority authority(mda, authorized);
-  const auto ok = tier::ledger::validate_transfer(
-      t, committees, genesis, 0, c.version.network_id, &authority);
-  check(ok.ok, "e2e: validate_transfer accepts the authorized module spend");
-
-  // Without the authority, the same spend is refused.
-  const auto no_auth = tier::ledger::validate_transfer(
-      t, committees, genesis, 0, c.version.network_id, nullptr);
+  // The ledger accepts the transfer the module built.
+  const StateAuthority authority(m.mda, *net.shards[0]);
+  const auto ok = tier::ledger::validate_transfer(*t, committees, genesis, 0,
+                                                  c.version.network_id, &authority);
+  check(ok.ok, "e2e: validate_transfer accepts the module's transfer");
+  check(t->body.outputs.size() == 2 && t->body.outputs[0].amount == kSupply / 4 &&
+            t->body.outputs[1].owner.id == m.mda &&
+            t->body.outputs[1].amount == kSupply - kSupply / 4,
+        "e2e: payment plus change back to the multisig");
+  const auto no_auth =
+      tier::ledger::validate_transfer(*t, committees, genesis, 0, c.version.network_id, nullptr);
   check(!no_auth.ok, "e2e: module spend refused without authority");
-
-  // An authority that does not cover this tx refuses it.
-  const SetAuthority empty_authority(mda, {});
-  const auto unauth = tier::ledger::validate_transfer(
-      t, committees, genesis, 0, c.version.network_id, &empty_authority);
+  const SetAuthority empty_authority(m.mda, {});
+  const auto unauth = tier::ledger::validate_transfer(*t, committees, genesis, 0,
+                                                      c.version.network_id, &empty_authority);
   check(!unauth.ok, "e2e: unauthorized tx refused");
-
-  // A module input must be keyless: a non-zero owner_pub or witness is rejected
-  // even with a valid authority (one canonical form, no stray fields).
   {
-    tier::ledger::Transfer bad = t;
+    tier::ledger::Transfer bad = *t;
     bad.body.inputs[0].owner_pub = recipient.public_key();
-    // tx_hash changes with the body, so re-point the authority at the new hash.
-    const Digest256 bad_h = tier::codec::transfer_tx_hash(bad.body);
-    const SetAuthority auth2(mda, {bad_h});
-    const auto r = tier::ledger::validate_transfer(
-        bad, committees, genesis, 0, c.version.network_id, &auth2);
+    const SetAuthority auth2(m.mda, {tier::codec::transfer_tx_hash(bad.body)});
+    const auto r = tier::ledger::validate_transfer(bad, committees, genesis, 0,
+                                                   c.version.network_id, &auth2);
     check(!r.ok, "e2e: module input with non-zero owner_pub rejected");
   }
   {
-    tier::ledger::Transfer bad = t;
+    tier::ledger::Transfer bad = *t;
     bad.witnesses[0].fill(0x01);
-    const auto r = tier::ledger::validate_transfer(
-        bad, committees, genesis, 0, c.version.network_id, &authority);
+    const auto r = tier::ledger::validate_transfer(bad, committees, genesis, 0,
+                                                   c.version.network_id, &authority);
     check(!r.ok, "e2e: module input with non-zero witness rejected");
+  }
+
+  // The payment committee commits it; the commit is reported to the shard.
+  const tier::codec::Certificate cert = certify(c, t->body);
+  const auto body_bytes = tier::codec::encode_transfer_body(t->body);
+  const auto cert_bytes = tier::codec::encode_certificate(cert);
+  net.client_broadcast(ms::encode_committed(ByteSpan(body_bytes.data(), body_bytes.size()),
+                                            ByteSpan(cert_bytes.data(), cert_bytes.size())));
+  net.pump();
+  const auto p1 = ms::read_proposal(net.shards[0]->state(), 1);
+  check(p1 && p1->status == ms::Status::executed && !ms::authorizes(net.shards[0]->state(), tx_hash),
+        "e2e: the reported commit settles the proposal");
+
+  // A second spend uses the change coin: its input proof is the first commit,
+  // and the ledger accepts it.
+  const auto t2 = approve_spend(net, m, pay_key(recipient.public_key(), 1000));
+  check(t2 && t2->input_proofs.size() == 1 &&
+            t2->body.inputs[0].source == tier::codec::InputSource::transaction &&
+            t2->body.inputs[0].parent_tx_hash == tx_hash,
+        "e2e: the change coin is spent with its parent commit as proof");
+  if (t2) {
+    const auto ok2 = tier::ledger::validate_transfer(*t2, committees, genesis, 0,
+                                                     c.version.network_id, &authority);
+    check(ok2.ok, "e2e: validate_transfer accepts the spend of the change coin");
   }
 }
 
@@ -335,7 +387,7 @@ int main() {
   test_mda_deterministic();
   test_e2e();
   if (g_failures == 0) {
-    std::puts("all shard+multisig e2e (M3/M4) tests passed");
+    std::puts("all shard+multisig e2e tests passed");
   }
   return g_failures == 0 ? 0 : 1;
 }

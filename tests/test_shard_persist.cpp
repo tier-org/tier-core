@@ -1,10 +1,10 @@
-// Persistence and recovery of a shard's committed log (design section 4): a
-// single-replica (k=1, f=0) shard driven over a durable ShardLog, then torn down
-// and reopened. Covers round-trip recovery (snapshot + log-tail replay rebuilds
-// the exact committed state and seq, and ordering resumes at the next seq),
-// identity binding (a log opened for a different shard is refused), and tamper
-// detection (a corrupted result commitment makes recovery refuse rather than run
-// on a wrong state).
+// Persistence of a shard's log and key-value state (multisig-v2-design.md
+// section 2): a single-replica (k=1, f=0) shard driven over a durable ShardLog,
+// then torn down and reopened. Covers resuming from disk (the state, seq and
+// commitment head written with each commit come back exactly, and ordering
+// resumes at the next seq), identity binding (a log opened for a different
+// shard is refused), the old blob-format database being refused, and a commit
+// at the wrong seq changing nothing.
 #include <unistd.h>
 
 #include <array>
@@ -68,22 +68,31 @@ class ToyCounter final : public tier::state::Module {
   [[nodiscard]] std::uint16_t type_tag() const noexcept override {
     return kToyType;
   }
-  [[nodiscard]] std::vector<Byte> init(ByteSpan /*config*/) const override {
-    return be64_bytes(0);
+  static tier::state::Bytes key() { return {'c'}; }
+  [[nodiscard]] tier::state::WriteSet init(ByteSpan /*config*/) const override {
+    tier::state::WriteSet w;
+    w[key()] = be64_bytes(0);
+    return w;
   }
-  [[nodiscard]] tier::state::ApplyResult apply(ByteSpan state,
+  [[nodiscard]] tier::state::ApplyResult apply(const tier::state::StateView& state,
                                                ByteSpan request) const override {
     tier::state::ApplyResult r;
-    if (state.size() != 8 || request.size() != 8) {
-      r.ok = false;
-      r.state.assign(state.begin(), state.end());
+    const auto cur = state.get(ByteSpan(key().data(), key().size()));
+    if (!cur || cur->size() != 8 || request.size() != 8) {
       return r;
     }
     r.ok = true;
-    r.state = be64_bytes(be64(state) + be64(request));
+    r.writes[key()] =
+        be64_bytes(be64(ByteSpan(cur->data(), cur->size())) + be64(request));
     return r;
   }
 };
+
+std::uint64_t counter(const tier::state::StateView& state) {
+  const auto k = ToyCounter::key();
+  const auto v = state.get(ByteSpan(k.data(), k.size()));
+  return v && v->size() == 8 ? be64(ByteSpan(v->data(), v->size())) : UINT64_MAX;
+}
 
 // A one-member committee with its signer, deterministic for the whole test.
 struct Solo {
@@ -112,23 +121,18 @@ std::optional<cns::ShardLog> open_log(const Solo& s, const std::string& path,
 // return the final counter value. The shard is destroyed on return (scope).
 std::uint64_t run_commits(const ToyCounter& mod, const Solo& s,
                           cns::ShardLog& log,
-                          const std::vector<std::uint64_t>& deltas,
-                          std::uint32_t snapshot_interval,
-                          bool do_checkpoint = true) {
+                          const std::vector<std::uint64_t>& deltas) {
   cns::PbftConfig cfg;
   auto now = cns::Shard::Clock::now();
   cns::Shard shard(
       mod, ByteSpan{}, s.committee, /*self_index=*/0, s.id.signer(), cfg,
-      [](std::uint16_t, const std::vector<Byte>&) {}, &log, snapshot_interval);
+      [](std::uint16_t, const std::vector<Byte>&) {}, &log);
   for (std::uint64_t d : deltas) {
     const auto req = be64_bytes(d);
     shard.submit(now, ByteSpan(req.data(), req.size()));
   }
   check(shard.persist_ok(), "persist_ok after commits");
-  if (do_checkpoint) {
-    check(shard.checkpoint(), "checkpoint at shutdown");
-  }
-  return be64(shard.state());
+  return counter(shard.state());
 }
 
 std::string temp_db(const char* tag) {
@@ -154,18 +158,21 @@ void test_persist_and_recover() {
   const Solo s;
   const std::string path = temp_db("recover");
 
-  // First run: three commits (5 + 7 + 3 = 15), snapshot every 2 commits.
+  // First run: three commits (5 + 7 + 3 = 15).
+  tier::crypto::Digest256 head1{};
   {
     auto log = open_log(s, path, kToyType, nullptr);
     check(log.has_value(), "open fresh log");
-    const std::uint64_t v = run_commits(mod, s, *log, {5, 7, 3}, 2);
+    const std::uint64_t v = run_commits(mod, s, *log, {5, 7, 3});
     check(v == 15, "first run final state");
     check(log->last_seq() == 3, "log has 3 entries");
-    check(log->snapshot().has_value(), "a snapshot was written");
+    check(counter(*log) == 15, "the state on disk is the fold of the log");
+    check(log->head().has_value(), "the commitment head is stored");
+    head1 = log->head().value_or(tier::crypto::Digest256{});
   }
 
-  // Recovery: reopen and build a shard with NO new commits. It must already be
-  // at the recovered state and seq from snapshot + tail replay.
+  // Restart: reopen and build a shard with NO new commits. It must already be
+  // at the state, seq and head on disk.
   {
     auto log = open_log(s, path, kToyType, nullptr);
     check(log.has_value(), "reopen log");
@@ -173,18 +180,18 @@ void test_persist_and_recover() {
     cns::Shard shard(
         mod, ByteSpan{}, s.committee, 0, s.id.signer(), cfg,
         [](std::uint16_t, const std::vector<Byte>&) {}, &*log);
-    check(be64(shard.state()) == 15, "recovered state == 15");
+    check(counter(shard.state()) == 15, "recovered state == 15");
     check(shard.last_committed_seq() == 3, "recovered seq == 3");
+    check(shard.head() == head1, "recovered head");
     check(shard.committed().empty(), "no in-process commits after pure recovery");
 
     // Ordering resumes at seq 4.
     auto now = cns::Shard::Clock::now();
     const auto req = be64_bytes(10);
     shard.submit(now, ByteSpan(req.data(), req.size()));
-    check(be64(shard.state()) == 25, "post-recovery commit advances state");
+    check(counter(shard.state()) == 25, "post-recovery commit advances state");
     check(shard.last_committed_seq() == 4, "post-recovery seq == 4");
     check(log->last_seq() == 4, "log grew to 4");
-    check(shard.checkpoint(), "checkpoint 2");
   }
 
   // Second recovery: the delta-10 commit survived too.
@@ -194,7 +201,7 @@ void test_persist_and_recover() {
     cns::Shard shard(
         mod, ByteSpan{}, s.committee, 0, s.id.signer(), cfg,
         [](std::uint16_t, const std::vector<Byte>&) {}, &*log);
-    check(be64(shard.state()) == 25, "second recovery state == 25");
+    check(counter(shard.state()) == 25, "second recovery state == 25");
     check(shard.last_committed_seq() == 4, "second recovery seq == 4");
   }
 
@@ -217,52 +224,55 @@ void test_identity_mismatch() {
   cleanup(path);
 }
 
-void test_tamper_detection() {
-  const ToyCounter mod;
+// A database of the old blob format (no format=2 marker) is refused with
+// kOldFormat, so the node can move it aside instead of misreading it.
+void test_old_format_refused() {
   const Solo s;
-  const std::string path = temp_db("tamper");
+  const std::string path = temp_db("oldformat");
   {
     auto log = open_log(s, path, kToyType, nullptr);
-    // No snapshot (interval high, no checkpoint): recovery replays seq 1,2 from
-    // init, so the corrupted tail entry is re-folded and checked.
-    (void)run_commits(mod, s, *log, {5, 7}, 100, /*do_checkpoint=*/false);
+    check(log.has_value(), "open fresh log");
   }
-  // Corrupt the certified result commitment of seq 1 directly in the database.
   {
     sqlite3* db = nullptr;
-    check(sqlite3_open(path.c_str(), &db) == SQLITE_OK, "raw open for tamper");
-    const std::array<Byte, 32> zero{};
-    // SQLITE_TRANSIENT/STATIC expand to C-style casts the warning set rejects;
-    // capture one under a local guard (mirrors the repo's sqlite call sites).
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wold-style-cast"
-    // NOLINTNEXTLINE(performance-no-int-to-ptr)
-    const sqlite3_destructor_type transient = SQLITE_TRANSIENT;
-#pragma GCC diagnostic pop
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(db, "UPDATE log SET result_digest=?1 WHERE seq=1", -1, &st,
-                       nullptr);
-    sqlite3_bind_blob(st, 1, zero.data(), static_cast<int>(zero.size()),
-                      transient);
-    check(sqlite3_step(st) == SQLITE_DONE, "tampered seq 1");
-    sqlite3_finalize(st);
+    check(sqlite3_open(path.c_str(), &db) == SQLITE_OK, "raw open");
+    check(sqlite3_exec(db, "DELETE FROM meta WHERE key='format'", nullptr, nullptr,
+                       nullptr) == SQLITE_OK,
+          "drop the format marker");
     sqlite3_close(db);
   }
-  // Recovery must refuse (throw) rather than fold a log it cannot verify.
-  {
-    auto log = open_log(s, path, kToyType, nullptr);
-    check(log.has_value(), "reopen tampered log");
-    cns::PbftConfig cfg;
-    bool threw = false;
-    try {
-      cns::Shard shard(
-          mod, ByteSpan{}, s.committee, 0, s.id.signer(), cfg,
-          [](std::uint16_t, const std::vector<Byte>&) {}, &*log);
-    } catch (const std::exception&) {
-      threw = true;
-    }
-    check(threw, "recovery refuses a tampered log");
-  }
+  std::string err;
+  auto log = open_log(s, path, kToyType, &err);
+  check(!log.has_value() && err == cns::ShardLog::kOldFormat,
+        "an old-format log is refused with kOldFormat");
+  cleanup(path);
+}
+
+// A commit is all-or-nothing: at a wrong seq nothing is written, neither the
+// log entry nor the writes nor the head.
+void test_commit_atomic() {
+  const Solo s;
+  const std::string path = temp_db("atomic");
+  auto log = open_log(s, path, kToyType, nullptr);
+  check(log.has_value(), "open log");
+  tier::state::WriteSet init;
+  init[ToyCounter::key()] = be64_bytes(0);
+  const tier::crypto::Digest256 h0{};
+  check(log->init_state(init, h0), "init state");
+  cns::ShardLog::Entry e;
+  e.seq = 2;  // not last_seq() + 1
+  e.request = be64_bytes(1);
+  tier::state::WriteSet w;
+  w[ToyCounter::key()] = be64_bytes(99);
+  tier::crypto::Digest256 h1{};
+  h1.fill(1);
+  check(!log->commit(e, w, h1), "a commit at the wrong seq is refused");
+  check(counter(*log) == 0 && log->last_seq() == 0 && log->head() == h0,
+        "nothing was written");
+  e.seq = 1;
+  check(log->commit(e, w, h1), "the right seq commits");
+  check(counter(*log) == 99 && log->last_seq() == 1 && log->head() == h1,
+        "entry, writes and head land together");
   cleanup(path);
 }
 
@@ -271,7 +281,8 @@ void test_tamper_detection() {
 int main() {
   test_persist_and_recover();
   test_identity_mismatch();
-  test_tamper_detection();
+  test_old_format_refused();
+  test_commit_atomic();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d shard persist test(s) failed\n", g_failures);
     return 1;

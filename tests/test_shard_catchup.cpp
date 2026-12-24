@@ -57,21 +57,30 @@ constexpr std::uint16_t kToyType = 0x4242;
 class ToyCounter final : public tier::state::Module {
  public:
   [[nodiscard]] std::uint16_t type_tag() const noexcept override { return kToyType; }
-  [[nodiscard]] std::vector<Byte> init(ByteSpan) const override {
-    return be64_bytes(0);
+  static tier::state::Bytes key() { return {'c'}; }
+  [[nodiscard]] tier::state::WriteSet init(ByteSpan) const override {
+    tier::state::WriteSet w;
+    w[key()] = be64_bytes(0);
+    return w;
   }
-  [[nodiscard]] tier::state::ApplyResult apply(ByteSpan state,
+  [[nodiscard]] tier::state::ApplyResult apply(const tier::state::StateView& state,
                                                ByteSpan request) const override {
     tier::state::ApplyResult r;
-    if (state.size() != 8 || request.size() != 8) {
-      r.state.assign(state.begin(), state.end());
+    const auto cur = state.get(ByteSpan(key().data(), key().size()));
+    if (!cur || cur->size() != 8 || request.size() != 8) {
       return r;
     }
     r.ok = true;
-    r.state = be64_bytes(be64(state) + be64(request));
+    r.writes[key()] = be64_bytes(be64(ByteSpan(cur->data(), cur->size())) + be64(request));
     return r;
   }
 };
+
+std::uint64_t counter(const cns::Shard& shard) {
+  const auto k = ToyCounter::key();
+  const auto v = shard.state().get(ByteSpan(k.data(), k.size()));
+  return v && v->size() == 8 ? be64(ByteSpan(v->data(), v->size())) : UINT64_MAX;
+}
 
 struct Net {
   std::size_t n;
@@ -156,7 +165,7 @@ void test_catchup() {
 
   // Replicas 0..2 committed everything; replica 3 saw nothing.
   check(net.shards[0]->last_committed_seq() == deltas.size(), "healthy committed all");
-  check(be64(net.shards[0]->state()) == expect, "healthy state correct");
+  check(counter(*net.shards[0]) == expect, "healthy state correct");
   check(net.shards[3]->last_committed_seq() == 0, "down replica is behind");
 
   // Catch-up: replica 3 asks a peer and applies the verified reply.
@@ -168,10 +177,12 @@ void test_catchup() {
       net.shards[3]->apply_sync(net.now, ByteSpan(resp.data(), resp.size()));
   check(applied == deltas.size(), "all tail entries applied");
   check(net.shards[3]->last_committed_seq() == deltas.size(), "caught up to tip");
-  check(be64(net.shards[3]->state()) == expect, "caught-up state matches");
+  check(counter(*net.shards[3]) == expect, "caught-up state matches");
 
-  // Durable too: the caught-up entries are in replica 3's own log.
+  // Durable too: the caught-up entries are in replica 3's own log, and its
+  // commitment chain matches a replica that ordered them itself.
   check(net.logs[3].last_seq() == deltas.size(), "caught-up log is durable");
+  check(net.shards[3]->head() == net.shards[0]->head(), "commitment chains agree");
 
   // Idempotent: applying the same response again changes nothing.
   const std::size_t again =
@@ -244,7 +255,7 @@ void test_catchup_large_gap() {
   check(trimmed, "a long gap is served in trimmed responses");
   check(rounds > 1, "catch-up took several rounds");
   check(net.shards[3]->last_committed_seq() == kRounds, "large gap caught up");
-  check(be64(net.shards[3]->state()) == expect, "large-gap state matches");
+  check(counter(*net.shards[3]) == expect, "large-gap state matches");
 }
 
 }  // namespace

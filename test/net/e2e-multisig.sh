@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# Multisig gate: the genesis 2-of-4 multisig spent through the live committee
-# and its shard, with the `tier` client, as on mainnet.
+# Multisig gate: the genesis 2-of-4 multisig (v2: on-chain proposals, the
+# shard executes) driven through the live committee with the `tier` client,
+# as on mainnet. Nobody but the voters acts: the validators submit the
+# transfers the shard authorizes and report the commits back.
 #
 #   1. signer 1 proposes a payment to bob, signer 2 approves: the shard
-#      authorizes it, the spend commits, bob receives it.
-#   2. the committed spend is settled: once the signers report it, it leaves
-#      the shard state ("authorized spends so far: 0"), so the state does not
-#      grow with the number of spends.
-#   3. while a proposal holds the multisig's only coin, another signer cannot
-#      start a second spend of it (one spend per coin); signer 2 approves the
-#      first, it commits.
-#   4. bob pays into the multisig; the multisig then pays more than either of
-#      its two coins holds - one transfer with TWO INPUTS, approved by signer 4.
-#   5. a shard state larger than one peer frame (64 KiB): 32 open set-config
-#      proposals of 64 members each (~66 KB). Every read of the state is then
-#      served in chunks; show, propose, approve and settle still work.
+#      executes it, bob receives it; the change is back in the multisig.
+#   2. ten tokens, twenty approved proposals of one token: ten execute, ten
+#      fail for funds; nothing is paid twice and nothing hangs.
+#   3. reject: three signers against (more than n - t) end a proposal.
+#   4. withdraw: the creator withdraws, a later vote is refused.
+#   5. bob pays into the multisig: the shard takes it in by itself.
+#   6. a payout list of 1000 payments (CSV): one proposal, executed with
+#      fan-out across many transfers, every payment delivered.
+#   7. a signer change (threshold 3): an open proposal of the old set turns
+#      stale, the next spend needs three approvals.
 #
 # Topology (docker-compose.multisig.yml): four validators on the packaged
 # "validator" preset and one client node, bob. Keys and genesis are the
@@ -23,7 +23,7 @@
 # Env:
 #   READY_TIMEOUT    seconds to wait for validators / shard / bob (default 60).
 #   SETTLE_SECONDS   seconds to let directory enrollments propagate (default 10).
-#   DELIVERY_TIMEOUT seconds to wait for a coin to arrive (default 40).
+#   DELIVERY_TIMEOUT seconds to wait for a coin to arrive (default 60).
 #   TIERD_BIN/TIERCTL_BIN/TIER_BIN  reuse prebuilt binaries (see build.sh);
 #                    TIER_BIN is required with them, the gate drives `tier`.
 set -euo pipefail
@@ -35,7 +35,7 @@ project="tier-multisig-e2e"
 compose_file="docker-compose.multisig.yml"
 ready_timeout="${READY_TIMEOUT:-60}"
 settle_seconds="${SETTLE_SECONDS:-10}"
-delivery_timeout="${DELIVERY_TIMEOUT:-40}"
+delivery_timeout="${DELIVERY_TIMEOUT:-60}"
 work="$here/.work-multisig"
 pass="e2e-pass"
 signers="val1 val2 val3 val4"
@@ -56,13 +56,11 @@ if [ ! -x "$here/bin/tier" ]; then
 fi
 
 emission=1000000000000000000  # the genesis coin of the multisig
-pay1=$((emission - 1000))     # multisig -> bob, leaves 1000
-pay2=100                      # multisig -> bob, leaves 900
-back=600                      # bob -> multisig: a second coin
-pay3=1400                     # multisig -> bob from both coins (900 + 600)
-back2=600                     # bob -> multisig again (coins 100 + 600)
-pay4=650                      # multisig -> bob over the large state
-big_proposals=32              # x (64 members x 32 B + headers) > 64 KiB
+pay1=$((emission - 10))       # multisig -> bob, leaves 10
+small=20                      # proposals of 1 token over a balance of 10
+deposit=5000                  # bob -> multisig
+payout_n=1000                 # payments in one payout list
+payout_each=3
 
 echo "== staging the node configs =="
 rm -rf "$work"; mkdir -p "$work"
@@ -124,18 +122,25 @@ wallet_balance() {  # $1 = service, $2 = label
   v="$(t "$1" wallet balance "$2" 2>/dev/null | sed -n 's/^asset 0: \([0-9]*\).*/\1/p' | head -n1)"
   echo "${v:-0}"
 }
-ms_balance() {  # $1 = service -> "amount coins"
-  local line
-  line="$(t "$1" wallet multisig balance "$ms" 2>/dev/null \
-    | sed -n 's/^asset 0: \([0-9]*\) in \([0-9]*\) coin(s)/\1 \2/p' | head -n1)"
-  echo "${line:-0 0}"
+ms_free() {  # -> the multisig's spendable asset 0 (as the shard holds it)
+  local v
+  v="$(t val1 wallet multisig balance "$ms" 2>/dev/null \
+    | sed -n 's/^  asset 0: \([0-9]*\) spendable.*/\1/p' | head -n1)"
+  echo "${v:-0}"
+}
+ms_settled() {  # -> 1 when no change is on its way back and nothing is owed
+  if t val1 wallet multisig balance "$ms" 2>/dev/null | grep -q "on its way back\|owed to"; then
+    echo 0
+  else
+    echo 1
+  fi
 }
 
-# Every signer takes in the parcels it was sent (multisig coins, settle).
+# Every signer takes in what it was sent (directory enrollments on first use).
 sync_signers() {
   local s
   for s in $signers; do
-    t "$s" wallet receive signer --wait 2 >/dev/null 2>&1 || true
+    t "$s" wallet receive signer --wait 1 >/dev/null 2>&1 || true
   done
 }
 
@@ -150,45 +155,72 @@ receive_until() {  # $1 svc, $2 label, $3 want
   done
 }
 
-authorized_in_state() {  # -> the shard's count of authorized, unsettled spends
-  t val1 wallet multisig show "$ms" 2>/dev/null \
-    | sed -n 's/^  authorized spends so far: \([0-9]*\)/\1/p' | head -n1
-}
-
-# The signers sync until the multisig shows `amount` in `coins` coins to
-# signer 1 and the shard state holds no authorized spend (all settled).
-wait_ms_state() {  # $1 = amount, $2 = coins
-  local deadline amount coins auth
+# Wait until the multisig holds `want` spendable with nothing in flight.
+wait_ms_free() {  # $1 = want
+  local deadline got
   deadline=$(( $(date +%s) + delivery_timeout ))
   while :; do
-    sync_signers
-    read -r amount coins <<<"$(ms_balance val1)"
-    auth="$(authorized_in_state)"
-    if [ "$amount" = "$1" ] && [ "$coins" = "$2" ] && [ "${auth:-x}" = 0 ]; then
-      return 0
-    fi
+    got="$(ms_free)"
+    [ "$got" = "$1" ] && [ "$(ms_settled)" = 1 ] && return 0
     if [ "$(date +%s)" -ge "$deadline" ]; then
-      echo "  (multisig $amount in $coins coin(s), want $1 in $2; authorized in state: ${auth:-?}, want 0)"
+      echo "  (multisig spendable=$got want=$1)"
+      t val1 wallet multisig balance "$ms" 2>&1 || true
       return 1
     fi
+    sleep 1
   done
 }
 
-open_proposals() {  # -> the shard's count of open proposals ("" if unreadable)
-  t val1 wallet multisig show "$ms" 2>/dev/null \
-    | sed -n 's/^  open proposals: \([0-9]*\)/\1/p' | head -n1
+status_of() {  # $1 = proposal id -> its status word
+  t val1 wallet multisig proposal "$ms" "$1" 2>/dev/null \
+    | sed -n 's/^  #[0-9]* *\([a-z]*\) .*/\1/p' | head -n1
 }
 
-# Propose on $1 (signer) a payment of $2 to $3; prints the output, sets
-# `proposal` to the tx hash.
+wait_status() {  # $1 = id, $2 = status
+  local deadline st
+  deadline=$(( $(date +%s) + delivery_timeout ))
+  while :; do
+    st="$(status_of "$1")"
+    [ "$st" = "$2" ] && return 0
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "  (#$1 is ${st:-unreadable}, want $2)"; return 1; }
+    sleep 1
+  done
+}
+
+wait_ended() {  # $1 = id: until it is neither open nor executing
+  local deadline st
+  deadline=$(( $(date +%s) + delivery_timeout ))
+  while :; do
+    st="$(status_of "$1")"
+    case "$st" in
+      executed|failed|rejected|withdrawn|stale) return 0 ;;
+    esac
+    [ "$(date +%s)" -ge "$deadline" ] && { echo "  (#$1 is ${st:-unreadable})"; return 1; }
+    sleep 1
+  done
+}
+
+# Propose on $1 (signer) a payment of $2 to $3 (or "--csv <file>" as $2 $3);
+# prints the output, sets `proposal` to its number.
 proposal=""
 propose() {
   local out
-  out="$(t "$1" wallet multisig send signer "$ms" "$3" "$2" 2>&1)" || {
+  out="$(t "$1" wallet multisig propose signer "$ms" "$3" "$2" 2>&1)" || {
     printf '%s\n' "$out"; proposal=""; return 1; }
-  printf '%s\n' "$out"
-  proposal="$(printf '%s\n' "$out" | sed -n 's/^proposal \([0-9a-f]\{64\}\) .*/\1/p' | head -n1)"
+  printf '%s\n' "$out" | tail -n 3
+  proposal="$(printf '%s\n' "$out" | sed -n 's/^proposal #\([0-9]*\): .*/\1/p' | tail -n1)"
   [ -n "$proposal" ]
+}
+propose_csv() {  # $1 = signer, $2 = file inside the container
+  local out
+  out="$(t "$1" wallet multisig propose signer "$ms" --csv "$2" 2>&1)" || {
+    printf '%s\n' "$out"; proposal=""; return 1; }
+  printf '%s\n' "$out" | tail -n 3
+  proposal="$(printf '%s\n' "$out" | sed -n 's/^proposal #\([0-9]*\): .*/\1/p' | tail -n1)"
+  [ -n "$proposal" ]
+}
+vote() {  # $1 = signer svc, $2 = approve|reject, $3 = id
+  t "$1" wallet multisig "$2" signer "$ms" "$3" --yes 2>&1
 }
 
 echo "== bringing up 4 validators + bob =="
@@ -221,7 +253,6 @@ if [ -z "$ms_addr" ]; then
   echo "FAIL: the genesis multisig is not tracked as '$ms'"; exit 1
 fi
 
-# First connect: each identity delegates to its node and publishes its record.
 echo "== first connect of every identity =="
 sync_signers
 t bob wallet receive bob --wait 1 >/dev/null 2>&1 || true
@@ -231,17 +262,21 @@ sleep "$settle_seconds"
 echo
 echo "== 1. signer 1 proposes $pay1 to bob, signer 2 approves =="
 if propose val1 "$pay1" "$bob_addr"; then
-  ok "signer 1 opened proposal $proposal"
+  ok "signer 1 opened proposal #$proposal"
 else
   bad "signer 1 could not propose"
 fi
-if [ -n "$proposal" ]; then
-  out="$(t val2 wallet multisig approve signer "$ms" "$proposal" --yes 2>&1 || true)"
-  printf '%s\n' "$out"
-  if printf '%s\n' "$out" | grep -q "^committed tx $proposal"; then
-    ok "signer 2's approval authorized it and the spend committed"
+first="$proposal"
+if [ -n "$first" ]; then
+  out="$(vote val2 approve "$first" || true)"
+  printf '%s\n' "$out" | tail -n 3
+  if wait_status "$first" executed; then
+    ok "signer 2's approval executed it (no client submitted anything)"
   else
-    bad "the approved spend did not commit"
+    bad "the approved proposal did not execute"
+  fi
+  if ! printf '%s\n' "$out" | grep -q "^delivered"; then
+    t val2 wallet multisig deliver signer "$ms" "$first" || true
   fi
 fi
 if receive_until bob bob "$pay1"; then
@@ -249,167 +284,185 @@ if receive_until bob bob "$pay1"; then
 else
   bad "bob did not receive the multisig payment"
 fi
-
-echo
-echo "== 2. the committed spend leaves the shard state (settle) =="
-if wait_ms_state 1000 1; then
-  ok "multisig keeps one change coin of 1000; the spend is settled (none authorized in state)"
+if wait_ms_free 10; then
+  ok "the change (10) is back in the multisig"
 else
-  bad "multisig change or settle wrong after spend 1"
+  bad "multisig change wrong after payment 1"
 fi
 
 echo
-echo "== 3. one spend per coin: a second proposal on the held coin is refused =="
-if propose val1 "$pay2" "$bob_addr"; then
-  ok "signer 1 opened proposal $proposal"
-else
-  bad "signer 1 could not propose"
-fi
-held="$proposal"
-if out="$(t val3 wallet multisig send signer "$ms" "$bob_addr" 50 2>&1)"; then
-  printf '%s\n' "$out"
-  bad "signer 3 started a second spend of the held coin"
-else
-  printf '%s\n' "$out"
-  if printf '%s\n' "$out" | grep -q "are skipped"; then
-    ok "signer 3's spend refused: the only coin is held by the open proposal"
-  else
-    bad "signer 3's spend failed for another reason"
+echo "== 2. $small approved proposals of 1 over a balance of 10 =="
+ids=()
+for i in $(seq 1 "$small"); do
+  if propose val1 1 "$bob_addr" >/dev/null; then
+    ids+=("$proposal")
   fi
+done
+if [ "${#ids[@]}" -eq "$small" ]; then
+  ok "$small proposals open (no pending limit)"
+else
+  bad "only ${#ids[@]} of $small proposals opened"
 fi
-if [ -n "$held" ]; then
-  out="$(t val2 wallet multisig approve signer "$ms" "$held" --yes 2>&1 || true)"
-  printf '%s\n' "$out"
-  if printf '%s\n' "$out" | grep -q "^committed tx $held"; then
-    ok "the first proposal committed"
-  else
-    bad "the first proposal did not commit"
-  fi
+for id in "${ids[@]}"; do
+  vote val2 approve "$id" >/dev/null || true
+done
+executed=0; failed=0
+for id in "${ids[@]}"; do
+  wait_ended "$id" || true
+  case "$(status_of "$id")" in
+    executed) executed=$((executed + 1)) ;;
+    failed) failed=$((failed + 1)) ;;
+  esac
+done
+if [ "$executed" -eq 10 ] && [ "$failed" -eq 10 ]; then
+  ok "ten executed, ten failed for funds"
+else
+  bad "executed=$executed failed=$failed (want 10 and 10)"
 fi
-want_bob=$((pay1 + pay2))
+for id in "${ids[@]}"; do
+  t val2 wallet multisig deliver signer "$ms" "$id" >/dev/null 2>&1 || true
+done
+want_bob=$((pay1 + 10))
 if receive_until bob bob "$want_bob"; then
-  ok "bob received $pay2 (balance $want_bob)"
+  ok "bob received exactly 10 more"
 else
-  bad "bob did not receive the second multisig payment"
+  bad "bob's balance after the ten payments is wrong"
+fi
+if wait_ms_free 0; then
+  ok "the multisig is drained to 0, nothing in flight"
+else
+  bad "multisig balance wrong after the ten payments"
 fi
 
 echo
-echo "== 4. a two-input multisig spend =="
-out="$(t bob wallet pay bob "$ms_addr" "$back" 2>&1 || true)"
+echo "== 3. reject: three against =="
+propose val1 1 "$bob_addr" >/dev/null || true
+rej="$proposal"
+vote val2 reject "$rej" >/dev/null || true
+vote val3 reject "$rej" >/dev/null || true
+if [ "$(status_of "$rej")" = active ]; then
+  ok "two against (n - t) keep it open"
+else
+  bad "#$rej is $(status_of "$rej") after two against"
+fi
+vote val4 reject "$rej" >/dev/null || true
+if wait_status "$rej" rejected; then
+  ok "three against reject it"
+else
+  bad "#$rej was not rejected"
+fi
+
+echo
+echo "== 4. withdraw =="
+propose val1 1 "$bob_addr" >/dev/null || true
+wd="$proposal"
+if t val1 wallet multisig withdraw signer "$ms" "$wd" && wait_status "$wd" withdrawn; then
+  ok "the creator withdrew #$wd"
+else
+  bad "withdraw of #$wd failed"
+fi
+if vote val2 approve "$wd" >/dev/null; then
+  bad "a vote on a withdrawn proposal was accepted"
+else
+  ok "a vote on the withdrawn proposal is refused"
+fi
+
+echo
+echo "== 5. bob pays $deposit into the multisig =="
+out="$(t bob wallet pay bob "$ms_addr" "$deposit" 2>&1 || true)"
 printf '%s\n' "$out"
 if printf '%s\n' "$out" | grep -q "^committed tx"; then
-  ok "bob paid $back into the multisig"
+  ok "bob paid $deposit into the multisig"
 else
   bad "bob's payment into the multisig failed"
 fi
-want_bob=$((want_bob - back))
-if wait_ms_state $((900 + back)) 2; then
-  ok "multisig holds two coins (900 + $back); spend 2 settled"
+want_bob=$((want_bob - deposit))
+if wait_ms_free "$deposit"; then
+  ok "the shard took the deposit in by itself"
 else
-  bad "multisig coins or settle wrong before the two-input spend"
-fi
-if propose val1 "$pay3" "$bob_addr"; then
-  if printf '%s\n' "$(t val1 wallet multisig show "$ms" 2>/dev/null)" | grep -q "$proposal"; then
-    ok "signer 1 opened proposal $proposal"
-  else
-    bad "proposal $proposal is not in the shard state"
-  fi
-else
-  bad "signer 1 could not propose $pay3 from two coins"
-fi
-if [ -n "$proposal" ]; then
-  out="$(t val4 wallet multisig approve signer "$ms" "$proposal" --yes 2>&1 || true)"
-  printf '%s\n' "$out"
-  if printf '%s\n' "$out" | grep -q "^committed tx $proposal"; then
-    ok "signer 4's approval committed the two-input spend"
-  else
-    bad "the two-input spend did not commit"
-  fi
-fi
-want_bob=$((want_bob + pay3))
-if receive_until bob bob "$want_bob"; then
-  ok "bob received $pay3 (balance $want_bob)"
-else
-  bad "bob did not receive the two-input payment"
-fi
-if wait_ms_state 100 1; then
-  ok "multisig keeps one change coin of 100; all three spends settled"
-else
-  bad "multisig change or settle wrong after the two-input spend"
+  bad "the deposit did not reach the multisig balance"
 fi
 
 echo
-echo "== 5. a shard state larger than one peer frame =="
-# Rotations nobody approves: each carries 64 member keys (2 KiB) in the state.
-# The keys need not be real; a proposal is only stored until it is approved.
-opened=0
-for p in $(seq 1 "$big_proposals"); do
-  args=()
-  for i in $(seq 1 64); do
-    args+=(--member "$(printf '%02x%062x' "$p" "$i")")
-  done
-  if t val1 wallet multisig set-config signer "$ms" --threshold 1 "${args[@]}" \
-      >/dev/null 2>&1; then
-    opened=$((opened + 1))
-  fi
+echo "== 6. a payout list of $payout_n payments =="
+csv="$work/payout.csv"
+: >"$csv"
+for i in $(seq 1 "$payout_n"); do
+  echo "$bob_addr,$payout_each" >>"$csv"
 done
-deadline=$(( $(date +%s) + delivery_timeout ))
-n=""
-while :; do
-  n="$(open_proposals)"
-  [ "${n:-0}" -ge "$big_proposals" ] && break
-  [ "$(date +%s)" -ge "$deadline" ] && break
-  sleep 1
-done
-if [ "$opened" -eq "$big_proposals" ] && [ "${n:-0}" -ge "$big_proposals" ]; then
-  ok "$big_proposals large proposals open; the state (>64 KiB) is read in chunks"
+compose cp "$csv" val1:/tmp/payout.csv
+if propose_csv val1 /tmp/payout.csv; then
+  ok "one proposal #$proposal holds $payout_n payments"
 else
-  bad "large proposals: $opened submitted, ${n:-unreadable} open in the state"
+  bad "the payout list was not proposed"
 fi
-out="$(t bob wallet pay bob "$ms_addr" "$back2" 2>&1 || true)"
-printf '%s\n' "$out"
-if printf '%s\n' "$out" | grep -q "^committed tx"; then
-  ok "bob paid $back2 into the multisig"
-else
-  bad "bob's second payment into the multisig failed"
-fi
-want_bob=$((want_bob - back2))
-if wait_ms_state $((100 + back2)) 2; then
-  ok "multisig holds two coins (100 + $back2) over the large state"
-else
-  bad "multisig coins or settle wrong over the large state"
-fi
-if propose val1 "$pay4" "$bob_addr"; then
-  ok "signer 1 opened proposal $proposal over the large state"
-else
-  bad "signer 1 could not propose over the large state"
-fi
-if [ -n "$proposal" ]; then
-  out="$(t val3 wallet multisig approve signer "$ms" "$proposal" --yes 2>&1 || true)"
-  printf '%s\n' "$out"
-  if printf '%s\n' "$out" | grep -q "^committed tx $proposal"; then
-    ok "signer 3's approval committed the spend over the large state"
+big="$proposal"
+if [ -n "$big" ]; then
+  vote val3 approve "$big" | tail -n 2 || true
+  if wait_status "$big" executed; then
+    ok "the payout executed"
   else
-    bad "the spend over the large state did not commit"
+    bad "the payout did not execute"
   fi
+  out="$(t val3 wallet multisig deliver signer "$ms" "$big" 2>&1 || true)"
+  printf '%s\n' "$out"
 fi
-want_bob=$((want_bob + pay4))
+want_bob=$((want_bob + payout_n * payout_each))
 if receive_until bob bob "$want_bob"; then
-  ok "bob received $pay4 (balance $want_bob)"
+  ok "bob received all $payout_n payments"
 else
-  bad "bob did not receive the payment over the large state"
+  bad "bob did not receive the whole payout"
 fi
-if wait_ms_state $((100 + back2 - pay4)) 1; then
-  ok "multisig keeps one change coin of $((100 + back2 - pay4)); settled over the large state"
+if wait_ms_free $((deposit - payout_n * payout_each)); then
+  ok "the multisig keeps the exact rest"
 else
-  bad "multisig change or settle wrong over the large state"
+  bad "multisig balance wrong after the payout"
+fi
+
+echo
+echo "== 7. signer change: threshold 3 =="
+propose val1 1 "$bob_addr" >/dev/null || true
+old="$proposal"
+members=()
+for s in $signers; do
+  members+=(--member "$(t "$s" wallet id show signer | tail -n1)")
+done
+out="$(t val1 wallet multisig set-config signer "$ms" --threshold 3 "${members[@]}" 2>&1 || true)"
+printf '%s\n' "$out" | tail -n 3
+cfg="$(printf '%s\n' "$out" | sed -n 's/^  proposal #\([0-9]*\);.*/\1/p' | head -n1)"
+if [ -n "$cfg" ]; then
+  vote val2 approve "$cfg" >/dev/null || true
+fi
+if [ -n "$cfg" ] && wait_status "$cfg" executed; then
+  ok "the signer change is applied"
+else
+  bad "the signer change was not applied"
+fi
+if wait_status "$old" stale; then
+  ok "the old set's open proposal is stale"
+else
+  bad "#$old is not stale"
+fi
+propose val1 1 "$bob_addr" >/dev/null || true
+three="$proposal"
+vote val2 approve "$three" >/dev/null || true
+if [ "$(status_of "$three")" = active ]; then
+  ok "two approvals no longer pass"
+else
+  bad "#$three is $(status_of "$three") after two approvals"
+fi
+vote val3 approve "$three" >/dev/null || true
+if wait_status "$three" executed; then
+  ok "the third approval executes it"
+else
+  bad "#$three did not execute with three approvals"
 fi
 
 echo
 if [ "$failures" -eq 0 ]; then
-  echo "multisig e2e OK: propose/approve/commit, settle, one spend per coin, a"
-  echo "two-input spend and a state larger than a peer frame all held through"
-  echo "the live committee and shard"
+  echo "multisig e2e OK: execute without clients, failed-for-funds, reject,"
+  echo "withdraw, deposits, a 1000-payment payout and a signer change all held"
+  echo "through the live committee and shard"
   exit 0
 fi
 echo "multisig e2e FAILED: $failures check(s) failed"

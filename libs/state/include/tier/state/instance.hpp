@@ -2,41 +2,38 @@
 
 #include <vector>
 
+#include "tier/crypto/primitives.hpp"
+#include "tier/state/kv.hpp"
 #include "tier/state/module.hpp"
 
 namespace tier::state {
 
-// A single live module instance: its module plus the current folded state. This
-// is the pure fold `state' = apply(state, request)` with reject handling, and
-// nothing more - no persistence, no ordering, no consensus.
-//
-// In M0 the caller supplies the request order (tests, an in-memory log); M2's
-// shard consensus will drive the exact same submit() with the consensus-ordered
-// sequence, so the state machine proven here is the state machine that runs
-// under consensus. The instance borrows the Module (owned by the registry) for
-// its whole lifetime.
+// A single live module instance held in memory: its module, its key-value
+// state and the head of its commitment chain. This is the pure fold
+// `state' = state + apply(state, request).writes` with reject handling, and
+// nothing more - no persistence, no ordering, no consensus. Tests and fuzzers
+// drive it directly; the shard runs the same fold over its durable store.
+// The instance borrows the Module for its whole lifetime.
 class Instance {
  public:
-  Instance(const Module& module, std::vector<Byte> state) noexcept
-      : module_(&module), state_(std::move(state)) {}
+  // A fresh instance from its creation config (module.init(config)). Throws
+  // tier::codec::CodecError on a malformed config.
+  Instance(const Module& module, ByteSpan config);
 
-  // Create a fresh instance from its creation config (module.init(config)).
-  // Throws tier::codec::CodecError on a malformed config.
-  static Instance create(const Module& module, ByteSpan config) {
-    return Instance(module, module.init(config));
-  }
-
-  // Apply the next ordered request. On ok the state advances and the emitted
-  // outputs are returned; on reject the state is unchanged and outputs empty.
+  // Apply the next ordered request. On ok its writes land in the state, the
+  // commitment chain advances and the outputs are returned; on reject the
+  // state is unchanged and writes/outputs are empty.
   ApplyResult submit(ByteSpan request);
 
-  [[nodiscard]] ByteSpan state() const noexcept {
-    return ByteSpan(state_.data(), state_.size());
+  [[nodiscard]] const StateView& state() const noexcept { return store_; }
+  [[nodiscard]] const tier::crypto::Digest256& head() const noexcept {
+    return head_;
   }
 
  private:
   const Module* module_;
-  std::vector<Byte> state_;
+  MemStore store_;
+  tier::crypto::Digest256 head_{};
 };
 
 }  // namespace tier::state

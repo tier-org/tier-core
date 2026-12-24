@@ -18,7 +18,10 @@
 #include "tier/crypto/identity.hpp"
 #include "tier/crypto/primitives.hpp"
 #include "tier/ledger/spend.hpp"  // ModuleAuthority, Owner
+#include "tier/codec/certificate.hpp"
+#include "tier/codec/transfer.hpp"
 #include "tier/modules/multisig/multisig.hpp"
+#include "tier/state/kv.hpp"
 
 // The node's binding between the stateful-module shard (libs/consensus) and the
 // daemon's transport (libs/net). It is transport-agnostic: all network effects
@@ -45,7 +48,7 @@ using tier::crypto::Digest256;
 // current state each call, so it tracks the shard as it advances.
 class MultisigAuthority final : public tier::ledger::ModuleAuthority {
  public:
-  using StateFn = std::function<tier::codec::ByteSpan()>;
+  using StateFn = std::function<const tier::state::StateView&()>;
   MultisigAuthority(Digest256 mda, StateFn state)
       : mda_(mda), state_(std::move(state)) {}
   [[nodiscard]] bool authorizes(const tier::codec::Owner& owner,
@@ -66,20 +69,24 @@ class ShardService {
                                     const std::vector<tier::crypto::Byte>& bytes)>;
 
   // Build the service: the genesis committee, our identity (must be a committee
-  // member), the multisig instance's INITIAL members+threshold and its random
-  // creation salt (the MDA seed) - all three from the genesis module entry - the
-  // shard log path ("" = in-memory, tests), and the send function. Returns
-  // nullptr with *error set when we are not a committee member or the log cannot
-  // open.
+  // member), the multisig instance's INITIAL signers and its random creation
+  // salt (the MDA seed) - from the genesis module entry - the genesis coins the
+  // instance owns, the shard log path ("" = in-memory, tests), and the send
+  // function. Returns nullptr with *error set when we are not a committee
+  // member or the log cannot open (a log of the old format: error starts with
+  // ShardLog::kOldFormat, so the caller can move it aside and retry).
   static std::unique_ptr<ShardService> create(
       const tier::codec::CommitteeVersion& committee,
-      const tier::crypto::NodeIdentity& identity, std::uint16_t threshold,
-      const std::vector<tier::crypto::Ed25519PublicKey>& members,
-      const Digest256& salt, const std::string& log_path, SendFn send,
-      std::string* error);
+      const tier::crypto::NodeIdentity& identity,
+      const tier::modules::multisig::SignerConfig& signers, const Digest256& salt,
+      const std::vector<tier::modules::multisig::GenesisCoin>& coins,
+      const std::string& log_path, SendFn send, std::string* error);
 
   ShardService(const ShardService&) = delete;
   ShardService& operator=(const ShardService&) = delete;
+  ShardService(ShardService&&) = delete;
+  ShardService& operator=(ShardService&&) = delete;
+  ~ShardService() = default;
 
   // Advance timers and periodically poll a peer for any committed tail we are
   // missing (catch-up). Call each poll with the current time.
@@ -90,9 +97,36 @@ class ShardService {
   void handle(Clock::time_point now, const PeerId& from,
               tier::codec::ByteSpan control_bytes);
 
-  // Submit a client request (an encoded multisig approve) into the shard, as if
-  // it arrived from a client - for a local admin path.
+  // Submit a request into the shard, as if it arrived from a client.
   void submit(Clock::time_point now, tier::codec::ByteSpan request);
+
+  // This validator committed a transfer (the payment layer's commit): when it
+  // pays the multisig or spends one of its coins, report it to the shard
+  // (multisig kOpCommitted) so the coins settle, the change and payments come
+  // in, and execution continues - without any client. Every validator reports;
+  // the shard takes the first and refuses the repeats.
+  void on_transfer_committed(Clock::time_point now,
+                             const tier::codec::TransferBody& body,
+                             const tier::codec::Certificate& cert);
+
+  // Execution without clients: the transfers the shard authorizes are handed
+  // to `submit` (the node wires it to its TransferProxy), which drives them
+  // through the payment committee; their commits come back through
+  // on_transfer_committed. Right after a commit one validator (picked by the
+  // transfer hash) submits a new transfer; every validator resubmits the
+  // transfers still in flight every kResubmitInterval, so a payout continues
+  // when that validator is down or a submit was lost.
+  using SubmitTransferFn = std::function<void(const tier::ledger::Transfer&)>;
+  void set_transfer_submitter(SubmitTransferFn submit) {
+    submit_transfer_ = std::move(submit);
+  }
+  static constexpr std::chrono::seconds kResubmitInterval{20};
+  static constexpr std::size_t kResubmitBatch = 32;
+
+  // The committed module state.
+  [[nodiscard]] const tier::state::StateView& state() const {
+    return shard_->state();
+  }
 
   [[nodiscard]] const Digest256& mda() const noexcept { return mda_; }
   [[nodiscard]] const tier::ledger::ModuleAuthority& authority() const noexcept {
@@ -102,17 +136,13 @@ class ShardService {
   [[nodiscard]] std::uint64_t last_committed_seq() const {
     return shard_->last_committed_seq();
   }
-  bool checkpoint() { return shard_->checkpoint(); }
 
   // Envelope kinds inside a shard_message payload (after the ControlType byte).
-  // kQuery [nonce:8][offset:4] asks a replica for one chunk of its encoded
-  // state; it answers kState [nonce:8][mda:32][seq:8][total:4][offset:4]
-  // [chunk...], at most kStateChunk bytes of state from `offset` (read by
-  // TransferProxy::on_shard_state, which needs > f matching answers before it
-  // trusts one). The state can outgrow a peer frame (64 KiB), so a reader
-  // fetches chunks until it has `total` bytes, all at one seq. The legacy
-  // kQuery [nonce:8] is still answered with the whole state
-  // ([nonce][mda][seq][state]) when that fits a frame.
+  // kQuery [nonce:8][query] asks a replica a multisig query
+  // (multisig::answer_query); it answers kState [nonce:8][mda:32][seq:8]
+  // [result], read by TransferProxy::on_shard_state, which needs > 1/3 of the
+  // committee weight on one identical result before it trusts it. A result is
+  // always far below one peer frame (multisig::kMaxQueryResult).
   enum class Kind : std::uint8_t {
     kPbft = 0,
     kSync = 1,
@@ -121,17 +151,10 @@ class ShardService {
     kState = 4
   };
 
-  // State bytes per kState chunk: the reply plus its headers stays well inside
-  // one peer frame (net::kMaxFrameLen).
-  static constexpr std::size_t kStateChunk = std::size_t{56} * 1024;
-
-  // Our folded state and the last committed sequence it reflects (legacy
-  // whole-state reply).
-  [[nodiscard]] std::vector<tier::crypto::Byte> state_reply_payload(
-      tier::codec::ByteSpan nonce) const;
-  // One chunk of it from `offset` (kState chunk reply, see Kind).
-  [[nodiscard]] std::vector<tier::crypto::Byte> state_chunk_payload(
-      tier::codec::ByteSpan nonce, std::uint32_t offset) const;
+  // The kState payload answering `query` with our committed state, or nullopt
+  // for a malformed query.
+  [[nodiscard]] std::optional<std::vector<tier::crypto::Byte>> answer_payload(
+      tier::codec::ByteSpan nonce, tier::codec::ByteSpan query) const;
 
  private:
   ShardService(const tier::codec::CommitteeVersion& committee,
@@ -146,7 +169,7 @@ class ShardService {
   void send_framed(const PeerId& to, Kind kind, tier::codec::ByteSpan payload);
   [[nodiscard]] std::optional<std::uint16_t> index_of(const PeerId& from) const;
 
-  tier::modules::multisig::MultisigModule module_;
+  tier::modules::multisig::MultisigModule module_;  // built with committee_
   tier::crypto::NodeIdentity identity_;  // copy: its signer must outlive shard_
   tier::codec::CommitteeVersion committee_;
   std::uint16_t self_index_ = 0;
@@ -160,6 +183,12 @@ class ShardService {
   std::unique_ptr<MultisigAuthority> authority_;
   Clock::time_point last_sync_{};
   std::uint16_t next_sync_peer_ = 0;
+  // Client-free execution (see set_transfer_submitter).
+  void submit_transfers(Clock::time_point now);
+  SubmitTransferFn submit_transfer_;
+  std::vector<Digest256> to_submit_;  // authorized since the last tick
+  Clock::time_point last_resubmit_{};
+  Digest256 resubmit_from_{};
 };
 
 }  // namespace tier::node

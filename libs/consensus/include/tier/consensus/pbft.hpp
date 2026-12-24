@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -77,7 +78,16 @@ class PbftReplica {
   // A client request enters this replica. It is queued; if this replica is the
   // current leader and the slot is free, it is proposed immediately. Clients are
   // expected to submit to every replica (so a post-view-change leader has it).
+  // A request that does not apply to the current committed state is not
+  // queued (it could never be ordered, and a queued request keeps the
+  // view-change timer running), nor is one past the queue's memory bound
+  // (kMaxQueue / kMaxQueueBytes: back-pressure, the client resubmits).
   void submit(Clock::time_point now, ByteSpan request);
+
+  // Bound on the pending queue of one replica (memory, not throughput).
+  static constexpr std::size_t kMaxQueue = 65536;
+  static constexpr std::size_t kMaxQueueBytes = std::size_t{256} * 1024 * 1024;
+  [[nodiscard]] std::size_t queued() const noexcept { return queue_.size(); }
 
   // Advance view-change timing. Call regularly with the current time.
   void tick(Clock::time_point now);
@@ -141,6 +151,10 @@ class PbftReplica {
   void do_commit(Clock::time_point now);
   void reset_slot();
   void drop_committed_from_queue(const tier::crypto::Digest256& req_digest);
+  // After a commit: drop queued requests at the front that no longer apply
+  // (e.g. a replayed or superseded request), a bounded number per commit, so
+  // only orderable requests keep the view-change timer running.
+  void prune_queue_front();
 
   void trigger_view_change(Clock::time_point now, std::uint64_t target);
   void maybe_build_new_view(Clock::time_point now, std::uint64_t new_view);
@@ -203,7 +217,13 @@ class PbftReplica {
   std::uint64_t new_view_built_ = 0;  // highest view I built a NewView for (as leader)
 
   // Pending client requests (deduped by digest), proposed in order by the leader.
-  std::deque<std::vector<Byte>> queue_;
+  struct Queued {
+    tier::crypto::Digest256 digest{};
+    std::vector<Byte> request;
+  };
+  std::deque<Queued> queue_;
+  std::set<tier::crypto::Digest256> queued_digests_;
+  std::size_t queue_bytes_ = 0;
 
   // View-change timer.
   bool timer_armed_ = false;

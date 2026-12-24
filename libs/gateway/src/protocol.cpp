@@ -80,15 +80,14 @@ std::vector<Byte> encode(const Message& m) {
         } else if constexpr (std::is_same_v<T, ModuleQuery>) {
           put_type(e, MsgType::kModuleQuery);
           e.fixed(msg.mda);
-          e.u32(msg.offset);
+          e.bytes_u32(msg.query);
         } else if constexpr (std::is_same_v<T, ModuleState>) {
           put_type(e, MsgType::kModuleState);
           e.fixed(msg.mda);
           e.boolean(msg.ok);
           e.u64(msg.seq);
-          e.u32(msg.total);
-          e.u32(msg.offset);
           e.bytes_u32(msg.state);
+          e.bytes_u32(msg.query);
         }
       },
       m);
@@ -207,7 +206,7 @@ std::optional<Message> decode(ByteSpan input) {
       case MsgType::kModuleQuery: {
         ModuleQuery q;
         q.mda = d.fixed<32>();
-        q.offset = d.u32();
+        q.query = d.bytes_u32(kMaxBlob);
         out = q;
         break;
       }
@@ -216,9 +215,8 @@ std::optional<Message> decode(ByteSpan input) {
         s.mda = d.fixed<32>();
         s.ok = d.boolean();
         s.seq = d.u64();
-        s.total = d.u32();
-        s.offset = d.u32();
         s.state = d.bytes_u32(kMaxBlob);
+        s.query = d.bytes_u32(kMaxBlob);
         out = s;
         break;
       }

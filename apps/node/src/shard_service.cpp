@@ -36,12 +36,7 @@ bool MultisigAuthority::authorizes(const tier::codec::Owner& owner,
   if (owner.kind != tier::codec::kOwnerKindModule || owner.id != mda_) {
     return false;
   }
-  const auto st = ms::decode_state(state_());
-  if (!st) {
-    return false;
-  }
-  return std::any_of(st->authorized.begin(), st->authorized.end(),
-                     [&](const Digest256& h) { return h == tx_hash; });
+  return ms::authorizes(state_(), tx_hash);
 }
 
 ShardService::ShardService(const tier::codec::CommitteeVersion& committee,
@@ -50,7 +45,8 @@ ShardService::ShardService(const tier::codec::CommitteeVersion& committee,
                            std::vector<Byte> config, Digest256 mda,
                            std::optional<tier::consensus::ShardLog> log,
                            SendFn send)
-    : identity_(identity),
+    : module_(committee),
+      identity_(identity),
       committee_(committee),
       self_index_(self_index),
       config_(std::move(config)),
@@ -67,10 +63,9 @@ ShardService::ShardService(const tier::codec::CommitteeVersion& committee,
 
 std::unique_ptr<ShardService> ShardService::create(
     const tier::codec::CommitteeVersion& committee,
-    const tier::crypto::NodeIdentity& identity, std::uint16_t threshold,
-    const std::vector<tier::crypto::Ed25519PublicKey>& members,
-    const Digest256& salt, const std::string& log_path, SendFn send,
-    std::string* error) {
+    const tier::crypto::NodeIdentity& identity, const ms::SignerConfig& signers,
+    const Digest256& salt, const std::vector<ms::GenesisCoin>& coins,
+    const std::string& log_path, SendFn send, std::string* error) {
   const auto fail = [&](const char* m) -> std::unique_ptr<ShardService> {
     if (error != nullptr) {
       *error = m;
@@ -90,7 +85,8 @@ std::unique_ptr<ShardService> ShardService::create(
     return fail("node key is not a member of the shard committee");
   }
 
-  std::vector<Byte> config = ms::encode_config(threshold, members, salt);
+  std::vector<Byte> config =
+      ms::encode_config(signers, salt, committee.network_id, coins);
   // The address is derived from the random salt alone (keyless, rotation-stable),
   // NOT from the member set - the members live in the mutable shard state.
   const Digest256 mda = tier::codec::compute_module_address(
@@ -120,13 +116,37 @@ std::unique_ptr<ShardService> ShardService::create(
     }
   };
   tier::consensus::PbftConfig pcfg;
-  svc->shard_ = std::make_unique<tier::consensus::Shard>(
-      raw->module_, ByteSpan(raw->config_.data(), raw->config_.size()),
-      raw->committee_, *self_index, raw->identity_.signer(), pcfg,
-      std::move(shard_send), raw->log_ ? &*raw->log_ : nullptr);
+  try {
+    svc->shard_ = std::make_unique<tier::consensus::Shard>(
+        raw->module_, ByteSpan(raw->config_.data(), raw->config_.size()),
+        raw->committee_, *self_index, raw->identity_.signer(), pcfg,
+        std::move(shard_send), raw->log_ ? &*raw->log_ : nullptr);
+  } catch (const std::exception& e) {
+    if (error != nullptr) {
+      *error = std::string("shard: ") + e.what();
+    }
+    return nullptr;
+  }
+
+  // Authorized transfers: queued here, submitted from tick() (never from inside
+  // the commit, which runs within the ordering engine).
+  svc->shard_->on_commit([raw](const tier::consensus::CommittedResult& cr) {
+    const std::size_t n = raw->committee_.members.size();
+    for (const auto& out : cr.outputs) {
+      if (out.type != ms::kOutputAuthorizeSpend) {
+        continue;
+      }
+      const auto tx = ms::decode_authorize_spend(
+          ByteSpan(out.payload.data(), out.payload.size()));
+      if (tx && n > 0 &&
+          (static_cast<std::size_t>((*tx)[0]) << 8 | (*tx)[1]) % n == raw->self_index_) {
+        raw->to_submit_.push_back(*tx);
+      }
+    }
+  });
 
   svc->authority_ = std::make_unique<MultisigAuthority>(
-      mda, [raw]() -> ByteSpan { return raw->shard_->state(); });
+      mda, [raw]() -> const tier::state::StateView& { return raw->shard_->state(); });
   return svc;
 }
 
@@ -188,27 +208,13 @@ void ShardService::handle(Clock::time_point now, const PeerId& from,
       shard_->submit(now, payload);
       return;
     case Kind::kQuery: {
-      // Anyone may read the state: it is public (signer keys, open proposals).
-      if (payload.size() == 12) {
-        std::uint32_t offset = 0;
-        for (std::size_t i = 8; i < 12; ++i) {
-          offset = (offset << 8) | payload[i];
-        }
-        const std::vector<Byte> resp =
-            state_chunk_payload(payload.subspan(0, 8), offset);
-        send_framed(from, Kind::kState, ByteSpan(resp.data(), resp.size()));
+      // Anyone may read the state: it is public (signer keys, proposals).
+      if (payload.size() <= 8) {
         return;
       }
-      if (payload.size() != 8) {
-        return;
-      }
-      const std::vector<Byte> resp = state_reply_payload(payload);
-      // A peer frame is capped (net::kMaxFrameLen, 64 KiB) and an oversize one
-      // drops the connection; a state that large is not served (the query then
-      // times out) rather than cutting the link.
-      constexpr std::size_t kMaxStateReply = std::size_t{60} * 1024U;
-      if (resp.size() <= kMaxStateReply) {
-        send_framed(from, Kind::kState, ByteSpan(resp.data(), resp.size()));
+      const auto resp = answer_payload(payload.subspan(0, 8), payload.subspan(8));
+      if (resp) {
+        send_framed(from, Kind::kState, ByteSpan(resp->data(), resp->size()));
       }
       return;
     }
@@ -217,49 +223,83 @@ void ShardService::handle(Clock::time_point now, const PeerId& from,
   }
 }
 
-std::vector<Byte> ShardService::state_reply_payload(ByteSpan nonce) const {
+std::optional<std::vector<Byte>> ShardService::answer_payload(
+    ByteSpan nonce, ByteSpan query) const {
+  const auto result = ms::answer_query(shard_->state(), query);
+  if (!result) {
+    return std::nullopt;
+  }
   std::vector<Byte> out(nonce.begin(), nonce.end());
   out.insert(out.end(), mda_.begin(), mda_.end());
   const std::uint64_t seq = shard_->last_committed_seq();
   for (int s = 56; s >= 0; s -= 8) {
     out.push_back(static_cast<Byte>(seq >> s));
   }
-  const ByteSpan st = shard_->state();
-  out.insert(out.end(), st.begin(), st.end());
+  out.insert(out.end(), result->begin(), result->end());
   return out;
 }
 
-std::vector<Byte> ShardService::state_chunk_payload(ByteSpan nonce,
-                                                   std::uint32_t offset) const {
-  std::vector<Byte> out(nonce.begin(), nonce.end());
-  out.insert(out.end(), mda_.begin(), mda_.end());
-  const std::uint64_t seq = shard_->last_committed_seq();
-  for (int s = 56; s >= 0; s -= 8) {
-    out.push_back(static_cast<Byte>(seq >> s));
+void ShardService::on_transfer_committed(Clock::time_point now,
+                                         const tier::codec::TransferBody& body,
+                                         const tier::codec::Certificate& cert) {
+  const Digest256 tx = tier::codec::transfer_tx_hash(body);
+  bool relevant = ms::authorizes(shard_->state(), tx);
+  for (const auto& o : body.outputs) {
+    relevant = relevant ||
+               (o.owner.kind == tier::codec::kOwnerKindModule && o.owner.id == mda_);
   }
-  const ByteSpan st = shard_->state();
-  const auto total = static_cast<std::uint32_t>(st.size());
-  for (int s = 24; s >= 0; s -= 8) {
-    out.push_back(static_cast<Byte>(total >> s));
+  if (!relevant) {
+    return;
   }
-  for (int s = 24; s >= 0; s -= 8) {
-    out.push_back(static_cast<Byte>(offset >> s));
-  }
-  // An offset past the end gets an empty chunk; the reader sees it and fails.
-  if (offset < st.size()) {
-    const std::size_t n = std::min(kStateChunk, st.size() - offset);
-    const ByteSpan chunk = st.subspan(offset, n);
-    out.insert(out.end(), chunk.begin(), chunk.end());
-  }
-  return out;
+  const std::vector<Byte> b = tier::codec::encode_transfer_body(body);
+  const std::vector<Byte> c = tier::codec::encode_certificate(cert);
+  const std::vector<Byte> req = ms::encode_committed(ByteSpan(b.data(), b.size()),
+                                                     ByteSpan(c.data(), c.size()));
+  shard_->submit(now, ByteSpan(req.data(), req.size()));
 }
 
 void ShardService::submit(Clock::time_point now, ByteSpan request) {
   shard_->submit(now, request);
 }
 
+void ShardService::submit_transfers(Clock::time_point now) {
+  if (!submit_transfer_) {
+    to_submit_.clear();
+    return;
+  }
+  std::vector<Digest256> batch;
+  batch.swap(to_submit_);
+  if (last_resubmit_ == Clock::time_point{}) {
+    last_resubmit_ = now;  // the first sweep one interval after start
+  }
+  if (now - last_resubmit_ >= kResubmitInterval) {
+    // Everything still in flight, a page per interval (wrapping around).
+    last_resubmit_ = now;
+    const auto page = ms::read_txs(shard_->state(), resubmit_from_, kResubmitBatch);
+    for (const auto& t : page) {
+      batch.push_back(t.tx_hash);
+    }
+    if (page.size() < kResubmitBatch) {
+      resubmit_from_ = Digest256{};
+    } else {
+      resubmit_from_ = page.back().tx_hash;
+      for (auto it = resubmit_from_.rbegin(); it != resubmit_from_.rend(); ++it) {
+        if (++*it != 0) {
+          break;  // the next hash after the last one read
+        }
+      }
+    }
+  }
+  for (const auto& tx : batch) {
+    if (const auto t = ms::build_transfer(shard_->state(), tx)) {
+      submit_transfer_(*t);
+    }
+  }
+}
+
 void ShardService::tick(Clock::time_point now) {
   shard_->tick(now);
+  submit_transfers(now);
   // Catch-up: periodically ask the next committee peer for any tail past our
   // committed seq. Over-asking is harmless (an in-sync peer replies with
   // nothing); a lagging or restarted replica converges from it.

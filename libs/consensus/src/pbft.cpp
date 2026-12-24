@@ -81,12 +81,18 @@ void PbftReplica::broadcast(const std::vector<Byte>& msg) {
 
 void PbftReplica::submit(Clock::time_point now, ByteSpan request) {
   const tier::crypto::Digest256 digest = tier::crypto::sha256(request);
-  for (const auto& q : queue_) {
-    if (tier::crypto::sha256(q) == digest) {
-      return;  // already queued
-    }
+  if (queued_digests_.count(digest) != 0) {
+    return;  // already queued
   }
-  queue_.emplace_back(request.begin(), request.end());
+  if (queue_.size() >= kMaxQueue || request.size() > kMaxQueueBytes - queue_bytes_) {
+    return;  // back-pressure: the client resubmits
+  }
+  if (!execute_(request)) {
+    return;  // cannot apply to the committed state: never orderable now
+  }
+  queued_digests_.insert(digest);
+  queue_bytes_ += request.size();
+  queue_.push_back(Queued{digest, std::vector<Byte>(request.begin(), request.end())});
   if (is_leader() && !have_active_value_ && !awaiting_new_view_) {
     try_propose(now);
   }
@@ -98,11 +104,11 @@ void PbftReplica::try_propose(Clock::time_point now) {
     return;
   }
   while (!queue_.empty()) {
-    const std::vector<Byte> req = queue_.front();
-    const tier::crypto::Digest256 req_digest = tier::crypto::sha256(req);
+    const std::vector<Byte> req = queue_.front().request;
+    const tier::crypto::Digest256 req_digest = queue_.front().digest;
     const std::optional<tier::crypto::Digest256> res = execute_(req);
     if (!res) {
-      queue_.pop_front();  // cannot apply to current state; drop
+      drop_committed_from_queue(req_digest);  // cannot apply to current state
       continue;
     }
     PrePrepare pp;
@@ -267,7 +273,9 @@ void PbftReplica::do_commit(Clock::time_point now) {
   last_committed_ = committed_seq;
   reset_slot();
   drop_committed_from_queue(committed_digest);
+  prune_queue_front();
   backoff_shift_ = 0;
+  timer_armed_ = false;  // progress: a fresh deadline for what is still pending
   if (is_leader()) {
     try_propose(now);
   }
@@ -285,7 +293,9 @@ void PbftReplica::note_external_commit(Clock::time_point now, std::uint64_t seq,
   last_committed_ = seq;
   reset_slot();
   drop_committed_from_queue(req_digest);
+  prune_queue_front();
   backoff_shift_ = 0;
+  timer_armed_ = false;  // progress: a fresh deadline for what is still pending
   // Any view-change we were driving for the old slot is moot now.
   awaiting_new_view_ = false;
   view_change_rcv_.clear();
@@ -308,12 +318,27 @@ void PbftReplica::reset_slot() {
 
 void PbftReplica::drop_committed_from_queue(
     const tier::crypto::Digest256& req_digest) {
-  for (auto it = queue_.begin(); it != queue_.end();) {
-    if (tier::crypto::sha256(*it) == req_digest) {
-      it = queue_.erase(it);
-    } else {
-      ++it;
+  if (queued_digests_.erase(req_digest) == 0) {
+    return;
+  }
+  // Almost always the front (requests commit in queue order).
+  const auto it = std::find_if(queue_.begin(), queue_.end(),
+                               [&](const Queued& q) { return q.digest == req_digest; });
+  if (it != queue_.end()) {
+    queue_bytes_ -= it->request.size();
+    queue_.erase(it);
+  }
+}
+
+void PbftReplica::prune_queue_front() {
+  constexpr std::size_t kChecks = 16;
+  for (std::size_t i = 0; i < kChecks && !queue_.empty(); ++i) {
+    if (execute_(ByteSpan(queue_.front().request.data(),
+                          queue_.front().request.size()))) {
+      return;
     }
+    const tier::crypto::Digest256 d = queue_.front().digest;
+    drop_committed_from_queue(d);
   }
 }
 

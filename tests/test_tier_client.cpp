@@ -224,83 +224,56 @@ void test_messaging(const std::string& sock, const std::string& mbox) {
   }
 }
 
-// A module state larger than one reply is read in chunks and stitched, and a
-// state that changes between chunks (its seq moved) is read again from the
-// start, so the client never mixes two states. The fake committee below
-// serves the state of `seq` in 56 KiB chunks, the way TransferProxy does.
-std::vector<std::uint8_t> fake_state(std::uint64_t seq) {
-  std::vector<std::uint8_t> st(200000 + seq);
-  for (std::size_t i = 0; i < st.size(); ++i) {
-    st[i] = static_cast<std::uint8_t>((i * 31U) + seq);
-  }
-  return st;
-}
-
-void test_module_state_chunks(const std::string& sock, const std::string& mbox) {
-  constexpr std::size_t kChunk = std::size_t{56} * 1024;
+// A module query goes to tierd as is and its answer comes back matched to
+// it: a late answer to another query is skipped, a refusal is passed on.
+void test_module_query(const std::string& sock, const std::string& mbox) {
   std::atomic<int> calls{0};
-  std::atomic<int> mode{0};  // 0: seq moves once; 1: refuses; 2: always moves
+  std::atomic<bool> refuse{false};
   GatewayThread gateway(sock, mbox, [&](tier::node::GatewayServer& gw) {
-    gw.on_module_query([&](const tier::gateway::Pubkey&, std::uint32_t offset,
+    gw.on_module_query([&](const tier::gateway::Pubkey&, std::vector<std::uint8_t> query,
                            const tier::node::GatewayServer::ModuleStateDone& done) {
-      const int n = ++calls;
-      if (mode.load() == 1) {
+      ++calls;
+      if (refuse.load()) {
         const std::string why = "no replica answered";
-        done(false, 0, 0, std::vector<std::uint8_t>(why.begin(), why.end()));
+        done(false, 0, std::vector<std::uint8_t>(why.begin(), why.end()));
         return;
       }
-      // Mode 0: the first chunk comes from seq 7, every later one from seq 8.
-      std::uint64_t seq = n == 1 ? 7U : 8U;
-      if (mode.load() == 2) {
-        seq = static_cast<std::uint64_t>(n);
-      }
-      const auto st = fake_state(seq);
-      std::vector<std::uint8_t> chunk;
-      if (offset < st.size()) {
-        const std::size_t len = std::min(kChunk, st.size() - offset);
-        const auto from = st.begin() + static_cast<std::ptrdiff_t>(offset);
-        chunk.assign(from, from + static_cast<std::ptrdiff_t>(len));
-      }
-      done(true, seq, static_cast<std::uint32_t>(st.size()), std::move(chunk));
+      std::vector<std::uint8_t> result(query.rbegin(), query.rend());
+      result.push_back(0xAA);
+      done(true, 42, std::move(result));
     });
   });
   tier::crypto::Digest256 mda{};
   mda.fill(0x4D);
+  const std::vector<std::uint8_t> q{1, 2, 3};
+  const std::vector<std::uint8_t> want{3, 2, 1, 0xAA};
 
   std::string err;
-  auto r = tier::client::query_module_anonymous(sock, mda, err, 3000);
-  check(r && r->ok, "chunked state read");
-  check(r && r->seq == 8 && r->state == fake_state(8),
-        "a state that moved mid-read is read again at one seq");
-  // The seq 7 chunk, the seq 8 chunk that shows the move, then the 4 chunks
-  // of the seq 8 state (200008 bytes).
-  check(calls.load() == 6, "the read restarted once");
+  auto r = tier::client::query_module_anonymous(sock, mda, q, err, 3000);
+  check(r && r->ok && r->seq == 42 && r->state == want, "anonymous module query");
 
   try {
     const auto me = tier::crypto::NodeIdentity::generate();
     Session s(sock, me, kNetwork);
-    calls = 1;  // past the seq 7 answer: every chunk is from seq 8
-    const auto r2 = s.query_module(mda, 3000);
-    check(r2 && r2->ok && r2->seq == 8 && r2->state == fake_state(8),
-          "a session reads the chunked state");
-
-    mode = 1;
-    const auto refused = s.query_module(mda, 3000);
+    const auto r2 = s.query_module(mda, q, 3000);
+    check(r2 && r2->ok && r2->state == want, "a session asks a module query");
+    // Two queries in a row: each answer goes to its own query.
+    const std::vector<std::uint8_t> q2{9};
+    const auto a1 = s.query_module(mda, q2, 3000);
+    const auto a2 = s.query_module(mda, q, 3000);
+    check(a1 && a1->state == std::vector<std::uint8_t>{9, 0xAA} && a2 && a2->state == want,
+          "answers match their queries");
+    refuse = true;
+    const auto refused = s.query_module(mda, q, 3000);
     check(refused && !refused->ok &&
               std::string(refused->state.begin(), refused->state.end()) ==
                   "no replica answered",
           "a refusal is passed on as text");
-
-    mode = 2;
-    calls = 0;
-    const auto moving = s.query_module(mda, 3000);
-    check(moving && !moving->ok, "a state that never settles fails");
-    check(calls.load() == 2 * tier::client::kModuleStateAttempts,
-          "the read gives up after kModuleStateAttempts restarts");
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL: session threw: %s\n", e.what());
     ++g_failures;
   }
+  check(calls.load() == 5, "every query reached tierd once");
 }
 
 }  // namespace
@@ -313,7 +286,7 @@ int main() {
   test_hex_and_envelope();
   test_keyring((base / "keystore").string());
   test_messaging((base / "gw.sock").string(), (base / "mailbox.db").string());
-  test_module_state_chunks((base / "gw2.sock").string(),
+  test_module_query((base / "gw2.sock").string(),
                            (base / "mailbox2.db").string());
 
   fs::remove_all(base);

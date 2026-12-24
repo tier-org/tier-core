@@ -6,147 +6,100 @@
 #include <utility>
 
 #include "tier/codec/committee.hpp"
-#include "tier/codec/encoder.hpp"
 #include "tier/consensus/shard_sync.hpp"
 #include "tier/crypto/hash.hpp"
 #include "tier/ledger/quorum.hpp"
 
 namespace tier::consensus {
 
-tier::crypto::Digest256 result_commitment(
-    ByteSpan state, const std::vector<tier::state::Output>& outputs) {
-  tier::codec::Encoder e;
-  e.bytes_u32(state);
-  e.count_u16(outputs.size());
-  for (const auto& o : outputs) {
-    e.u16(o.type);
-    e.bytes_u32(o.payload);
-  }
-  return tier::crypto::sha256(e.bytes());
-}
-
-Shard::Recovery Shard::recover(const tier::state::Module& module,
-                               ByteSpan config, ShardLog* log) {
-  Recovery rec;
-  const std::uint64_t last = (log != nullptr) ? log->last_seq() : 0;
-  // Fresh shard: no log, or a log with nothing committed yet. Start from init.
-  if (log == nullptr || last == 0) {
-    rec.state = module.init(config);
-    rec.committed_seq = 0;
-    return rec;
-  }
-  // Restart: load the latest snapshot (or init if none) then re-apply the tail.
-  if (auto snap = log->snapshot()) {
-    rec.state = std::move(snap->state);
-    rec.committed_seq = snap->seq;
-  } else {
-    rec.state = module.init(config);
-    rec.committed_seq = 0;
-  }
-  constexpr std::size_t kBatch = 4096;
-  while (rec.committed_seq < last) {
-    const std::vector<ShardLog::Entry> batch =
-        log->entries_after(rec.committed_seq, kBatch);
-    if (batch.empty()) {
-      throw std::runtime_error(
-          "shard recovery: log tail is incomplete (missing entries)");
-    }
-    for (const ShardLog::Entry& e : batch) {
-      tier::state::ApplyResult r = module.apply(
-          ByteSpan(rec.state.data(), rec.state.size()),
-          ByteSpan(e.request.data(), e.request.size()));
-      if (!r.ok) {
-        throw std::runtime_error(
-            "shard recovery: a committed request no longer applies (corrupt log)");
-      }
-      // The log is not trusted blindly even on our own disk: the re-folded
-      // result must match the commitment the shard certified for this seq.
-      if (result_commitment(ByteSpan(r.state.data(), r.state.size()),
-                            r.outputs) != e.result_digest) {
-        throw std::runtime_error(
-            "shard recovery: re-folded result diverges from the certified "
-            "commitment (corrupt or tampered log)");
-      }
-      rec.state = std::move(r.state);
-      rec.committed_seq = e.seq;
-    }
-  }
-  return rec;
-}
-
 Shard::Shard(const tier::state::Module& module, ByteSpan config,
              tier::codec::CommitteeVersion committee, std::uint16_t self_index,
              const tier::crypto::Ed25519Signer& signer, PbftConfig cfg,
-             SendFn send, ShardLog* log, std::uint32_t snapshot_interval)
-    : Shard(module, recover(module, config, log), std::move(committee),
-            self_index, signer, cfg, std::move(send), log, snapshot_interval) {}
+             SendFn send, ShardLog* log)
+    : module_(&module), committee_(committee), log_(log) {
+  std::uint64_t committed_seq = 0;
+  if (log_ != nullptr) {
+    view_ = log_;
+    if (const auto h = log_->head()) {
+      head_ = *h;
+      committed_seq = log_->last_seq();
+    } else {
+      // A fresh database: write the initial state and c_0 together.
+      const tier::state::WriteSet init = module.init(config);
+      head_ = tier::state::genesis_commitment(init);
+      if (log_->last_seq() != 0 || !log_->init_state(init, head_)) {
+        throw std::runtime_error("shard: cannot initialize the state in the log");
+      }
+    }
+  } else {
+    const tier::state::WriteSet init = module.init(config);
+    mem_.apply(init);
+    head_ = tier::state::genesis_commitment(init);
+    view_ = &mem_;
+  }
 
-Shard::Shard(const tier::state::Module& module, Recovery rec,
-             tier::codec::CommitteeVersion committee, std::uint16_t self_index,
-             const tier::crypto::Ed25519Signer& signer, PbftConfig cfg,
-             SendFn send, ShardLog* log, std::uint32_t snapshot_interval)
-    : module_(&module),
-      instance_(module, std::move(rec.state)),
-      committee_(committee),
-      log_(log),
-      snapshot_interval_(snapshot_interval == 0 ? kDefaultSnapshotInterval
-                                                : snapshot_interval) {
+  // Speculative execution against the committed state: the commitment this
+  // replica would certify for `request` as the next seq.
   auto execute = [this](ByteSpan request) -> std::optional<tier::crypto::Digest256> {
-    const tier::state::ApplyResult r = module_->apply(instance_.state(), request);
+    const tier::state::ApplyResult r = module_->apply(*view_, request);
     if (!r.ok) {
       return std::nullopt;
     }
-    return result_commitment(ByteSpan(r.state.data(), r.state.size()),
-                             r.outputs);
+    return tier::state::next_commitment(head_, request, r.writes, r.outputs);
   };
   auto decide = [this](const Decision& d) {
-    tier::state::ApplyResult r =
-        instance_.submit(ByteSpan(d.request.data(), d.request.size()));
-    // Make the commit durable BEFORE recording it in memory: the log is the
-    // source of truth. A failed append flips persist_ok() so the owner stops.
-    if (log_ != nullptr) {
-      ShardLog::Entry e;
-      e.seq = d.seq;
-      e.request = d.request;
-      e.result_digest = d.result_digest;
-      e.certificate = d.certificate;
-      if (!log_->append(e)) {
-        persist_ok_ = false;
-      } else if (++since_snapshot_ >= snapshot_interval_) {
-        since_snapshot_ = 0;
-        if (!log_->write_snapshot(d.seq, instance_.state())) {
-          persist_ok_ = false;
-        }
-      }
-    }
+    ShardLog::Entry e;
+    e.seq = d.seq;
+    e.request = d.request;
+    e.result_digest = d.result_digest;
+    e.certificate = d.certificate;
+    tier::state::ApplyResult r = fold(e);
     CommittedResult cr;
     cr.seq = d.seq;
     cr.request = d.request;
     cr.result_digest = d.result_digest;
     cr.certificate = d.certificate;
     cr.outputs = std::move(r.outputs);
-    committed_.push_back(std::move(cr));
+    record(std::move(cr));
   };
   replica_ = std::make_unique<PbftReplica>(
       std::move(committee), self_index, signer, cfg, std::move(execute),
-      std::move(send), std::move(decide), rec.committed_seq);
+      std::move(send), std::move(decide), committed_seq);
 }
 
-bool Shard::checkpoint() {
-  if (log_ == nullptr) {
-    return true;
+void Shard::record(CommittedResult cr) {
+  if (on_commit_) {
+    on_commit_(cr);
   }
-  const std::uint64_t seq = replica_->last_committed_seq();
-  if (seq == 0) {
-    return true;  // nothing committed yet
+  committed_.push_back(std::move(cr));
+  while (committed_.size() > kCommittedRecord) {
+    committed_.pop_front();
   }
-  const bool ok = log_->write_snapshot(seq, instance_.state());
-  if (!ok) {
+}
+
+tier::state::ApplyResult Shard::fold(const ShardLog::Entry& entry) {
+  const ByteSpan request(entry.request.data(), entry.request.size());
+  tier::state::ApplyResult r = module_->apply(*view_, request);
+  const tier::crypto::Digest256 next =
+      tier::state::next_commitment(head_, request, r.writes, r.outputs);
+  if (!r.ok || next != entry.result_digest) {
+    // The quorum certified a result this replica does not reproduce: its
+    // state is wrong. Stop rather than keep ordering money on it.
     persist_ok_ = false;
-  } else {
-    since_snapshot_ = 0;
+    r.ok = false;
+    r.writes.clear();
+    r.outputs.clear();
+    return r;
   }
-  return ok;
+  if (log_ != nullptr) {
+    if (!log_->commit(entry, r.writes, next)) {
+      persist_ok_ = false;
+    }
+  } else {
+    mem_.apply(r.writes);
+  }
+  head_ = next;
+  return r;
 }
 
 std::vector<Byte> Shard::sync_request(std::size_t max) const {
@@ -207,37 +160,25 @@ std::size_t Shard::apply_sync(Clock::time_point now, ByteSpan response) {
       break;
     }
     // (3) re-fold against our own state: a committed request must still apply,
-    // and the re-folded result must reproduce the certified commitment. This
-    // pins the entry to this exact seq (the commitment binds the full history),
-    // so a peer cannot feed a valid certificate at the wrong position.
-    const tier::state::ApplyResult r =
-        module_->apply(instance_.state(), ByteSpan(e.request.data(), e.request.size()));
-    if (!r.ok ||
-        result_commitment(ByteSpan(r.state.data(), r.state.size()), r.outputs) !=
-            e.result_digest) {
+    // and the re-folded result must reproduce the certified commitment. The
+    // commitment chains every earlier one, so this pins the entry to this exact
+    // seq: a peer cannot feed a valid certificate at the wrong position.
+    const ByteSpan request(e.request.data(), e.request.size());
+    const tier::state::ApplyResult probe = module_->apply(*view_, request);
+    if (!probe.ok || tier::state::next_commitment(head_, request, probe.writes,
+                                                  probe.outputs) != e.result_digest) {
       break;
     }
     // Verified: fold for real, make durable, advance ordering.
-    tier::state::ApplyResult folded =
-        instance_.submit(ByteSpan(e.request.data(), e.request.size()));
-    if (log_ != nullptr) {
-      ShardLog::Entry le;
-      le.seq = e.seq;
-      le.request = e.request;
-      le.result_digest = e.result_digest;
-      le.certificate = e.certificate;
-      if (!log_->append(le)) {
-        persist_ok_ = false;
-      }
-    }
+    tier::state::ApplyResult folded = fold(e);
     CommittedResult cr;
     cr.seq = e.seq;
     cr.request = e.request;
     cr.result_digest = e.result_digest;
     cr.certificate = e.certificate;
     cr.outputs = std::move(folded.outputs);
-    committed_.push_back(std::move(cr));
-    replica_->note_external_commit(now, e.seq, tier::crypto::sha256(e.request));
+    record(std::move(cr));
+    replica_->note_external_commit(now, e.seq, tier::crypto::sha256(request));
     ++applied;
   }
   return applied;

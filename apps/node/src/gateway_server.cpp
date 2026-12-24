@@ -278,20 +278,18 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
             return;
           }
           const gateway::Pubkey mda = msg.mda;
-          const std::uint32_t offset = msg.offset;
           if (!module_query_) {
             const std::string why = "module queries not available on this node";
-            reply(id, gateway::ModuleState{mda, false, 0, 0, offset,
+            reply(id, gateway::ModuleState{mda, msg.query, false, 0,
                                            std::vector<Byte>(why.begin(), why.end())});
             return;
           }
-          module_query_(mda, offset,
-                        [this, id, mda, offset](bool ok, std::uint64_t seq,
-                                                std::uint32_t total,
-                                                std::vector<Byte> data) {
+          module_query_(mda, msg.query,
+                        [this, id, mda, query = msg.query](bool ok, std::uint64_t seq,
+                                                           std::vector<Byte> data) {
                           if (sessions_.find(id) != sessions_.end()) {
-                            reply(id, gateway::ModuleState{mda, ok, seq, total,
-                                                           offset, std::move(data)});
+                            reply(id, gateway::ModuleState{mda, query, ok, seq,
+                                                           std::move(data)});
                           }
                         });
         } else {

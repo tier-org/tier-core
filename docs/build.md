@@ -222,7 +222,7 @@ Docker bridge with no route to the internet, uses a private network name
 | `e2e-payments.sh` | Spending genesis coins and rejecting double spends |
 | `e2e-clients.sh`  | `tier msg` and `tier wallet` between clients on different nodes: offline and live messages, receipts, payments (genesis, multi-hop, two-input, merge) |
 | `e2e-wallet.sh`   | `tierctl wallet`: delivery, multi-hop spend, offline recipient and resend |
-| `e2e-multisig.sh` | The genesis 2-of-4 multisig through the live committee and shard: propose, approve, commit, settle, one spend per coin, a two-input spend, a shard state larger than a peer frame |
+| `e2e-multisig.sh` | The genesis 2-of-4 multisig through the live committee and shard: execution without clients (validators submit and report), 10 tokens vs 20 approved proposals (10 executed, 10 failed), reject, withdraw, deposits, a 1000-payment payout list, a signer change making open proposals stale |
 
 Every script runs in CI and in `make run-e2e` (binaries from
 `build-ci/e2e/`). `test/ci/check-e2e-gates.sh` fails both if a

@@ -50,51 +50,6 @@ int remaining_ms(std::chrono::steady_clock::time_point deadline) {
 
 }  // namespace
 
-std::optional<Session::ModuleStateOutcome> read_module_state(
-    const std::function<std::optional<gateway::ModuleState>(std::uint32_t)>& ask) {
-  const auto fail = [](const std::string& why) {
-    return Session::ModuleStateOutcome{false, 0,
-                                       std::vector<std::uint8_t>(why.begin(), why.end())};
-  };
-  for (int attempt = 0; attempt < kModuleStateAttempts; ++attempt) {
-    std::vector<std::uint8_t> state;
-    std::uint64_t seq = 0;
-    std::uint32_t total = 0;
-    for (;;) {
-      const auto offset = static_cast<std::uint32_t>(state.size());
-      auto r = ask(offset);
-      if (!r) {
-        return std::nullopt;  // tierd did not answer
-      }
-      if (!r->ok) {
-        return Session::ModuleStateOutcome{false, 0, std::move(r->state)};
-      }
-      if (r->offset != offset) {
-        return fail("tierd answered another part of the state");
-      }
-      if (offset == 0) {
-        seq = r->seq;
-        total = r->total;
-        if (total > kMaxModuleState) {
-          return fail("the module state is larger than this client reads");
-        }
-        state.reserve(total);
-      } else if (r->seq != seq || r->total != total) {
-        break;  // the state changed between chunks: read it again
-      }
-      if (r->state.size() > total - offset ||
-          (r->state.empty() && offset < total)) {
-        return fail("tierd sent a malformed part of the state");
-      }
-      state.insert(state.end(), r->state.begin(), r->state.end());
-      if (state.size() == total) {
-        return Session::ModuleStateOutcome{true, seq, std::move(state)};
-      }
-    }
-  }
-  return fail("the state kept changing while it was read; retry");
-}
-
 std::vector<std::uint8_t> wrap_envelope(const Ed25519PublicKey& sender,
                                         tier::crypto::ByteSpan sealed) {
   std::vector<std::uint8_t> out;
@@ -271,24 +226,22 @@ std::optional<Session::SubmitOutcome> Session::submit_shard(
 }
 
 std::optional<Session::ModuleStateOutcome> Session::query_module(
-    const tier::crypto::Digest256& mda, int timeout_ms) {
+    const tier::crypto::Digest256& mda, const std::vector<std::uint8_t>& query,
+    int timeout_ms) {
   gateway::Pubkey key{};
   std::copy(mda.begin(), mda.end(), key.begin());
-  return read_module_state(
-      [&](std::uint32_t offset) -> std::optional<gateway::ModuleState> {
-        if (!client_.send(gateway::ModuleQuery{key, offset})) {
-          return std::nullopt;
-        }
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(timeout_ms);
-        while (auto r = await<gateway::ModuleState>(remaining_ms(deadline))) {
-          if (r->mda == key && (!r->ok || r->offset == offset)) {
-            return r;
-          }
-          // a late answer to an earlier query
-        }
-        return std::nullopt;
-      });
+  if (!client_.send(gateway::ModuleQuery{key, query})) {
+    return std::nullopt;
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (auto r = await<gateway::ModuleState>(remaining_ms(deadline))) {
+    if (r->mda == key && r->query == query) {
+      return ModuleStateOutcome{r->ok, r->seq, std::move(r->state)};
+    }
+    // a late answer to an earlier query
+  }
+  return std::nullopt;
 }
 
 bool Session::ack(const gateway::MsgId& mail_id) {
@@ -401,7 +354,7 @@ std::optional<Ed25519PublicKey> parse_pubkey(const std::string& s) {
 
 std::optional<Session::ModuleStateOutcome> query_module_anonymous(
     const std::string& socket_path, const tier::crypto::Digest256& mda,
-    std::string& err, int timeout_ms) {
+    const std::vector<std::uint8_t>& query, std::string& err, int timeout_ms) {
   GatewayClient client;
   const auto throwaway = tier::crypto::NodeIdentity::generate();
   if (!client.connect(socket_path, err) ||
@@ -410,31 +363,28 @@ std::optional<Session::ModuleStateOutcome> query_module_anonymous(
   }
   gateway::Pubkey key{};
   std::copy(mda.begin(), mda.end(), key.begin());
-  return read_module_state(
-      [&](std::uint32_t offset) -> std::optional<gateway::ModuleState> {
-        if (!client.send(gateway::ModuleQuery{key, offset})) {
-          err = "gateway connection closed";
-          return std::nullopt;
-        }
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(timeout_ms);
-        for (;;) {
-          auto m = client.recv(remaining_ms(deadline));
-          if (auto* r = m ? std::get_if<gateway::ModuleState>(&*m) : nullptr) {
-            if (r->mda == key && (!r->ok || r->offset == offset)) {
-              return std::move(*r);
-            }
-          }
-          if (auto* e = m ? std::get_if<gateway::Error>(&*m) : nullptr) {
-            err = "tierd: " + e->message;
-            return std::nullopt;
-          }
-          if (client.closed() || remaining_ms(deadline) == 0) {
-            err = "tierd did not answer the state query (an older tierd?)";
-            return std::nullopt;
-          }
-        }
-      });
+  if (!client.send(gateway::ModuleQuery{key, query})) {
+    err = "gateway connection closed";
+    return std::nullopt;
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  for (;;) {
+    auto m = client.recv(remaining_ms(deadline));
+    if (!m) {
+      err = "tierd did not answer";
+      return std::nullopt;
+    }
+    if (auto* r = std::get_if<gateway::ModuleState>(&*m)) {
+      if (r->mda == key && r->query == query) {
+        return Session::ModuleStateOutcome{r->ok, r->seq, std::move(r->state)};
+      }
+    }
+    if (auto* e = std::get_if<gateway::Error>(&*m)) {
+      err = "tierd: " + e->message;
+      return std::nullopt;
+    }
+  }
 }
 
 std::string module_address_of(const tier::crypto::Digest256& mda) {

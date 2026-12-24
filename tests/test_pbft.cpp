@@ -157,6 +157,17 @@ struct Harness {
     }
   }
 
+  // Deliver queued messages until `until` holds (or the bus is empty).
+  void pump_until(const std::function<bool()>& until) {
+    while (!bus.empty() && !until()) {
+      const Msg m = std::move(bus.front());
+      bus.pop_front();
+      if (!crashed[m.to]) {
+        reps[m.to]->handle(now, m.from, m.bytes);
+      }
+    }
+  }
+
   void submit_all(const std::vector<Byte>& req) {
     for (std::size_t i = 0; i < n; ++i) {
       if (!crashed[i]) {
@@ -303,6 +314,66 @@ void test_normal_case() {
     all2 = all2 && h.reps[i]->last_committed_seq() == 2 && h.value[i] == 8;
   }
   check(all2, "normal: all commit seq 2, value 8");
+}
+
+// A request that does not apply is never queued (it would keep the
+// view-change timer running for nothing), and a duplicate is queued once.
+void test_queue_admission() {
+  Harness h(4);
+  const std::vector<Byte> junk{1, 2, 3};
+  for (std::size_t i = 0; i < h.n; ++i) {
+    h.reps[i]->submit(h.now, junk);
+  }
+  bool empty = true;
+  for (std::size_t i = 0; i < h.n; ++i) {
+    empty = empty && h.reps[i]->queued() == 0;
+  }
+  check(empty, "queue: an inapplicable request is not queued");
+  h.advance_and_tick(std::chrono::milliseconds(500));
+  check(h.reps[1]->view() == 0, "queue: no view change for an inapplicable request");
+
+  h.crashed[0] = true;  // keep requests pending
+  const std::vector<Byte> req = be64_bytes(1);
+  h.reps[1]->submit(h.now, req);
+  h.reps[1]->submit(h.now, req);
+  check(h.reps[1]->queued() == 1, "queue: a duplicate is queued once");
+}
+
+// Under sustained load (the queue never empties) commits keep restarting the
+// view-change deadline: an honest leader that makes progress is not replaced.
+void test_progress_restarts_timer() {
+  Harness h(4);
+  for (std::uint64_t k = 1; k <= 3; ++k) {
+    for (std::size_t i = 0; i < h.n; ++i) {
+      h.reps[i]->submit(h.now, be64_bytes(k));
+    }
+  }
+  // The first commit lands late in the first timeout window (100 ms)...
+  h.now += std::chrono::milliseconds(90);
+  h.pump_until([&] {
+    for (std::size_t i = 0; i < h.n; ++i) {
+      if (h.reps[i]->last_committed_seq() < 1) {
+        return false;
+      }
+    }
+    return true;
+  });
+  // ...so 60 ms later, past the original deadline, nobody times out.
+  h.now += std::chrono::milliseconds(60);
+  for (std::size_t i = 0; i < h.n; ++i) {
+    h.reps[i]->tick(h.now);
+  }
+  bool same_view = true;
+  for (std::size_t i = 0; i < h.n; ++i) {
+    same_view = same_view && h.reps[i]->view() == 0 && !h.reps[i]->awaiting_new_view();
+  }
+  check(same_view, "load: progress restarts the view-change timer");
+  h.pump();
+  bool all = true;
+  for (std::size_t i = 0; i < h.n; ++i) {
+    all = all && h.reps[i]->last_committed_seq() == 3 && h.value[i] == 6;
+  }
+  check(all, "load: all three requests commit");
 }
 
 void test_leader_crash_recovery() {
@@ -514,6 +585,8 @@ int main() {
   test_codec_roundtrip();
   test_codec_all_messages();
   test_normal_case();
+  test_queue_admission();
+  test_progress_restarts_timer();
   test_leader_crash_recovery();
   test_carry_forward_safety();
   test_equivocation_safety();

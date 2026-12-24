@@ -131,26 +131,23 @@ struct Delegate {
   std::vector<Byte> credential;
 };
 
-// Ask for the live state of a state-module instance by its address (MDA), one
-// chunk at a time from byte `offset` of its encoding: the node queries the
-// committee's shard replicas and answers once more than a third of the
-// committee weight returned the same chunk at the same sequence (so at least
-// one honest replica vouches for it). The state can be larger than one reply,
-// so a client reads chunks until it has `total` bytes, all at one `seq`
-// (tier::client stitches them; it starts over if the seq moved).
+// Ask a state-module instance (by its address, MDA) a query
+// (multisig::answer_query): the node sends it to the committee's shard
+// replicas and answers once more than a third of the committee weight returned
+// the same result (so at least one honest replica vouches for it). Results
+// are small pages (multisig::kMaxQueryResult), never the whole state.
 struct ModuleQuery {
   Pubkey mda{};
-  std::uint32_t offset = 0;
+  std::vector<Byte> query;
 };
-// ok: `state` is the module's encoded state (multisig::decode_state) from byte
-// `offset`, as of committed sequence `seq`; `total` is the full encoding's
-// size. !ok: `state` holds a short error text.
+// ok: `state` is the query result as of committed sequence `seq` (the highest
+// among the agreeing replicas). !ok: `state` holds a short error text.
+// `query` echoes the question, so a client matches answers to its queries.
 struct ModuleState {
   Pubkey mda{};
+  std::vector<Byte> query;
   bool ok = false;
   std::uint64_t seq = 0;
-  std::uint32_t total = 0;
-  std::uint32_t offset = 0;
   std::vector<Byte> state;
 };
 

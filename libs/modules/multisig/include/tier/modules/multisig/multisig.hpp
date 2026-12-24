@@ -3,31 +3,39 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
-#include "tier/crypto/ed25519.hpp"     // Ed25519PublicKey
-#include "tier/crypto/primitives.hpp"  // Digest256
+#include "tier/codec/coin.hpp"       // Owner
+#include "tier/codec/committee.hpp"  // CommitteeVersion
+#include "tier/crypto/ed25519.hpp"   // Ed25519PublicKey
+#include "tier/crypto/primitives.hpp"
+#include "tier/ledger/spend.hpp"    // Transfer
 #include "tier/state/module.hpp"
 
-// Foundation multisig: the first state module (M1), and the custodian of the
-// mainnet genesis emission. A coin is owned by this instance's MDA
-// (owner.kind=module); to spend it, a threshold t of the current n member keys
-// must approve the exact spend, identified by the transfer's tx_hash. When the
-// t-th distinct valid approval lands, apply() emits an authorize-spend Output
-// that the fast-path (M3) accepts - via the shard quorum-certificate over it -
-// as the authority to spend the MDA-owned coin.
+// Foundation multisig v2 (docs-internal/multisig-v2-design.md): proposals live
+// in the shard's key-value state, each with a number every signer sees, and
+// the module itself holds the multisig's coins and picks them when a proposal
+// executes. A signer proposes a payment (any number of outputs, appended in
+// chunks), the members vote for or against, and when the threshold approves
+// it the module reserves the funds and builds the transfers: up to 16 inputs
+// and 16 outputs each, change back to the multisig, emitting an
+// authorize-spend Output per transfer that the payment committee accepts (via
+// MultisigAuthority) as the authority to spend the multisig's coins. Payments
+// that commit come back as Committed reports (from the validators or anyone),
+// which settle the spent coins, take in the change and incoming payments, and
+// let execution continue.
 //
-// Mutable signer set, stable address (the Gnosis Safe model): the instance MDA
-// is derived from a random creation salt, NOT from the member set, so the owner
-// set can change while the address - and therefore the genesis coin owned by it
-// - stays put. Owner management (add/remove members, change threshold) is itself
-// a multisig transaction: a "set-config" proposal that the current threshold of
-// current members must approve, exactly like a spend. A monotonic config_epoch
-// pins each change to the state it was approved against and blocks replay.
+// Mutable signer set, stable address (the Gnosis Safe model): the address
+// (MDA) is derived from a random creation salt, not from the member set, so the
+// signer set can change (a config proposal) while the address and the coins it
+// owns stay put. Every signed request binds the instance, the config epoch, the
+// member and a per-member nonce, so nothing replays.
 //
-// Pure and deterministic, no I/O: signature verification (ed25519_verify_strict)
-// is itself a pure function, so it runs inside apply() and folds identically on
-// every shard replica. See docs-internal/stateful-modules-shards-design.md.
+// Pure and deterministic, no I/O: signature and certificate verification are
+// pure functions, so they run inside apply() and fold identically on every
+// shard replica.
 namespace tier::modules::multisig {
 
 using tier::codec::Byte;
@@ -38,171 +46,301 @@ using tier::crypto::Ed25519PublicKey;
 // Registry tag (the hardcoded type_tag -> Module table). Multisig is module 1.
 inline constexpr std::uint16_t kType = 0x0001;
 
-// Output type emitted when a spend reaches threshold: payload is the 32-byte
-// tx_hash now authorized.
+// Output type emitted when a transfer of the multisig is authorized: payload is
+// the 32-byte tx_hash.
 inline constexpr std::uint16_t kOutputAuthorizeSpend = 0x0001;
 
-// Request op tag (first byte of every request). A spend authorizes an external
-// transfer by its tx_hash; a set-config rotates the member set / threshold.
-inline constexpr std::uint8_t kOpSpend = 0x00;
-inline constexpr std::uint8_t kOpSetConfig = 0x01;
-// A member reports authorized spends as committed on the ledger; once members
-// at the threshold reported a spend, it leaves the state (see MultisigState).
-inline constexpr std::uint8_t kOpSettle = 0x02;
-inline constexpr char kSettleDomain[] = "tier-ms-settle-v1";
-// Tx hashes in one settle request (bounded by the request payload size).
-inline constexpr std::size_t kMaxSettleBatch = 120;
+// --- Limits (multisig-v2-design.md section 3) ------------------------------
 
-// Creation salt length (the random MDA seed) and the set-config signing domain.
 inline constexpr std::size_t kSaltLen = 32;
-inline constexpr char kSetConfigDomain[] = "tier-ms-setcfg-v1";
+inline constexpr std::size_t kMaxMembers = 1024;
+// Outputs per Create/Append request (one request stays well inside a frame).
+inline constexpr std::size_t kMaxOutputsPerRequest = 500;
+// Anti-DoS quota of one member in one config epoch: open proposals it created
+// and the output bytes they hold. Proposals leave the quota when they end.
+inline constexpr std::uint32_t kMaxOpenPerMember = 10000;
+inline constexpr std::uint64_t kMaxOpenBytesPerMember = std::uint64_t{256} << 20;
+// Ended proposals stay readable for this many requests, then are pruned.
+inline constexpr std::uint64_t kRetention = 1000000;
+// A signed request's nonce must be fresh within this window above the
+// member's lowest unused nonce (requests may arrive out of order).
+inline constexpr std::uint64_t kNonceWindow = 64;
+// Transfers one request may authorize; more follow on the next requests.
+inline constexpr std::size_t kMaxTxPerRequest = 32;
 
-// Hard limits (strict-codec discipline; bounds apply() cost and state growth).
-inline constexpr std::size_t kMaxMembers = 64;
-inline constexpr std::size_t kMaxPending = 1024;     // open proposals
-// Authorized spends not yet settled (in flight), not a lifetime total:
-// settled spends leave the state.
-inline constexpr std::size_t kMaxAuthorized = 65535;
-// A spend proposal may carry the transfer body it approves (so every signer can
-// read it from the state); bounded to keep the state small.
-inline constexpr std::size_t kMaxSpendPayload = 4096;
+// --- Wire: requests --------------------------------------------------------
 
-// One open proposal (payload: a spend payload, see encode_spend_payload, or the
-// set-config bytes): the digest being approved, its op/payload (so the quorum
-// knows what to execute), and who has approved it so far.
-struct Proposal {
-  std::uint8_t op = kOpSpend;
-  Digest256 digest{};                    // signed digest (== tx_hash for a spend)
-  // spend: the spend payload (encode_spend_payload), or empty if no approval
-  // carried it; set-config: the set-config bytes.
-  std::vector<Byte> payload;
-  std::vector<std::uint16_t> approvers;  // member indices, in approval order
+// Request ops. Every op but kOpCommitted is signed by a member:
+//   [op:1][epoch:8][member:2][nonce:8][body:bytes_u32][signature:64]
+// signature = ed25519 over request_digest(mda, op, epoch, member, nonce, body).
+// kOpCommitted is [op:1][transfer body:bytes_u32][certificate:bytes_u32].
+inline constexpr std::uint8_t kOpCreate = 1;
+inline constexpr std::uint8_t kOpAppend = 2;
+inline constexpr std::uint8_t kOpOpen = 3;
+inline constexpr std::uint8_t kOpVote = 4;
+inline constexpr std::uint8_t kOpWithdraw = 5;
+inline constexpr std::uint8_t kOpCommitted = 6;
+
+inline constexpr char kRequestDomain[] = "tier-ms2-req";
+
+// Proposal kinds.
+inline constexpr std::uint8_t kKindSpend = 0;
+inline constexpr std::uint8_t kKindConfig = 1;
+
+// Proposal statuses.
+enum class Status : std::uint8_t {
+  draft = 0,      // the creator is still appending outputs
+  active = 1,     // open for votes
+  executing = 2,  // approved, funds reserved, transfers being authorized
+  executed = 3,   // every transfer committed (config: applied)
+  failed = 4,     // approved but the multisig could not pay it
+  rejected = 5,   // too many against: the threshold can no longer be reached
+  withdrawn = 6,  // withdrawn by its creator
+  stale = 7       // the signer set changed before it was approved
+};
+[[nodiscard]] const char* status_name(Status s);
+[[nodiscard]] bool is_open(Status s);  // draft or active
+
+// Why a proposal failed.
+enum class FailReason : std::uint8_t { none = 0, insufficient_funds = 1 };
+
+// One payment of a spend proposal. `hint` is the recipient's public key for a
+// key owner (owner.id must equal sha256(hint)): signers see a tier address and
+// the payer's wallet can deliver the coin. Module owners carry no hint.
+struct PayOutput {
+  tier::codec::Owner owner;
+  std::uint64_t amount = 0;
+  std::optional<Ed25519PublicKey> hint;
 };
 
-// The full instance state (decoded). authorized/pending are in deterministic
-// insertion order (the consensus-ordered request log drives insertions).
-struct MultisigState {
-  std::uint64_t config_epoch = 0;     // bumped on every applied set-config
+struct SignerConfig {
   std::uint16_t threshold = 0;
   std::vector<Ed25519PublicKey> members;
-  std::vector<Digest256> authorized;  // authorized, not yet settled
-  std::vector<Proposal> pending;
-  // Per authorized spend: the coins it spends (when the module knew its body)
-  // and the members that reported it committed. A spend naming a coin of an
-  // authorized spend is refused, and authorizing a spend drops the open
-  // proposals that share an input - two different authorized spends of one
-  // coin could split the committee and freeze the coin for good. When members
-  // at the threshold have reported a spend committed (kOpSettle), it leaves
-  // `authorized` and `spends`: the state holds only work in flight, never the
-  // history, so it does not grow with the number of transactions. Encoded as a
-  // trailing section only when non-empty, so earlier states decode unchanged.
-  struct AuthorizedSpend {
-    Digest256 tx{};
-    std::vector<Digest256> inputs;          // empty: body unknown
-    std::vector<std::uint16_t> settled_by;  // member indices, report order
-  };
-  std::vector<AuthorizedSpend> spends;
 };
 
-// Coins spent by authorized spends (every input of `spends`).
-[[nodiscard]] std::vector<Digest256> consumed_coins(const MultisigState& st);
+// A genesis coin of the instance (owned by its MDA at genesis).
+struct GenesisCoin {
+  std::uint16_t genesis_index = 0;
+  std::uint32_t asset_id = 0;
+  std::uint64_t amount = 0;
+};
 
-// A settle request: member `member_index` reports `txs` (authorized spends of
-// this instance) as committed on the ledger. It signs settle_digest(payload);
-// the payload binds the current config epoch (member indices change on a
-// rotation), so a report cannot be replayed into another signer set.
-[[nodiscard]] std::vector<Byte> encode_settle_payload(
-    std::uint64_t epoch, const std::vector<Digest256>& txs);
-[[nodiscard]] Digest256 settle_digest(ByteSpan payload);
-[[nodiscard]] std::vector<Byte> encode_settle(ByteSpan payload,
-                                              std::uint16_t member_index,
-                                              ByteSpan signature);
-
-// The coin ids a spend payload's transfer body consumes; nullopt if the
-// payload is empty or its body does not decode as a transfer body (a legacy
-// proposal: no input conflict check applies to it).
-[[nodiscard]] std::optional<std::vector<Digest256>> spend_payload_inputs(
-    ByteSpan spend_payload);
-
-// --- Codec helpers (also used by M3 and tests) ----------------------------
-
-// Instance creation config: threshold + ordered member keys + the 32-byte
-// random salt. This is exactly what MultisigModule::init() consumes. The salt is
-// the instance's MDA seed (compute_module_address(kType, salt)); the member set
-// is the INITIAL set only (it may be rotated later via set-config). Deterministic.
+// Instance creation config: the initial signers, the salt (the MDA seed), the
+// network and the genesis coins the instance owns. What init() consumes.
 [[nodiscard]] std::vector<Byte> encode_config(
-    std::uint16_t threshold, const std::vector<Ed25519PublicKey>& members,
-    const Digest256& salt);
+    const SignerConfig& signers, const Digest256& salt,
+    const Digest256& network_id, const std::vector<GenesisCoin>& coins);
 
-// A spend "approve" request: one member signs tx_hash with their member key. The
-// first approval for a tx_hash opens the proposal; later ones add to it.
-[[nodiscard]] std::vector<Byte> encode_spend_approve(const Digest256& tx_hash,
-                                                     std::uint16_t member_index,
-                                                     ByteSpan signature);
-
-// A spend proposal's payload: [body_len:u16][transfer body][hint keys:32 x n].
-// The body is codec::encode_transfer_body of the spend (the module checks
-// tagged_hash(kTransferDomain, body) == tx_hash). The hints are the public keys
-// of key-owned recipients, so signers can show tier addresses (an output names
-// only sha256(key)); they are NOT checked by the module - a client must accept
-// a hint only if sha256(hint) equals an output owner id.
-struct SpendPayload {
-  ByteSpan body;  // views into the decoded payload
-  std::vector<Ed25519PublicKey> hints;
+// Request bodies.
+struct CreateSpend {
+  std::uint32_t asset_id = 0;
+  Digest256 memo_hash{};
+  std::vector<PayOutput> outputs;  // 1..kMaxOutputsPerRequest
+  bool open = false;               // open for votes right away (creator votes yes)
 };
-[[nodiscard]] std::vector<Byte> encode_spend_payload(
-    ByteSpan transfer_body, const std::vector<Ed25519PublicKey>& hints);
-[[nodiscard]] std::optional<SpendPayload> decode_spend_payload(ByteSpan payload);
+[[nodiscard]] std::vector<Byte> encode_create_spend(const CreateSpend& c);
+[[nodiscard]] std::vector<Byte> encode_create_config(const SignerConfig& next,
+                                                     bool open);
+[[nodiscard]] std::vector<Byte> encode_append(std::uint64_t id,
+                                              const std::vector<PayOutput>& outputs);
+[[nodiscard]] std::vector<Byte> encode_open(std::uint64_t id);
+[[nodiscard]] std::vector<Byte> encode_vote(std::uint64_t id, bool approve,
+                                            const Digest256& content_digest);
+[[nodiscard]] std::vector<Byte> encode_withdraw(std::uint64_t id);
 
-// The same as encode_spend_approve, carrying a spend payload
-// (encode_spend_payload). The module verifies the body against tx_hash and
-// keeps the payload in the proposal, so the other signers can read the spend
-// before approving. The first approval should carry it.
-[[nodiscard]] std::vector<Byte> encode_spend_approve_with_body(
-    const Digest256& tx_hash, std::uint16_t member_index, ByteSpan signature,
-    ByteSpan spend_payload);
+// The digest a member signs for a request, and the full signed request.
+[[nodiscard]] Digest256 request_digest(const Digest256& mda, std::uint8_t op,
+                                       std::uint64_t epoch, std::uint16_t member,
+                                       std::uint64_t nonce, ByteSpan body);
+[[nodiscard]] std::vector<Byte> encode_signed(std::uint8_t op, std::uint64_t epoch,
+                                              std::uint16_t member,
+                                              std::uint64_t nonce, ByteSpan body,
+                                              ByteSpan signature);
+// A Committed report: a transfer and the payment committee's certificate.
+[[nodiscard]] std::vector<Byte> encode_committed(ByteSpan transfer_body,
+                                                 ByteSpan certificate);
 
-// The canonical set-config payload: the epoch it applies to (must equal the
-// instance's current config_epoch) plus the NEW threshold and member set.
-[[nodiscard]] std::vector<Byte> encode_set_config_payload(
-    std::uint64_t epoch, std::uint16_t new_threshold,
-    const std::vector<Ed25519PublicKey>& new_members);
-
-// The digest a member signs to approve a set-config payload (domain-separated
-// from a spend tx_hash). This is what goes in the request's digest field.
-[[nodiscard]] Digest256 set_config_digest(ByteSpan payload);
-
-// A set-config "approve" request: member signs set_config_digest(payload). The
-// full payload rides along so every replica can execute the change at threshold.
-[[nodiscard]] std::vector<Byte> encode_set_config_approve(
-    ByteSpan payload, std::uint16_t member_index, ByteSpan signature);
-
-// A set-config payload decoded (for showing a pending rotation to signers).
-struct SetConfigChange {
-  std::uint64_t epoch = 0;  // the config epoch it applies to
-  std::uint16_t threshold = 0;
-  std::vector<Ed25519PublicKey> members;
-};
-[[nodiscard]] std::optional<SetConfigChange> decode_set_config_payload(
-    ByteSpan payload);
-
-// Decode the serialized instance state (for M3/tests/inspection). nullopt on any
-// malformed encoding.
-[[nodiscard]] std::optional<MultisigState> decode_state(ByteSpan state);
+// The content digest votes bind: a spend's running hash over its output
+// chunks in order (content_step from an all-zero start), a config proposal's
+// hash of its payload.
+[[nodiscard]] Digest256 content_step(const Digest256& prev, ByteSpan chunk);
+[[nodiscard]] std::vector<Byte> encode_outputs(const std::vector<PayOutput>& outputs);
+[[nodiscard]] Digest256 spend_digest(const std::vector<PayOutput>& all_outputs);
+[[nodiscard]] Digest256 config_digest(const SignerConfig& next);
 
 // The 32-byte tx_hash carried by a kOutputAuthorizeSpend output payload.
 [[nodiscard]] std::optional<Digest256> decode_authorize_spend(ByteSpan payload);
+
+// --- State views (read-only, also served to clients) ------------------------
+
+struct ConfigView {
+  std::uint64_t epoch = 0;
+  SignerConfig signers;
+  Digest256 mda{};
+  Digest256 network_id{};
+  std::uint64_t next_id = 1;  // the number the next proposal gets
+  std::uint64_t height = 0;   // accepted requests so far
+};
+struct MemberView {
+  std::uint32_t open = 0;
+  std::uint64_t open_bytes = 0;
+  std::uint64_t nonce_floor = 0;   // the lowest unused nonce; all below are used
+  std::uint64_t nonce_bits = 0;    // bit i: nonce_floor + i is used
+};
+struct ProposalView {
+  std::uint64_t id = 0;
+  std::uint8_t kind = kKindSpend;
+  Status status = Status::draft;  // effective (stale applied)
+  std::uint16_t creator = 0;
+  std::uint64_t epoch = 0;
+  std::uint32_t asset_id = 0;
+  Digest256 memo_hash{};
+  std::uint32_t outputs = 0;
+  std::uint64_t total = 0;
+  Digest256 digest{};
+  std::vector<std::uint16_t> yes;
+  std::vector<std::uint16_t> no;
+  std::uint32_t cursor = 0;    // outputs already placed in transfers
+  std::uint32_t inflight = 0;  // authorized transfers not yet committed
+  std::uint32_t paid = 0;      // committed transfers kept for delivery (read_paid)
+  FailReason fail = FailReason::none;
+  std::optional<SignerConfig> config;  // a config proposal's new signers
+};
+struct AssetView {
+  std::uint32_t asset_id = 0;
+  std::uint64_t free = 0;      // in coins the multisig can spend now
+  std::uint64_t change = 0;    // change of its own transfers, on the way back
+  std::uint64_t reserved = 0;  // still owed by executing proposals
+};
+struct CoinView {
+  Digest256 coin_id{};
+  std::uint32_t asset_id = 0;
+  std::uint64_t amount = 0;
+  bool locked = false;  // spent by an authorized transfer in flight
+};
+struct TxView {
+  Digest256 tx_hash{};
+  std::uint64_t proposal = 0;  // 0: a consolidation of the multisig's coins
+  std::vector<Byte> body;      // encoded transfer body
+};
+// The commit of a transaction that created coins of the multisig: what a
+// spender of those coins attaches as the input proof.
+struct ParentView {
+  std::vector<Byte> body;
+  std::vector<Byte> certificate;
+};
+
+[[nodiscard]] std::optional<ConfigView> read_config(const tier::state::StateView& s);
+[[nodiscard]] std::optional<MemberView> read_member(const tier::state::StateView& s,
+                                                    std::uint64_t epoch,
+                                                    std::uint16_t member);
+[[nodiscard]] std::optional<ProposalView> read_proposal(
+    const tier::state::StateView& s, std::uint64_t id);
+// Outputs [from, from + limit) of a spend proposal.
+[[nodiscard]] std::vector<PayOutput> read_outputs(const tier::state::StateView& s,
+                                                  std::uint64_t id,
+                                                  std::uint32_t from,
+                                                  std::uint32_t limit);
+// Proposals with id >= from_id, ascending; only open ones when open_only.
+[[nodiscard]] std::vector<ProposalView> read_proposals(
+    const tier::state::StateView& s, std::uint64_t from_id, std::size_t limit,
+    bool open_only);
+[[nodiscard]] std::vector<AssetView> read_assets(const tier::state::StateView& s);
+[[nodiscard]] std::vector<CoinView> read_coins(const tier::state::StateView& s,
+                                               const Digest256& from,
+                                               std::size_t limit);
+// Authorized transfers in flight, by tx_hash >= from.
+[[nodiscard]] std::vector<TxView> read_txs(const tier::state::StateView& s,
+                                           const Digest256& from,
+                                           std::size_t limit);
+[[nodiscard]] std::optional<TxView> read_tx(const tier::state::StateView& s,
+                                            const Digest256& tx_hash);
+[[nodiscard]] std::optional<ParentView> read_parent(const tier::state::StateView& s,
+                                                    const Digest256& tx_hash);
+// The committed transfers (body + certificate) of a spend proposal, in the
+// order they committed, from the `from`-th: what a signer's wallet delivers to
+// the recipients. Kept until the proposal is pruned (kRetention).
+[[nodiscard]] std::vector<ParentView> read_paid(const tier::state::StateView& s,
+                                                std::uint64_t id, std::uint32_t from,
+                                                std::size_t limit);
+// The authority check the payment layer runs: is `tx_hash` an authorized
+// transfer of this instance in flight?
+[[nodiscard]] bool authorizes(const tier::state::StateView& s,
+                              const Digest256& tx_hash);
+// The authorized transfer `tx_hash` in flight, ready to submit to the payment
+// committee: its body, keyless witnesses, and the input proofs of its
+// transaction-made inputs (the stored parent commits). nullopt when it is not
+// in flight. Anyone may submit it: validators do it on their own, so a
+// proposal executes with no client online.
+[[nodiscard]] std::optional<tier::ledger::Transfer> build_transfer(
+    const tier::state::StateView& s, const Digest256& tx_hash);
+
+// --- Client queries (shard kQuery) -----------------------------------------
+//
+// A query is [kind:1][args]; answer_query() runs it against a state and returns
+// the encoded result (always < kMaxQueryResult bytes), nullopt for a malformed
+// query. The decode_* helpers read the results on the client.
+inline constexpr std::size_t kMaxQueryResult = std::size_t{48} * 1024;
+enum class QueryKind : std::uint8_t {
+  config = 1,     // -> ConfigView
+  member = 2,     // [epoch:8][member:2] -> MemberView
+  proposal = 3,   // [id:8] -> found:1 [ProposalView]
+  outputs = 4,    // [id:8][from:4][limit:2] -> PayOutput list
+  proposals = 5,  // [from_id:8][limit:2][open_only:1] -> ProposalView list
+  assets = 6,     // -> AssetView list
+  coins = 7,      // [from:32][limit:2] -> CoinView list
+  txs = 8,        // [from:32][limit:2] -> TxView list
+  parent = 9,     // [tx:32] -> found:1 [ParentView]
+  paid = 10       // [id:8][from:4][limit:2] -> ParentView list
+};
+[[nodiscard]] std::vector<Byte> query_config();
+[[nodiscard]] std::vector<Byte> query_member(std::uint64_t epoch, std::uint16_t member);
+[[nodiscard]] std::vector<Byte> query_proposal(std::uint64_t id);
+[[nodiscard]] std::vector<Byte> query_outputs(std::uint64_t id, std::uint32_t from,
+                                              std::uint16_t limit);
+[[nodiscard]] std::vector<Byte> query_proposals(std::uint64_t from_id,
+                                                std::uint16_t limit, bool open_only);
+[[nodiscard]] std::vector<Byte> query_assets();
+[[nodiscard]] std::vector<Byte> query_coins(const Digest256& from, std::uint16_t limit);
+[[nodiscard]] std::vector<Byte> query_txs(const Digest256& from, std::uint16_t limit);
+[[nodiscard]] std::vector<Byte> query_parent(const Digest256& tx_hash);
+[[nodiscard]] std::vector<Byte> query_paid(std::uint64_t id, std::uint32_t from,
+                                           std::uint16_t limit);
+
+[[nodiscard]] std::optional<std::vector<Byte>> answer_query(
+    const tier::state::StateView& s, ByteSpan query);
+
+[[nodiscard]] std::optional<ConfigView> decode_config_view(ByteSpan b);
+[[nodiscard]] std::optional<MemberView> decode_member_view(ByteSpan b);
+// found=false -> nullopt inside an engaged optional.
+[[nodiscard]] std::optional<std::optional<ProposalView>> decode_proposal_view(ByteSpan b);
+[[nodiscard]] std::optional<std::vector<PayOutput>> decode_outputs_view(ByteSpan b);
+[[nodiscard]] std::optional<std::vector<ProposalView>> decode_proposals_view(ByteSpan b);
+[[nodiscard]] std::optional<std::vector<AssetView>> decode_assets_view(ByteSpan b);
+[[nodiscard]] std::optional<std::vector<CoinView>> decode_coins_view(ByteSpan b);
+[[nodiscard]] std::optional<std::vector<TxView>> decode_txs_view(ByteSpan b);
+[[nodiscard]] std::optional<std::optional<ParentView>> decode_parent_view(ByteSpan b);
+[[nodiscard]] std::optional<std::vector<ParentView>> decode_paid_view(ByteSpan b);
 
 // --- The module -----------------------------------------------------------
 
 class MultisigModule final : public tier::state::Module {
  public:
-  [[nodiscard]] std::uint16_t type_tag() const noexcept override {
-    return kType;
-  }
-  [[nodiscard]] std::vector<Byte> init(ByteSpan config) const override;
-  [[nodiscard]] tier::state::ApplyResult apply(
-      ByteSpan state, ByteSpan request) const override;
+  // `committee` is the payment committee whose certificates prove the
+  // Committed reports (the committee this shard runs under). Without one
+  // (default) every Committed report is refused - fine for tests of the
+  // proposal flow and for fuzzing.
+  MultisigModule() = default;
+  explicit MultisigModule(tier::codec::CommitteeVersion committee)
+      : committee_(std::move(committee)) {}
+
+  [[nodiscard]] std::uint16_t type_tag() const noexcept override { return kType; }
+  [[nodiscard]] tier::state::WriteSet init(ByteSpan config) const override;
+  [[nodiscard]] tier::state::ApplyResult apply(const tier::state::StateView& state,
+                                               ByteSpan request) const override;
+
+ private:
+  std::optional<tier::codec::CommitteeVersion> committee_;
 };
 
 }  // namespace tier::modules::multisig

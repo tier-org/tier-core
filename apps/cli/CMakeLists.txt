@@ -14,7 +14,7 @@ target_link_libraries(tier_backup PUBLIC tier::crypto
                       PRIVATE tier::sqlite tier::lmdb tier::options)
 
 add_executable(tierctl src/main.cpp)
-target_link_libraries(tierctl PRIVATE tier::backup tier::wallet_store tier::net tier::core tier::app tier::msg tier::ledger tier::codec tier::module_multisig tier::sqlite tier::options)
+target_link_libraries(tierctl PRIVATE tier::backup tier::wallet_store tier::net tier::core tier::app tier::msg tier::ledger tier::codec tier::sqlite tier::options)
 
 include(GNUInstallDirs)
 install(TARGETS tierctl RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

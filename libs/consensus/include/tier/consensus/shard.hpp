@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -10,7 +12,7 @@
 #include "tier/consensus/shard_log.hpp"
 #include "tier/crypto/ed25519.hpp"
 #include "tier/crypto/primitives.hpp"
-#include "tier/state/instance.hpp"
+#include "tier/state/kv.hpp"
 #include "tier/state/module.hpp"
 
 // The shard: the binding between the PBFT ordering engine (libs/consensus) and a
@@ -37,37 +39,25 @@ struct CommittedResult {
   std::vector<tier::state::Output> outputs;
 };
 
-// The result commitment a shard certifies for a request: a digest binding the
-// post-apply state and the emitted outputs. Deterministic across replicas.
-[[nodiscard]] tier::crypto::Digest256 result_commitment(
-    ByteSpan state, const std::vector<tier::state::Output>& outputs);
-
 class Shard {
  public:
   using Clock = PbftReplica::Clock;
   using SendFn = PbftReplica::SendFn;
 
-  // Write a state snapshot every this many commits by default (bounds replay
-  // work without snapshotting on every money operation).
-  static constexpr std::uint32_t kDefaultSnapshotInterval = 128;
-
   // Builds the instance and wires a PBFT replica over it. `module`, `signer` and
   // anything `send` captures must outlive the shard, as must `log` when non-null.
   //
-  // When `log` is non-null the committed log is made durable there (design
-  // section 4): on construction the shard RECOVERS from it - loads the latest
-  // snapshot, re-applies the log tail, and resumes ordering at the next seq - so
-  // a restarted replica continues exactly where it stopped. An empty log (or a
-  // null one) starts fresh from `config`. Recovery re-checks each entry's result
-  // commitment against the re-folded state and throws std::runtime_error on a
-  // divergence (a corrupt or tampered log), rather than run on a wrong state.
-  // A malformed `config` throws tier::codec::CodecError, as instance creation
-  // does.
+  // When `log` is non-null the module state lives in it (design section 2 of
+  // multisig-v2-design.md): a restarted replica resumes from the state and seq
+  // on disk, which a commit always writes together with its log entry. An
+  // empty log (or a null one, which keeps the state in memory) starts fresh
+  // from `config`. A malformed `config` throws tier::codec::CodecError, as
+  // instance creation does; a log whose state cannot be initialized or read
+  // throws std::runtime_error.
   Shard(const tier::state::Module& module, ByteSpan config,
         tier::codec::CommitteeVersion committee, std::uint16_t self_index,
         const tier::crypto::Ed25519Signer& signer, PbftConfig cfg, SendFn send,
-        ShardLog* log = nullptr,
-        std::uint32_t snapshot_interval = kDefaultSnapshotInterval);
+        ShardLog* log = nullptr);
 
   Shard(const Shard&) = delete;
   Shard& operator=(const Shard&) = delete;
@@ -83,24 +73,31 @@ class Shard {
     return replica_->handle(now, from, msg);
   }
 
-  [[nodiscard]] ByteSpan state() const { return instance_.state(); }
+  // The committed module state (reads see every committed request).
+  [[nodiscard]] const tier::state::StateView& state() const { return *view_; }
+  // Head of the commitment chain at last_committed_seq().
+  [[nodiscard]] const tier::crypto::Digest256& head() const noexcept {
+    return head_;
+  }
   [[nodiscard]] std::uint64_t last_committed_seq() const {
     return replica_->last_committed_seq();
   }
-  // Committed results produced SINCE this shard was opened (an in-process
-  // record for tests/observability). The durable, restart-surviving truth is
-  // the log plus the folded state(); a module's retained decisions live in
-  // state(), not here, so recovery does not repopulate this.
-  [[nodiscard]] const std::vector<CommittedResult>& committed() const noexcept {
+  // The last kCommittedRecord results committed SINCE this shard was opened
+  // (an in-process record for tests/observability). The durable,
+  // restart-surviving truth is the log plus the state; a module's retained
+  // decisions live in state, not here, so a restart does not repopulate this.
+  static constexpr std::size_t kCommittedRecord = 1024;
+  [[nodiscard]] const std::deque<CommittedResult>& committed() const noexcept {
     return committed_;
   }
-  // False once a durable append or snapshot has failed: the shard's state is no
-  // longer known to be persisted, so the owner should stop rather than keep
-  // ordering money it cannot recover. Always true when no log is attached.
+  // Called after each request this replica folds (consensus or catch-up), in
+  // seq order, with the state already updated.
+  using CommitHook = std::function<void(const CommittedResult&)>;
+  void on_commit(CommitHook hook) { on_commit_ = std::move(hook); }
+  // False once a durable commit has failed (or a committed result diverged
+  // from the certified one): the shard's state is no longer known to be right
+  // or persisted, so the owner should stop rather than keep ordering money.
   [[nodiscard]] bool persist_ok() const noexcept { return persist_ok_; }
-  // Write a snapshot at the current committed seq now (e.g. at a clean
-  // shutdown). No-op without a log. Returns false on a storage failure.
-  bool checkpoint();
 
   // --- Catch-up (design section 6) -----------------------------------------
 
@@ -110,9 +107,9 @@ class Shard {
   [[nodiscard]] std::vector<Byte> sync_request(std::size_t max) const;
 
   // Answer a peer's SyncRequest from the durable log: the contiguous committed
-  // run it asked for, encoded as a SyncResponse. Returns empty when there is no
-  // log to serve from, the request does not parse, it names a different
-  // committee, or there is nothing past its after_seq.
+  // run it asked for, encoded as a SyncResponse (cut to kSyncMaxResponseBytes).
+  // Returns empty when there is no log to serve from, the request does not
+  // parse, it names a different committee, or there is nothing past after_seq.
   [[nodiscard]] std::vector<Byte> serve_sync(ByteSpan request) const;
 
   // Apply a peer's SyncResponse, NOT trusting the sender: each entry's shard
@@ -127,29 +124,21 @@ class Shard {
   [[nodiscard]] PbftReplica& replica() noexcept { return *replica_; }
 
  private:
-  // Starting point recovered from the log (or a fresh init): the folded state
-  // and the last committed seq it reflects.
-  struct Recovery {
-    std::vector<Byte> state;
-    std::uint64_t committed_seq = 0;
-  };
-  // Load snapshot + replay the log tail (pure folds), verifying each entry's
-  // result commitment. Throws std::runtime_error on divergence.
-  static Recovery recover(const tier::state::Module& module, ByteSpan config,
-                          ShardLog* log);
-  // Delegated-to ctor: builds from an already-recovered starting state.
-  Shard(const tier::state::Module& module, Recovery rec,
-        tier::codec::CommitteeVersion committee, std::uint16_t self_index,
-        const tier::crypto::Ed25519Signer& signer, PbftConfig cfg, SendFn send,
-        ShardLog* log, std::uint32_t snapshot_interval);
+  // Fold a committed request: apply it to the state, check it reproduces the
+  // certified commitment, persist it (with `entry` in the log when there is
+  // one) and advance the head. Returns the applied result (ok=false when the
+  // request no longer applies or does not match `certified`).
+  tier::state::ApplyResult fold(const ShardLog::Entry& entry);
 
   const tier::state::Module* module_;
-  tier::state::Instance instance_;
   tier::codec::CommitteeVersion committee_;  // copy, for catch-up verification
-  std::vector<CommittedResult> committed_;
   ShardLog* log_ = nullptr;
-  std::uint32_t snapshot_interval_ = kDefaultSnapshotInterval;
-  std::uint32_t since_snapshot_ = 0;
+  tier::state::MemStore mem_;               // the state when there is no log
+  const tier::state::StateView* view_ = nullptr;
+  tier::crypto::Digest256 head_{};
+  std::deque<CommittedResult> committed_;
+  CommitHook on_commit_;
+  void record(CommittedResult cr);
   bool persist_ok_ = true;
   std::unique_ptr<PbftReplica> replica_;  // constructed last; its hooks capture this
 };

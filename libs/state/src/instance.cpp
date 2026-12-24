@@ -1,19 +1,22 @@
 #include "tier/state/instance.hpp"
 
-#include <utility>
-
 namespace tier::state {
 
+Instance::Instance(const Module& module, ByteSpan config) : module_(&module) {
+  const WriteSet init = module.init(config);
+  store_.apply(init);
+  head_ = genesis_commitment(init);
+}
+
 ApplyResult Instance::submit(ByteSpan request) {
-  ApplyResult r = module_->apply(state(), request);
-  if (r.ok) {
-    state_ = r.state;
-  } else {
-    // Keep the caller's invariant that r.state is the authoritative current
-    // state regardless of outcome, without trusting the module to echo it.
-    r.state = state_;
+  ApplyResult r = module_->apply(store_, request);
+  if (!r.ok) {
+    r.writes.clear();
     r.outputs.clear();
+    return r;
   }
+  head_ = next_commitment(head_, request, r.writes, r.outputs);
+  store_.apply(r.writes);
   return r;
 }
 

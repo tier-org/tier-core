@@ -5,9 +5,11 @@
 # docs-internal/stateful-modules-shards-design.md.
 add_library(tier_state STATIC
   src/registry.cpp
-  src/instance.cpp)
+  src/instance.cpp
+  src/kv.cpp
+  src/commitment.cpp)
 add_library(tier::state ALIAS tier_state)
 
 target_include_directories(tier_state PUBLIC include)
 target_link_libraries(tier_state
-  PUBLIC tier::codec)
+  PUBLIC tier::codec tier::crypto)

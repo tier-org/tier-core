@@ -114,16 +114,18 @@ class Session {
   std::optional<SubmitOutcome> submit_shard(const std::vector<std::uint8_t>& frame,
                                             int timeout_ms = 10000);
 
-  // The live state of a state-module instance (by MDA), as agreed by more than
-  // a third of the committee (tierd checks that). ok=false: `state` is the
-  // reason. nullopt if tierd did not answer.
+  // Ask a state-module instance (by MDA) a query (multisig::query_*), answered
+  // from its live state as agreed by more than a third of the committee
+  // (tierd checks that). ok=true: `state` is the result; ok=false: the reason.
+  // nullopt if tierd did not answer.
   struct ModuleStateOutcome {
     bool ok = false;
     std::uint64_t seq = 0;
     std::vector<std::uint8_t> state;
   };
-  std::optional<ModuleStateOutcome> query_module(
-      const tier::crypto::Digest256& mda, int timeout_ms = 10000);
+  std::optional<ModuleStateOutcome> query_module(const tier::crypto::Digest256& mda,
+                                                 const std::vector<std::uint8_t>& query,
+                                                 int timeout_ms = 10000);
 
   [[nodiscard]] bool connected() const noexcept { return !client_.closed(); }
   [[nodiscard]] std::size_t dropped() const noexcept { return dropped_; }
@@ -162,22 +164,12 @@ class Session {
 [[nodiscard]] std::string address_of(const Ed25519PublicKey& pub);
 [[nodiscard]] std::optional<Ed25519PublicKey> parse_pubkey(const std::string& s);
 
-// Read a module's whole encoded state chunk by chunk: `ask(offset)` sends one
-// gateway ModuleQuery and returns its ModuleState answer (nullopt: no answer).
-// The chunks must all come from one committed seq; when the seq moves between
-// chunks (the state changed meanwhile) the read starts over, up to
-// kModuleStateAttempts times. ok=false outcomes carry the reason as text.
-inline constexpr int kModuleStateAttempts = 8;
-inline constexpr std::uint32_t kMaxModuleState = 64U * 1024U * 1024U;
-[[nodiscard]] std::optional<Session::ModuleStateOutcome> read_module_state(
-    const std::function<std::optional<gateway::ModuleState>(std::uint32_t)>& ask);
-
-// Read a module's live state without an identity of ours: authenticate with a
-// throwaway key (no directory enrollment, no registration) and ask once. The
-// state is public. nullopt with `err` if tierd is unreachable or silent.
+// Ask a module a query without an identity of ours: authenticate with a
+// throwaway key (no directory enrollment, no registration). The state is
+// public. nullopt with `err` if tierd is unreachable or silent.
 [[nodiscard]] std::optional<Session::ModuleStateOutcome> query_module_anonymous(
     const std::string& socket_path, const tier::crypto::Digest256& mda,
-    std::string& err, int timeout_ms = 10000);
+    const std::vector<std::uint8_t>& query, std::string& err, int timeout_ms = 10000);
 
 // A multisig (state module) address over its MDA: the same 58 characters as a
 // key address, but checksummed under another prefix ("tierm"), so it never

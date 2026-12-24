@@ -542,6 +542,11 @@ struct PaymentState {
       std::span<const tier::crypto::Byte>)>
       local_vote;
   std::function<void(std::span<const tier::crypto::Byte>)> local_commit;
+  std::vector<tier::codec::Output> genesis_outputs;  // by genesis index
+  // Called after each transfer this validator commits (set by wire_shard: the
+  // multisig shard takes in payments to it and settles its own spends).
+  std::function<void(const tier::codec::TransferBody&, const tier::codec::Certificate&)>
+      on_committed;
 };
 
 // Read and parse this network's genesis file (committee 0 + coins). Returns
@@ -626,6 +631,7 @@ int load_payments(const tier::node::Config& config,
     versions.push_back(state.committee0);
     state.committees.emplace(std::move(versions));
   }
+  state.genesis_outputs = gen->outputs;
   state.genesis_coins.emplace(gen->outputs);
   state.modules = gen->modules;
   state.loaded = true;
@@ -691,8 +697,11 @@ void register_payment_hooks(const tier::node::Config& config,
     if (!msg) {
       return;
     }
-    (void)tier::ledger::handle_commit(msg->transfer, msg->cert, *state.store,
-                                      *state.committees);
+    const auto outcome = tier::ledger::handle_commit(msg->transfer, msg->cert,
+                                                     *state.store, *state.committees);
+    if (outcome.committed && state.on_committed) {
+      state.on_committed(msg->transfer.body, msg->cert);
+    }
   };
   node.on_transfer_submit(
       [&state](const tier::core::PeerId& /*from*/,
@@ -732,7 +741,7 @@ struct ShardState {
 int wire_shard(const tier::node::Config& config,
                const tier::core::RoleSet& roles,
                const tier::crypto::NodeIdentity& identity,
-               tier::net::Node& node, const PaymentState& payments,
+               tier::net::Node& node, PaymentState& payments,
                ShardState& shard, bool implicit) {
   if (!config.shard) {
     return 0;
@@ -778,10 +787,46 @@ int wire_shard(const tier::node::Config& config,
     (void)node.send_control(
         to, std::span<const tier::crypto::Byte>(bytes.data(), bytes.size()));
   };
+  namespace ms = tier::modules::multisig;
+  ms::SignerConfig signers;
+  signers.threshold = instance->threshold;
+  signers.members = instance->members;
+  // The genesis coins the instance owns are part of its initial state.
+  std::vector<ms::GenesisCoin> coins;
+  for (std::size_t i = 0; i < payments.genesis_outputs.size(); ++i) {
+    const auto& o = payments.genesis_outputs[i];
+    if (o.owner.kind == tier::codec::kOwnerKindModule && o.owner.id == instance->mda) {
+      coins.push_back(ms::GenesisCoin{static_cast<std::uint16_t>(i), o.asset_id, o.amount});
+    }
+  }
   std::string err;
-  shard.service = tier::node::ShardService::create(
-      payments.committee0, identity, instance->threshold, instance->members,
-      instance->salt, config.shard->log, std::move(send), &err);
+  const auto build = [&]() {
+    return tier::node::ShardService::create(payments.committee0, identity, signers,
+                                            instance->salt, coins, config.shard->log,
+                                            send, &err);
+  };
+  shard.service = build();
+  if (!shard.service && err.find(tier::consensus::ShardLog::kOldFormat) != std::string::npos) {
+    // A log of the v1 multisig (whole-state blobs): its state cannot be carried
+    // into the v2 module. Keep it as a backup and start the instance afresh
+    // from genesis (the network was reset together with this upgrade).
+    const std::string bak = config.shard->log + ".v1.bak";
+    std::error_code ec;
+    std::filesystem::rename(config.shard->log, bak, ec);
+    if (ec) {
+      std::fprintf(stderr, "shard: cannot move the old log to %s (%s)\n", bak.c_str(),
+                   ec.message().c_str());
+      return 2;
+    }
+    for (const char* side : {"-wal", "-shm"}) {
+      std::error_code side_ec;
+      std::filesystem::rename(config.shard->log + side, bak + side, side_ec);
+    }
+    std::printf("shard: old (v1) log moved to %s - starting a fresh v2 state\n",
+                bak.c_str());
+    err.clear();
+    shard.service = build();
+  }
   if (!shard.service) {
     std::fprintf(stderr, "shard: %s\n", err.c_str());
     if (implicit) {
@@ -800,6 +845,12 @@ int wire_shard(const tier::node::Config& config,
                  "refusing to run on an unspendable instance\n");
     return 2;
   }
+  payments.on_committed = [&shard](const tier::codec::TransferBody& body,
+                                   const tier::codec::Certificate& cert) {
+    if (shard.service) {
+      shard.service->on_transfer_committed(std::chrono::steady_clock::now(), body, cert);
+    }
+  };
   node.on_shard_message(
       [&shard](const tier::core::PeerId& from,
                std::span<const tier::crypto::Byte> payload) {
@@ -1438,8 +1489,16 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
               transfer_proxy->on_vote(payload, from);
             }
           });
-      // A shard replica feeds client approvals to its own ShardService too.
+      // A shard replica feeds client approvals to its own ShardService too,
+      // and drives the transfers its shard authorizes (no client needed).
       if (shard.service) {
+        shard.service->set_transfer_submitter(
+            [&transfer_proxy](const tier::ledger::Transfer& t) {
+              if (transfer_proxy) {
+                const auto msg = tier::ledger::encode_transfer_submit(t);
+                transfer_proxy->submit(msg, [](bool, const std::vector<std::uint8_t>&) {});
+              }
+            });
         transfer_proxy->set_local_shard(
             [&shard, &node](std::span<const std::uint8_t> frame) {
               if (shard.service) {
@@ -1454,9 +1513,11 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
       // to the shard as before.
       if (shard.service) {
         transfer_proxy->set_local_state(
-            [&shard](std::span<const std::uint8_t> nonce, std::uint32_t offset) {
-              return shard.service->state_chunk_payload(
-                  tier::codec::ByteSpan(nonce.data(), nonce.size()), offset);
+            [&shard](std::span<const std::uint8_t> nonce,
+                     std::span<const std::uint8_t> query) {
+              return shard.service->answer_payload(
+                  tier::codec::ByteSpan(nonce.data(), nonce.size()),
+                  tier::codec::ByteSpan(query.data(), query.size()));
             });
       }
       node.on_shard_message(
@@ -1502,16 +1563,17 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
     // Live state of a module (the foundation multisig), agreed by > 1/3 of the
     // committee weight; see TransferProxy::query_module.
     gateway->on_module_query(
-        [&transfer_proxy](const tier::gateway::Pubkey& mda, std::uint32_t offset,
+        [&transfer_proxy](const tier::gateway::Pubkey& mda,
+                          std::vector<std::uint8_t> query,
                           tier::node::GatewayServer::ModuleStateDone done) {
           if (!transfer_proxy) {
             const std::string why = "no genesis for this network on this node";
-            done(false, 0, 0, std::vector<std::uint8_t>(why.begin(), why.end()));
+            done(false, 0, std::vector<std::uint8_t>(why.begin(), why.end()));
             return;
           }
           tier::crypto::Digest256 d{};
           std::copy(mda.begin(), mda.end(), d.begin());
-          transfer_proxy->query_module(d, offset, std::move(done));
+          transfer_proxy->query_module(d, std::move(query), std::move(done));
         });
     gateway->on_delegate([&node](const tier::gateway::Pubkey& pk,
                                  std::span<const std::uint8_t> credential) {
@@ -1589,7 +1651,6 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
         std::fprintf(stderr,
                      "shard: durable log write failed - stopping to avoid an "
                      "unrecoverable committed state\n");
-        (void)shard_service->checkpoint();
         return 3;
       }
     }

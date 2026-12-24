@@ -58,15 +58,6 @@ constexpr const char* kSchema =
     "  members   TEXT NOT NULL,"  // space-separated 64-hex pubkeys
     "  mda       TEXT NOT NULL"
     ");"
-    // Transfer bodies of multisig spends this wallet proposed or approved, by
-    // tx_hash: once a spend is authorized the shard drops it from its pending
-    // list, and the body is still needed to submit it.
-    "CREATE TABLE IF NOT EXISTS module_txs("
-    "  tx_hash TEXT PRIMARY KEY,"
-    "  mda     TEXT NOT NULL,"
-    "  body    BLOB NOT NULL,"
-    "  ts      INTEGER NOT NULL"
-    ");"
     // Spends submitted but not known committed (see PendingSpend).
     "CREATE TABLE IF NOT EXISTS pending_spends("
     "  tx_hash    TEXT PRIMARY KEY,"
@@ -723,42 +714,6 @@ std::optional<WalletMultisig> WalletStore::multisig_by_mda(
     }
   }
   return std::nullopt;
-}
-
-void WalletStore::put_module_tx(const std::string& tx_hash,
-                                const std::string& mda,
-                                const std::vector<std::uint8_t>& body,
-                                std::int64_t ts) {
-  sqlite3_stmt* st = nullptr;
-  if (sqlite3_prepare_v2(db_,
-                         "INSERT OR IGNORE INTO module_txs(tx_hash, mda, body, "
-                         "ts) VALUES(?1,?2,?3,?4)",
-                         -1, &st, nullptr) != SQLITE_OK) {
-    return;
-  }
-  bind_text(st, 1, tx_hash);
-  bind_text(st, 2, mda);
-  sqlite3_bind_blob(st, 3, body.data(), static_cast<int>(body.size()),
-                    kTransient);
-  sqlite3_bind_int64(st, 4, ts);
-  sqlite3_step(st);
-  sqlite3_finalize(st);
-}
-
-std::optional<std::vector<std::uint8_t>> WalletStore::module_tx(
-    const std::string& tx_hash) const {
-  sqlite3_stmt* st = nullptr;
-  if (sqlite3_prepare_v2(db_, "SELECT body FROM module_txs WHERE tx_hash=?1",
-                         -1, &st, nullptr) != SQLITE_OK) {
-    return std::nullopt;
-  }
-  bind_text(st, 1, tx_hash);
-  std::optional<std::vector<std::uint8_t>> out;
-  if (sqlite3_step(st) == SQLITE_ROW) {
-    out = column_blob(st, 0);
-  }
-  sqlite3_finalize(st);
-  return out;
 }
 
 }  // namespace tier::cli
