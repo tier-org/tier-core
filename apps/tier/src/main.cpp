@@ -1740,7 +1740,7 @@ std::optional<ins::Instrument> instrument_of(Session* session, std::uint32_t ass
     }
     return std::nullopt;
   }
-  return **v;
+  return *v;
 }
 
 std::optional<ins::MintRecord> mint_record_of(Session* session, std::uint32_t asset,
@@ -1757,7 +1757,7 @@ std::optional<ins::MintRecord> mint_record_of(Session* session, std::uint32_t as
     }
     return std::nullopt;
   }
-  return **v;
+  return *v;
 }
 
 std::optional<bool> frozen_in(Session* session, std::uint32_t asset,
@@ -3374,7 +3374,7 @@ int cmd_instrument_create(const Keyring& ring, const std::vector<std::string>& a
       std::fputs("tier: --max-supply takes a positive whole number (minimal units)\n", stderr);
       return 2;
     }
-    p.max_supply = *m;
+    p.max_supply = m;
   }
   p.meta.ticker = args[4];
   p.meta.name = name.value_or("");
@@ -3403,7 +3403,7 @@ int cmd_instrument_create(const Keyring& ring, const std::vector<std::string>& a
     if (!a || !authority_live(*a)) {
       return std::nullopt;
     }
-    return std::optional<ins::Authority>{*a};
+    return std::optional<std::optional<ins::Authority>>{std::in_place, a};
   };
   const bool needs_freeze = freezable || pausable;
   if (freeze_who && !needs_freeze) {
@@ -3644,10 +3644,11 @@ int cmd_instrument_deliver(const Keyring& ring, const std::vector<std::string>& 
   if (!rec) {
     return 1;
   }
+  const auto& outs = rec->outputs;
   std::vector<tier::crypto::Ed25519PublicKey> mine;
   for (const auto& k : to) {
     const auto oid = tier::client::owner_id_of(k);
-    if (std::any_of(rec->outputs.begin(), rec->outputs.end(),
+    if (std::any_of(outs.begin(), outs.end(),
                     [&](const tier::codec::Output& o) { return o.owner.id == oid; })) {
       mine.push_back(k);
     }
