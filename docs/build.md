@@ -249,7 +249,7 @@ Docker bridge with no route to the internet, uses a private network name
 | `e2e-mesh.sh`     | All-role mesh: delivery and receipts |
 | `e2e-agent.sh`    | `tier-agent` telemetry through a communicator to a collector |
 | `e2e-payments.sh` | Spending genesis coins and rejecting double spends |
-| `e2e-clients.sh`  | `tier msg` and `tier wallet` between clients on different nodes: offline and live messages, receipts, payments (genesis, multi-hop, two-input, merge) |
+| `e2e-clients.sh`  | `tier messenger` and `tier wallet` between clients on different nodes: offline and live messages, receipts, payments (genesis, multi-hop, two-input, merge) |
 | `e2e-wallet.sh`   | `tierctl wallet`: delivery, multi-hop spend, offline recipient and resend |
 | `e2e-multisig.sh` | The genesis 2-of-4 multisig through the live committee, registry shard and keepers: the executor lease, the multisig's coins from keepers, a payout paid by the executor's approval, a deposit kept by keepers, a 1000-payment payout list found with keepers (`--keep`), withdraw, an executor handover, a signer change (same address, old proposals stale, threshold 3), a cancel that takes the slot, the background executor (`multisig run --once`) and a message kept by keepers while the recipient's node is down |
 

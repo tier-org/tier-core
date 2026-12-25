@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Cross-node thin-client gate: `tier msg` and `tier wallet` between clients that
+# Cross-node thin-client gate: `tier messenger` and `tier wallet` between clients that
 # sit on DIFFERENT tierd nodes. Each client talks only to its own node's gateway
 # socket; the nodes find each other's clients through the user directory
 # (client-signed delegation -> enrollment -> lookup of the home node) and carry
 # the sealed blob node-to-node. Nothing here hosts a user on a node.
 #
 #   1. alice -> bob text while bob has no session: queued in bob's home mailbox,
-#      `tier msg recv` picks it up later (OFFLINE delivery across nodes).
+#      `tier messenger recv` picks it up later (OFFLINE delivery across nodes).
 #   2. bob's receipt travels back to alice across nodes.
-#   3. bob -> carol text while carol runs `tier msg recv --follow` (LIVE push).
+#   3. bob -> carol text while carol runs `tier messenger recv --follow` (LIVE push).
 #   4. alice pays bob from a genesis coin (`tier wallet pay`): committed through
 #      the committee, parcel delivered to bob's home node, bob's `wallet receive`
 #      ingests it; alice keeps the change.
@@ -19,7 +19,7 @@
 #   7. carol, now holding two coins, merges them (`tier wallet consolidate`).
 #
 # Every identity is shown and addressed by its tier address (bech32m of the
-# pubkey); `msg send`, `wallet pay` and the "from" lines all use it.
+# pubkey); `messenger send`, `wallet pay` and the "from" lines all use it.
 #
 # Topology (docker-compose.clients.yml): four validators that are also the
 # communicators (directory holders); client nodes alice/bob/carol each seed a
@@ -193,9 +193,9 @@ while :; do
 done
 
 echo "== creating identities (messenger + wallet keystores) =="
-alice_pk="$(t alice id new alice | tail -n1)"
-bob_pk="$(t bob id new bob | tail -n1)"
-carol_pk="$(t carol id new carol | tail -n1)"
+alice_pk="$(t alice messenger id new alice | tail -n1)"
+bob_pk="$(t bob messenger id new bob | tail -n1)"
+carol_pk="$(t carol messenger id new carol | tail -n1)"
 alice_wpk="$(t alice wallet id import alice /boot/payer.seed | tail -n1)"
 bob_wpk="$(t bob wallet id new bob | tail -n1)"
 carol_wpk="$(t carol wallet id new carol | tail -n1)"
@@ -211,7 +211,7 @@ done
 echo "== first connect of every identity (delegate + register) =="
 for pair in "alice alice" "bob bob" "carol carol"; do
   set -- $pair
-  t "$1" msg recv "$2" --wait 1 >/dev/null 2>&1 || true
+  t "$1" messenger recv "$2" --wait 1 >/dev/null 2>&1 || true
   t "$1" wallet receive "$2" --wait 1 >/dev/null 2>&1 || true
 done
 echo "== letting directory enrollments settle (${settle_seconds}s) =="
@@ -220,7 +220,7 @@ sleep "$settle_seconds"
 echo
 step "alice -> bob (bob offline), queued at bob's node"
 text1="hello-bob-$RANDOM$RANDOM"
-if retry_until "^sent " "$delivery_timeout" alice msg send alice "$bob_pk" "$text1"; then
+if retry_until "^sent " "$delivery_timeout" alice messenger send alice "$bob_pk" "$text1"; then
   ok "alice's node accepted the message for bob"
 else
   bad "alice could not send to bob (recipient not resolved across nodes)"
@@ -228,7 +228,7 @@ fi
 got=""
 deadline=$(( $(date +%s) + delivery_timeout ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
-  out="$(t bob msg recv bob --wait 3 2>/dev/null || true)"
+  out="$(t bob messenger recv bob --wait 3 2>/dev/null || true)"
   got="$got$out"
   printf '%s\n' "$got" | grep -q "from $alice_pk .*: $text1" && break
 done
@@ -240,7 +240,7 @@ fi
 
 echo
 step "bob's receipt reaches alice"
-if retry_until "receipt from $bob_pk" "$delivery_timeout" alice msg recv alice --wait 3 >/dev/null; then
+if retry_until "receipt from $bob_pk" "$delivery_timeout" alice messenger recv alice --wait 3 >/dev/null; then
   ok "alice got bob's delivery receipt"
 else
   bad "alice did not get bob's receipt"
@@ -249,10 +249,10 @@ fi
 echo
 step "bob -> carol while carol is online (--follow)"
 compose exec -d -e TIER_PASSPHRASE="$pass" carol sh -c \
-  "tier msg recv carol --follow > /tmp/carol-msg.log 2>&1"
+  "tier messenger recv carol --follow > /tmp/carol-msg.log 2>&1"
 sleep 2
 text3="hello-carol-$RANDOM$RANDOM"
-if retry_until "^sent " "$delivery_timeout" bob msg send bob "$carol_pk" "$text3" >/dev/null; then
+if retry_until "^sent " "$delivery_timeout" bob messenger send bob "$carol_pk" "$text3" >/dev/null; then
   ok "bob's node accepted the message for carol"
 else
   bad "bob could not send to carol"
@@ -271,7 +271,7 @@ else
   bad "carol's live session did not get bob's message"
   compose exec -T carol cat /tmp/carol-msg.log 2>/dev/null || true
 fi
-compose exec -T carol pkill -f 'msg recv' >/dev/null 2>&1 || true
+compose exec -T carol pkill -f 'messenger recv' >/dev/null 2>&1 || true
 
 echo
 step "alice pays bob from a genesis coin"

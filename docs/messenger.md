@@ -12,17 +12,20 @@ and seals and signs every message itself. `tierd` only forwards sealed blobs.
 Create an identity once, then start the messenger with its label:
 
 ```sh
-tier id new alice        # asks for a passphrase, prints your tier address
-tier id show alice       # print the address again
-tier messenger alice     # asks for the passphrase once per session
+tier messenger id new alice   # asks for a passphrase, prints your tier address
+tier messenger id show alice  # print the address again
+tier messenger alice          # asks for the passphrase once per session
 ```
+
+`id`, `send` and `recv` are subcommands of `tier messenger`, so they cannot be
+used as labels.
 
 To add a contact, use `:contacts/add` and enter their tier address (a 58-character
 bech32m string with a checksum, so a typo is rejected). Verify it with the person over a separate trusted channel; the in-app verified marker
 is a reminder, not an independent identity check. A contact becomes reachable
 once their client has connected to the network at least once.
 
-For scripts, `tier msg send` and `tier msg recv` send and print messages without
+For scripts, `tier messenger send` and `tier messenger recv` send and print messages without
 the interface (see `tier` with no arguments). `tier wallet` uses the same
 addresses: `tier wallet pay <label> <address> <amount>`.
 

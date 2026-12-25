@@ -545,15 +545,15 @@ fi
 
 echo
 step "a message while the recipient's node is down"
-t bob id import bobm /etc/tier/keys/bob.seed >/dev/null 2>&1 || true
-t val1 id import v1 /etc/tier/keys/signer.seed >/dev/null 2>&1 || true
-t bob msg recv bobm --wait 1 >/dev/null 2>&1 || true
+t bob messenger id import bobm /etc/tier/keys/bob.seed >/dev/null 2>&1 || true
+t val1 messenger id import v1 /etc/tier/keys/signer.seed >/dev/null 2>&1 || true
+t bob messenger recv bobm --wait 1 >/dev/null 2>&1 || true
 # While bob is up: tierd on val1 learns bob's keys (cached for 10 minutes).
-t val1 msg send v1 "$bob_addr" online-hello >/dev/null 2>&1 || true
-t bob msg recv bobm --wait 3 >/dev/null 2>&1 || true
+t val1 messenger send v1 "$bob_addr" online-hello >/dev/null 2>&1 || true
+t bob messenger recv bobm --wait 3 >/dev/null 2>&1 || true
 kept_before="$(compose logs val1 2>&1 | grep -c "keeper: the undelivered message is kept" || true)"
 compose stop bob >/dev/null 2>&1
-out="$(t val1 msg send v1 "$bob_addr" offline-hello 2>&1 || true)"
+out="$(t val1 messenger send v1 "$bob_addr" offline-hello 2>&1 || true)"
 printf '%s\n' "$out"
 echo "  (waiting for the undelivered message to reach the keepers)"
 start=$(date +%s)
@@ -575,7 +575,7 @@ done
 out=""
 deadline=$(( $(date +%s) + delivery_timeout ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
-  out="$(t bob msg recv bobm --wait 3 2>&1 || true)"
+  out="$(t bob messenger recv bobm --wait 3 2>&1 || true)"
   printf '%s\n' "$out" | grep -q "offline-hello" && break
   sleep 2
 done

@@ -62,11 +62,10 @@ wait_log() {  # $1 = node, $2 = pattern, $3 = timeout s
 # Import a seed from keys/ as an identity unless the label already exists. An
 # existing one must be that key: a different key under the label (left from a
 # playground older than keys/) is reported, never overwritten.
-# $1 = node, $2 = "wallet" or "" (messenger), $3 = label, $4 = seed in container
+# $1 = node, $2 = "wallet" or "messenger", $3 = label, $4 = seed in container
 stale_ids=0
 ensure_id() {
-  local n="$1" label="$3" seed="$4" scope=() have want
-  [ -n "$2" ] && scope=("$2")
+  local n="$1" label="$3" seed="$4" scope=("$2") have want
   if have="$(compose exec -T "$n" tier "${scope[@]}" id show "$label" 2>/dev/null)"; then
     # The seed's address: import it into a throwaway home and read it back.
     want="$(compose exec -T -e TIER_PASSPHRASE="$pass" "$n" sh -c \
@@ -94,7 +93,7 @@ provision() {
   done
   for n in alice bob; do
     ensure_id "$n" wallet "$n" "/etc/tier/keys/$n.seed"
-    ensure_id "$n" "" "$n" "/etc/tier/keys/$n.seed"
+    ensure_id "$n" messenger "$n" "/etc/tier/keys/$n.seed"
   done
   if [ "$stale_ids" = 1 ]; then
     echo "identities above are left from an older playground (not in genesis):" >&2
@@ -116,8 +115,8 @@ announce() {
       tier wallet receive "$n" --wait 1 >/dev/null 2>&1 \
       || echo "$n: wallet did not connect (try: tier wallet receive $n --wait 1)"
     compose exec -T -e TIER_PASSPHRASE="$pass" "$n" \
-      tier msg recv "$n" >/dev/null 2>&1 \
-      || echo "$n: messenger did not connect (try: tier msg recv $n)"
+      tier messenger recv "$n" >/dev/null 2>&1 \
+      || echo "$n: messenger did not connect (try: tier messenger recv $n)"
   done
 }
 

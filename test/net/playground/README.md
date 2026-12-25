@@ -113,7 +113,7 @@ tier wallet multisig run signer foundation
 ```
 
 A message or parcel sent to someone offline is left with their keepers;
-`tier msg recv`, `tier wallet receive` and the messenger take it when they
+`tier messenger recv`, `tier wallet receive` and the messenger take it when they
 are back.
 
 ## 3a. Pay into the fund
@@ -165,14 +165,14 @@ genesis signers.
 
 ```sh
 tier wallet pay alice <bob-addr> 250000000000
-tier msg send alice <bob-addr> hello bob
+tier messenger send alice <bob-addr> hello bob
 ```
 
 **bob**:
 
 ```sh
 tier wallet receive bob --wait 5 && tier wallet balance bob
-tier msg recv bob
+tier messenger recv bob
 tier messenger bob              # the interactive UI (:profile shows the address)
 ```
 

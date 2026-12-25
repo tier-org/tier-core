@@ -417,7 +417,7 @@ void run_delegate(const std::string& sock, const std::string& mbox) {
 }
 
 // One identity, two sessions: a subscribed receiver and a short-lived second
-// session (e.g. `tier msg send` while `tier msg recv --follow` runs). Mail must
+// session (e.g. `tier messenger send` while `tier messenger recv --follow` runs). Mail must
 // keep reaching the receiver while the second session is open and after it
 // closes.
 void run_two_sessions(const std::string& sock, const std::string& mbox) {

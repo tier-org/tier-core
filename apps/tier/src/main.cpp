@@ -59,16 +59,16 @@ using tier::client::Session;
 int usage() {
   std::fputs(
       "usage: tier <command>\n"
-      "  id new <label>             create an identity (asks for a passphrase)\n"
-      "  id import <label> <seed-file>\n"
+      "  messenger id new <label>   create an identity (asks for a passphrase)\n"
+      "  messenger id import <label> <seed-file>\n"
       "                             store an existing 32-byte seed as an identity\n"
-      "  id ls                      list identities\n"
-      "  id show <label>            print an identity's tier address (share it)\n"
-      "  msg send <label> <address> [--suite classical|hybrid|pq] <text...>\n"
+      "  messenger id ls            list identities\n"
+      "  messenger id show <label>  print an identity's tier address (share it)\n"
+      "  messenger send <label> <address> [--suite classical|hybrid|pq] <text...>\n"
       "                             send an end-to-end encrypted text message\n"
       "  messenger <label> [--db <path>]\n"
       "                             interactive messenger (TUI; ? for help)\n"
-      "  msg recv <label> [--follow] [--wait <seconds>]\n"
+      "  messenger recv <label> [--follow] [--wait <seconds>]\n"
       "                             print received messages (and queued ones)\n"
       "  wallet id new|import|ls|show ...\n"
       "                             wallet identities (a separate keystore)\n"
@@ -255,15 +255,16 @@ std::string addr(const tier::crypto::Ed25519PublicKey& k) {
   return tier::client::address_of(k);
 }
 
-int cmd_id(const Keyring& ring, const std::vector<std::string>& args) {
+// args[0] is "id"; `app` ("messenger" or "wallet") names the keystore in hints.
+int cmd_id(const Keyring& ring, const std::vector<std::string>& args, const char* app) {
   if (args.size() == 2 && args[1] == "ls") {
     const auto entries = ring.list();
     for (const auto& e : entries) {
       std::printf("%-20s %s\n", e.label.c_str(), addr(e.pubkey).c_str());
     }
     if (entries.empty()) {
-      std::fputs("no identities yet; create one with `tier id new <label>`\n",
-                 stderr);
+      std::fprintf(stderr, "no identities yet; create one with `tier %s id new <label>`\n",
+                   app);
     }
     return 0;
   }
@@ -351,7 +352,7 @@ std::optional<Session> open_session(const tier::crypto::NodeIdentity& id) {
 }
 
 int cmd_msg_send(const Keyring& ring, const std::vector<std::string>& args) {
-  // msg send <label> <address> [--suite s] <text...>
+  // messenger send <label> <address> [--suite s] <text...>
   if (args.size() < 5) {
     return usage();
   }
@@ -427,7 +428,7 @@ int cmd_msg_send(const Keyring& ring, const std::vector<std::string>& args) {
 }
 
 int cmd_msg_recv(const Keyring& ring, const std::vector<std::string>& args) {
-  // msg recv <label> [--follow] [--wait <seconds>]
+  // messenger recv <label> [--follow] [--wait <seconds>]
   if (args.size() < 3) {
     return usage();
   }
@@ -2891,7 +2892,7 @@ int cmd_wallet(const std::vector<std::string>& args) {
   const Keyring wring(
       tier::client::wallet_keystore_dir(tier::client::tier_home()));
   if (args[1] == "id") {
-    return cmd_id(wring, std::vector<std::string>(args.begin() + 1, args.end()));
+    return cmd_id(wring, std::vector<std::string>(args.begin() + 1, args.end()), "wallet");
   }
   if (args[1] == "balance" || args[1] == "list") {
     return cmd_wallet_view(wring, args);
@@ -2937,24 +2938,24 @@ int main(int argc, char** argv) {
   }
   const Keyring ring(
       tier::client::messenger_keystore_dir(tier::client::tier_home()));
-  if (args[0] == "id" && args.size() >= 2) {
-    return cmd_id(ring, args);
-  }
   if (args[0] == "wallet" && args.size() >= 2) {
     return cmd_wallet(args);
   }
-#ifdef TIER_WITH_TUI
-  if (args[0] == "messenger") {
-    return cmd_messenger(ring, args);
-  }
-#endif
-  if (args[0] == "msg" && args.size() >= 2) {
+  // The messenger: its identities, send/recv for scripts, and (with the TUI)
+  // `tier messenger <label>` itself. Its subcommand words cannot be labels here.
+  if (args[0] == "messenger" && args.size() >= 2) {
+    if (args[1] == "id") {
+      return cmd_id(ring, std::vector<std::string>(args.begin() + 1, args.end()), "messenger");
+    }
     if (args[1] == "send") {
       return cmd_msg_send(ring, args);
     }
     if (args[1] == "recv") {
       return cmd_msg_recv(ring, args);
     }
+#ifdef TIER_WITH_TUI
+    return cmd_messenger(ring, args);
+#endif
   }
   return usage();
 }
