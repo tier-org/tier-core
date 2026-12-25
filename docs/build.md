@@ -213,7 +213,8 @@ written in.
 
 1. The CI images are built once.
 2. Phase 1: the unit, fuzz, e2e-binary and tidy builds at once (and tidy's
-   check), each with a quarter of the cores (`JOBS` overrides that).
+   check), each build with a quarter of the cores and tidy, which compiles
+   only OpenSSL, with half of them (`JOBS` overrides both).
 3. Phase 2: the e2e gates, which wait on timeouts and so must not compete with
    compilers, beside the unit tests and the fuzz targets.
 

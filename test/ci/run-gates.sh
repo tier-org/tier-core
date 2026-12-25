@@ -60,6 +60,10 @@ else
   # per-gate logs are the same as in a sequential run.
   cores="$(nproc)"
   per="${JOBS:-$(( cores / 4 > 0 ? cores / 4 : 1 ))}"
+  # tidy compiles nothing but OpenSSL and its check is the longest part of
+  # phase 1, so it gets half the cores (the CPU is then shared a little over
+  # its count until the three builds finish).
+  tidy_jobs="${JOBS:-$(( cores / 2 > 0 ? cores / 2 : 1 ))}"
   state="$(mktemp -d)"
   trap 'trap - INT TERM; echo; echo "run-tests: interrupted" >&2; kill 0; exit 130' INT TERM
   for g in unit e2e fuzz tidy; do : > "$logs/$g-console.log"; done
@@ -111,11 +115,11 @@ else
     exit 1
   fi
 
-  echo "== phase 1/2: builds at once ($per jobs each), tidy's check =="
+  echo "== phase 1/2: builds at once ($per jobs each), tidy's check ($tidy_jobs jobs) =="
   bg unit run-unit PHASE=build JOBS="$per"
   bg e2e run-e2e-bins JOBS="$per"
   bg fuzz run-fuzz PHASE=build JOBS="$per"
-  bg tidy run-tidy JOBS="$per"
+  bg tidy run-tidy JOBS="$tidy_jobs"
   wait_progress "phase 1/2" unit e2e fuzz tidy
   for g in unit e2e fuzz tidy; do
     [ "$(rc "$g")" -eq 0 ] && result[$g]=success || result[$g]=failure
