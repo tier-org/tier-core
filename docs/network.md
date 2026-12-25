@@ -57,6 +57,18 @@ expected identity, records the handshake time and closes the connection. The
 result is served as JSON over plain HTTP (`GET /status`), for a public status
 page.
 
+A witness that is also a validator of the committee (the foundation's are)
+serves its list of spent coins too, straight from its coin store:
+`GET /coins/spent`, a page of `{"coin", "tx"}` pairs in coin id order, where
+`tx` is the transaction that spent the coin. Only final spends are listed (a
+coin locked by a vote but not committed is not). Page with
+`after=<coin id>` (the next page) or `before=<coin id>` (the previous one);
+`limit` is 1 to 1000, 100 by default; `more` says whether another spend lies
+beyond the page. Amounts and owners are not in the coin store, so they are not
+shown. Each witness answers from its own store; a spend it has not received yet
+is missing there until it does. The schemas of both documents are in
+`apps/node/src/witness_json.hpp`.
+
 Only the node ids listed in the network's policy file (`witnesses` in
 `networks/<name>`) may be witnesses. Every node ignores the witness role on any
 other node. A listed node runs the witness only when it holds the role (the

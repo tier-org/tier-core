@@ -459,15 +459,23 @@ void test_json() {
 void test_http_framing() {
   std::string method;
   std::string path;
+  std::string query;
   check(tier::net::parse_http_request_line(
-            "GET /status?x=1 HTTP/1.1\r\nHost: a\r\n", method, path) &&
-            method == "GET" && path == "/status",
-        "http: request line parsed, query stripped");
-  check(!tier::net::parse_http_request_line("GET status HTTP/1.1", method, path),
+            "GET /status?x=1 HTTP/1.1\r\nHost: a\r\n", method, path, query) &&
+            method == "GET" && path == "/status" && query == "x=1",
+        "http: request line parsed, query split off");
+  check(tier::net::parse_http_request_line("GET /a?b=1#frag HTTP/1.1", method, path,
+                                           query) &&
+            path == "/a" && query == "b=1",
+        "http: fragment dropped");
+  check(tier::net::parse_http_request_line("GET /a HTTP/1.1", method, path, query) &&
+            path == "/a" && query.empty(),
+        "http: no query -> empty");
+  check(!tier::net::parse_http_request_line("GET status HTTP/1.1", method, path, query),
         "http: non-origin target rejected");
-  check(!tier::net::parse_http_request_line("GET /", method, path),
+  check(!tier::net::parse_http_request_line("GET /", method, path, query),
         "http: missing version rejected");
-  check(!tier::net::parse_http_request_line("garbage", method, path),
+  check(!tier::net::parse_http_request_line("garbage", method, path, query),
         "http: garbage rejected");
 
   const std::string ok = tier::net::render_http_response(
@@ -484,6 +492,64 @@ void test_http_framing() {
         "http: HEAD keeps the length, drops the body");
 }
 
+void test_spent_query() {
+  using tier::node::parse_spent_query;
+  const std::string a64(64, 'a');
+  const std::string b64 = std::string(62, '0') + "Ff";
+
+  auto q = parse_spent_query("");
+  check(q.error.empty() && !q.after && !q.before && q.limit == 100,
+        "spent query: defaults");
+  q = parse_spent_query("after=" + a64 + "&limit=5");
+  check(q.error.empty() && q.after && (*q.after)[0] == 0xAA && !q.before && q.limit == 5,
+        "spent query: after + limit");
+  q = parse_spent_query("before=" + b64);
+  check(q.error.empty() && q.before && (*q.before)[31] == 0xFF && (*q.before)[0] == 0,
+        "spent query: before, mixed-case hex");
+  q = parse_spent_query("limit=1000&x=1&t=123");
+  check(q.error.empty() && q.limit == 1000, "spent query: max limit, unknown keys ignored");
+  check(!parse_spent_query("limit=0").error.empty(), "spent query: limit 0 refused");
+  check(!parse_spent_query("limit=1001").error.empty(), "spent query: limit over max refused");
+  check(!parse_spent_query("limit=-1").error.empty(), "spent query: negative limit refused");
+  check(!parse_spent_query("limit=").error.empty(), "spent query: empty limit refused");
+  check(!parse_spent_query("after=abc").error.empty(), "spent query: short id refused");
+  check(!parse_spent_query("after=" + std::string(64, 'g')).error.empty(),
+        "spent query: non-hex id refused");
+  check(!parse_spent_query("after=" + a64 + "&before=" + a64).error.empty(),
+        "spent query: after and before together refused");
+}
+
+void test_spent_json() {
+  tier::node::WitnessInfo info;
+  info.network = "mainnet";
+  info.self = id_of(0x01);
+  tier::ledger::SpentPage page;
+  tier::ledger::SpentEntry e;
+  e.coin_id.fill(0xAB);
+  e.tx_hash.fill(0xCD);
+  page.entries.push_back(e);
+  page.more = true;
+  const std::string json = tier::node::render_spent_page(info, 1700000000, page);
+  std::string coin;
+  std::string tx;
+  for (int i = 0; i < 32; ++i) {
+    coin += "ab";
+    tx += "cd";
+  }
+  check(json.rfind("{\"schema\":1,\"network\":\"mainnet\",\"generated_unix\":1700000000,", 0) == 0,
+        "spent json: header");
+  check(json.find("\"witness\":\"0101") != std::string::npos, "spent json: witness id");
+  check(json.find("\"spent\":[{\"coin\":\"" + coin + "\",\"tx\":\"" + tx + "\"}],") !=
+            std::string::npos,
+        "spent json: coin and its spending tx");
+  check(json.find("\"more\":true}") != std::string::npos, "spent json: more flag");
+  page.entries.clear();
+  page.more = false;
+  const std::string empty = tier::node::render_spent_page(info, 1700000000, page);
+  check(empty.find("\"spent\":[],\"more\":false}") != std::string::npos,
+        "spent json: empty page");
+}
+
 }  // namespace
 
 int main() {
@@ -494,6 +560,8 @@ int main() {
   test_config();
   test_json();
   test_http_framing();
+  test_spent_query();
+  test_spent_json();
   if (g_failures == 0) {
     std::printf("witness: all checks passed\n");
   }

@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <vector>
 
 #include "tier/crypto/primitives.hpp"
@@ -34,6 +36,21 @@ struct CommitResult {
                               // while quorum safety holds; surfaced for alerting
 };
 
+// One committed spend: the coin and the transaction that spent it.
+struct SpentEntry {
+  Digest256 coin_id{};
+  Digest256 tx_hash{};
+};
+
+// A page of committed spends in coin_id order (locked coins are left out:
+// their spend is not final). `more` says whether another spend lies beyond the
+// page in the direction it was read (after the last entry, or before the first
+// for a `before` page).
+struct SpentPage {
+  std::vector<SpentEntry> entries;
+  bool more = false;
+};
+
 // Abstract store. Implementations must make try_lock and commit atomic and
 // durable (the lock must survive a crash before the vote is emitted).
 class CoinStore {
@@ -60,6 +77,14 @@ class CoinStore {
   // untouched and reported via double_spend.
   virtual CommitResult commit(const std::vector<Digest256>& coin_ids,
                               const Digest256& tx_hash) = 0;
+
+  // Up to `limit` committed spends, ascending by coin_id. With `before`: the
+  // spends with coin_id < before closest to it; otherwise those with coin_id >
+  // after (from the start when `after` is unset). Bounds are exclusive; when
+  // both are given, `before` is used.
+  [[nodiscard]] virtual SpentPage spent_page(const std::optional<Digest256>& after,
+                                             const std::optional<Digest256>& before,
+                                             std::size_t limit) const = 0;
 };
 
 // In-memory store for tests. Not durable, not thread-safe.
@@ -70,6 +95,9 @@ class InMemoryCoinStore final : public CoinStore {
                               const Digest256& tx_hash) override;
   CommitResult commit(const std::vector<Digest256>& coin_ids,
                       const Digest256& tx_hash) override;
+  [[nodiscard]] SpentPage spent_page(const std::optional<Digest256>& after,
+                                     const std::optional<Digest256>& before,
+                                     std::size_t limit) const override;
 
  private:
   std::map<Digest256, LockState> table_;  // absent key == free

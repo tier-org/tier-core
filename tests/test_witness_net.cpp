@@ -157,7 +157,8 @@ void test_http_listener() {
   tier::net::HttpListener server("127.0.0.1", 0);
   check(server.local_port() != 0, "http: bound an ephemeral port");
   const tier::net::HttpListener::Handler handler =
-      [](std::string_view path) -> tier::net::HttpListener::Response {
+      [](std::string_view path, std::string_view /*query*/)
+      -> tier::net::HttpListener::Response {
     if (path == "/status") {
       return {200, "application/json", "{\"ok\":true}\n"};
     }

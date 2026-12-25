@@ -89,7 +89,7 @@ std::string render_http_response(const HttpListener::Response& response,
 }
 
 bool parse_http_request_line(std::string_view head, std::string& method,
-                             std::string& path) {
+                             std::string& path, std::string& query) {
   const std::size_t eol = head.find("\r\n");
   const std::string_view line =
       eol == std::string_view::npos ? head : head.substr(0, eol);
@@ -109,12 +109,17 @@ bool parse_http_request_line(std::string_view head, std::string& method,
   if (target.front() != '/') {
     return false;  // origin-form only; no absolute-form or authority-form
   }
-  const std::size_t q = target.find_first_of("?#");
-  if (q != std::string_view::npos) {
-    target = target.substr(0, q);
+  if (const std::size_t f = target.find('#'); f != std::string_view::npos) {
+    target = target.substr(0, f);
+  }
+  std::string_view q;
+  if (const std::size_t at = target.find('?'); at != std::string_view::npos) {
+    q = target.substr(at + 1);
+    target = target.substr(0, at);
   }
   method.assign(line.substr(0, sp1));
   path.assign(target);
+  query.assign(q);
   return true;
 }
 
@@ -230,15 +235,16 @@ bool HttpListener::advance(Conn& c, const Handler& handler) {
     } else {
       std::string method;
       std::string path;
+      std::string query;
       if (!parse_http_request_line(std::string_view(c.in).substr(0, end),
-                                   method, path)) {
+                                   method, path, query)) {
         response = {400, "application/json", error_body(400)};
       } else if (method == "OPTIONS") {
         response = {204, "", ""};
       } else if (method == "GET" || method == "HEAD") {
         head_only = method == "HEAD";
         try {
-          response = handler(path);
+          response = handler(path, query);
         } catch (const std::exception&) {
           response = {500, "application/json", error_body(500)};
         }

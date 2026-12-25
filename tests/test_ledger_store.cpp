@@ -7,6 +7,8 @@
 #include "tier/crypto/primitives.hpp"
 #include "tier/ledger/coin_store.hpp"
 
+#include "spent_page_checks.hpp"
+
 namespace {
 
 int g_failures = 0;
@@ -101,12 +103,18 @@ void test_commit_overrides_lock() {
         "x is spent in Tcert, lock overridden");
 }
 
+void test_spent_paging() {
+  tier::ledger::InMemoryCoinStore store;
+  spent_page_checks::run(store, check);
+}
+
 }  // namespace
 
 int main() {
   test_lock_lifecycle();
   test_commit();
   test_commit_overrides_lock();
+  test_spent_paging();
   if (g_failures == 0) {
     std::puts("ledger_store: all checks passed");
   }

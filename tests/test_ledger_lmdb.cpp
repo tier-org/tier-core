@@ -11,6 +11,8 @@
 #include "tier/ledger/coin_store.hpp"
 #include "tier/ledger/lmdb_coin_store.hpp"
 
+#include "spent_page_checks.hpp"
+
 namespace {
 
 int g_failures = 0;
@@ -112,11 +114,23 @@ void test_persistence() {
   remove_db(path);
 }
 
+// The same paging checks as the in-memory store, through an LMDB cursor.
+void test_spent_paging() {
+  const auto path = temp_db_path();
+  remove_db(path);
+  {
+    auto store = tier::ledger::LmdbCoinStore::open(path);
+    spent_page_checks::run(*store, check);
+  }
+  remove_db(path);
+}
+
 }  // namespace
 
 int main() {
   test_semantics();
   test_persistence();
+  test_spent_paging();
   if (g_failures == 0) {
     std::puts("ledger_lmdb: all checks passed");
   }

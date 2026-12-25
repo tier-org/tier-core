@@ -1183,8 +1183,26 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
     }
   }
   const auto witness_handler =
-      [&node, &witness_info](
-          std::string_view path) -> tier::net::HttpListener::Response {
+      [&node, &witness_info, &payments](
+          std::string_view path,
+          std::string_view query) -> tier::net::HttpListener::Response {
+    if (path == "/coins/spent") {
+      // The committed spends of this node's coin store (a validator's).
+      if (!payments.store) {
+        return {404, "application/json", "{\"error\":\"no coin store on this node\"}\n"};
+      }
+      const auto q = tier::node::parse_spent_query(query);
+      if (!q.error.empty()) {
+        std::string body = "{\"error\":";
+        tier::node::witness_json_detail::append_escaped(body, q.error);
+        body += "}\n";
+        return {400, "application/json", body};
+      }
+      return {200, "application/json",
+              tier::node::render_spent_page(
+                  witness_info, static_cast<std::uint64_t>(std::time(nullptr)),
+                  payments.store->spent_page(q.after, q.before, q.limit))};
+    }
     if (path != "/" && path != "/status") {
       return {404, "application/json", "{\"error\":\"Not Found\"}\n"};
     }

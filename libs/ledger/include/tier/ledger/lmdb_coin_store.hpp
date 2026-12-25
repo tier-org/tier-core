@@ -34,6 +34,10 @@ class LmdbCoinStore final : public CoinStore {
                               const Digest256& tx_hash) override;
   CommitResult commit(const std::vector<Digest256>& coin_ids,
                       const Digest256& tx_hash) override;
+  // A read-only cursor walk; never blocks the writer.
+  [[nodiscard]] SpentPage spent_page(const std::optional<Digest256>& after,
+                                     const std::optional<Digest256>& before,
+                                     std::size_t limit) const override;
 
  private:
   struct Impl;

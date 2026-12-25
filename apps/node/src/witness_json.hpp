@@ -2,8 +2,10 @@
 #define TIER_NODE_WITNESS_JSON_HPP
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -11,6 +13,7 @@
 #include "roles.hpp"
 #include "tier/core/membership.hpp"
 #include "tier/core/witness.hpp"
+#include "tier/ledger/coin_store.hpp"
 #include "tier/net/witness_prober.hpp"
 
 // The witness status document served over HTTP (GET / or /status). Free of I/O
@@ -286,6 +289,140 @@ inline std::string render_witness_status(
     out += "]}";
   }
   out += "]}\n";
+  return out;
+}
+
+// ---- Spent coins (GET /coins/spent) ----
+//
+// The committed spends in this node's coin store (a validator's), a page at a
+// time in coin_id order:
+//
+//   GET /coins/spent[?after=<coin_id>|before=<coin_id>][&limit=N]
+//
+//   {
+//     "schema": 1,
+//     "network": "mainnet",
+//     "generated_unix": 1764800000,
+//     "witness": "<64 hex>",
+//     "spent": [{"coin": "<64 hex>", "tx": "<64 hex>"}, ...],
+//     "more": true
+//   }
+//
+// "tx" is the transaction that spent the coin. Only final spends are listed
+// (a coin locked by a vote but not committed is not). `after` / `before` are
+// exclusive; the next page is `after=<last coin>`, the previous one
+// `before=<first coin>`. "more" says whether another spend lies beyond the page
+// in the direction it was read. limit: 1..1000, default 100.
+
+inline constexpr std::size_t kSpentPageDefault = 100;
+inline constexpr std::size_t kSpentPageMax = 1000;
+
+struct SpentQuery {
+  std::optional<tier::ledger::Digest256> after;
+  std::optional<tier::ledger::Digest256> before;
+  std::size_t limit = kSpentPageDefault;
+  std::string error;  // non-empty = a bad request
+};
+
+namespace witness_json_detail {
+
+inline int hex_value(char c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'a' && c <= 'f') {
+    return c - 'a' + 10;
+  }
+  if (c >= 'A' && c <= 'F') {
+    return c - 'A' + 10;
+  }
+  return -1;
+}
+
+inline std::optional<tier::ledger::Digest256> parse_digest(std::string_view s) {
+  tier::ledger::Digest256 d{};
+  if (s.size() != d.size() * 2) {
+    return std::nullopt;
+  }
+  for (std::size_t i = 0; i < d.size(); ++i) {
+    const int hi = hex_value(s[2 * i]);
+    const int lo = hex_value(s[(2 * i) + 1]);
+    if (hi < 0 || lo < 0) {
+      return std::nullopt;
+    }
+    d[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+  }
+  return d;
+}
+
+}  // namespace witness_json_detail
+
+// Parse the query string of GET /coins/spent. Unknown keys are ignored.
+inline SpentQuery parse_spent_query(std::string_view query) {
+  using namespace witness_json_detail;  // NOLINT(google-build-using-namespace)
+  SpentQuery q;
+  while (!query.empty()) {
+    const std::size_t amp = query.find('&');
+    const std::string_view pair = query.substr(0, amp);
+    query = amp == std::string_view::npos ? std::string_view() : query.substr(amp + 1);
+    const std::size_t eq = pair.find('=');
+    const std::string_view key = pair.substr(0, eq);
+    const std::string_view value =
+        eq == std::string_view::npos ? std::string_view() : pair.substr(eq + 1);
+    if (key == "after" || key == "before") {
+      const auto d = parse_digest(value);
+      if (!d) {
+        q.error = std::string(key) + " must be a 64-hex coin id";
+        return q;
+      }
+      (key == "after" ? q.after : q.before) = d;
+    } else if (key == "limit") {
+      std::size_t n = 0;
+      bool ok = !value.empty() && value.size() <= 4;
+      for (const char c : value) {
+        ok = ok && c >= '0' && c <= '9';
+        if (ok) {
+          n = (n * 10) + static_cast<std::size_t>(c - '0');
+        }
+      }
+      if (!ok || n == 0 || n > kSpentPageMax) {
+        q.error = "limit must be 1.." + std::to_string(kSpentPageMax);
+        return q;
+      }
+      q.limit = n;
+    }
+  }
+  if (q.after && q.before) {
+    q.error = "give after or before, not both";
+  }
+  return q;
+}
+
+inline std::string render_spent_page(const WitnessInfo& info, std::uint64_t now_unix,
+                                     const tier::ledger::SpentPage& page) {
+  using namespace witness_json_detail;  // NOLINT(google-build-using-namespace)
+  std::string out;
+  out.reserve(160 + (page.entries.size() * 150));
+  out += "{\"schema\":1,\"network\":";
+  append_escaped(out, info.network);
+  out += ",\"generated_unix\":";
+  append_uint(out, now_unix);
+  out += ",\"witness\":\"";
+  out += hex_id(info.self);
+  out += "\",\"spent\":[";
+  bool first = true;
+  for (const auto& e : page.entries) {
+    out += first ? "" : ",";
+    first = false;
+    out += "{\"coin\":\"";
+    out += hex_id(e.coin_id);
+    out += "\",\"tx\":\"";
+    out += hex_id(e.tx_hash);
+    out += "\"}";
+  }
+  out += "],\"more\":";
+  out += page.more ? "true" : "false";
+  out += "}\n";
   return out;
 }
 

@@ -30,9 +30,10 @@ class HttpListener {
     std::string body;
   };
 
-  // Called once per GET/HEAD request with the request path (query string
-  // stripped). For HEAD the body is computed and only its length is sent.
-  using Handler = std::function<Response(std::string_view path)>;
+  // Called once per GET/HEAD request with the request path and its query
+  // string (the part after '?', without it; empty when absent). For HEAD the
+  // body is computed and only its length is sent.
+  using Handler = std::function<Response(std::string_view path, std::string_view query)>;
 
   struct Limits {
     std::size_t max_connections = 64;
@@ -87,11 +88,12 @@ class HttpListener {
 [[nodiscard]] std::string render_http_response(
     const HttpListener::Response& response, bool head_only);
 
-// Parse a request head ("GET /path?q HTTP/1.1\r\n...\r\n\r\n"): fills method
-// and path (query stripped) and returns true when the request line is
-// well-formed. Exposed for tests.
+// Parse a request head ("GET /path?q HTTP/1.1\r\n...\r\n\r\n"): fills method,
+// path and query (after '?', any '#' fragment dropped) and returns true when the
+// request line is well-formed. Exposed for tests.
 [[nodiscard]] bool parse_http_request_line(std::string_view head,
                                            std::string& method,
-                                           std::string& path);
+                                           std::string& path,
+                                           std::string& query);
 
 }  // namespace tier::net

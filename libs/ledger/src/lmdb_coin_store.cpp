@@ -1,5 +1,6 @@
 #include "tier/ledger/lmdb_coin_store.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <stdexcept>
@@ -168,6 +169,98 @@ bool LmdbCoinStore::try_lock(const std::vector<Digest256>& coin_ids,
     fail("txn_commit(lock)", rc);
   }
   return true;
+}
+
+SpentPage LmdbCoinStore::spent_page(const std::optional<Digest256>& after,
+                                    const std::optional<Digest256>& before,
+                                    std::size_t limit) const {
+  MDB_txn* txn = nullptr;
+  int rc = mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &txn);
+  if (rc != MDB_SUCCESS) {
+    fail("txn_begin(page)", rc);
+  }
+  MDB_cursor* cur = nullptr;
+  rc = mdb_cursor_open(txn, impl_->dbi, &cur);
+  if (rc != MDB_SUCCESS) {
+    mdb_txn_abort(txn);
+    fail("cursor_open(page)", rc);
+  }
+  // Read-only: closing the cursor and aborting the txn release the snapshot.
+  const auto done = [&] {
+    mdb_cursor_close(cur);
+    mdb_txn_abort(txn);
+  };
+
+  SpentPage page;
+  MDB_val k{};
+  MDB_val v{};
+  // Take the entry under the cursor; false once the page is full (and `more`
+  // is then known).
+  const auto take = [&]() -> bool {
+    if (k.mv_size != 32) {
+      return true;  // not a coin key; skip it
+    }
+    const LockState st = parse_state(v);
+    if (st.kind != CoinLock::spent) {
+      return true;
+    }
+    if (page.entries.size() == limit) {
+      page.more = true;
+      return false;
+    }
+    SpentEntry e;
+    std::memcpy(e.coin_id.data(), k.mv_data, e.coin_id.size());
+    e.tx_hash = st.tx_hash;
+    page.entries.push_back(e);
+    return true;
+  };
+
+  try {
+    if (before) {
+      // First key >= before, then step down; past the end, start from the last.
+      std::array<Byte, 32> key = *before;
+      k = key_val(key);
+      rc = mdb_cursor_get(cur, &k, &v, MDB_SET_RANGE);
+      if (rc == MDB_NOTFOUND) {
+        rc = mdb_cursor_get(cur, &k, &v, MDB_LAST);
+        if (rc == MDB_SUCCESS && !take()) {
+          rc = MDB_NOTFOUND;  // page full
+        } else if (rc == MDB_SUCCESS) {
+          rc = mdb_cursor_get(cur, &k, &v, MDB_PREV);
+        }
+      } else if (rc == MDB_SUCCESS) {
+        rc = mdb_cursor_get(cur, &k, &v, MDB_PREV);
+      }
+      while (rc == MDB_SUCCESS && take()) {
+        rc = mdb_cursor_get(cur, &k, &v, MDB_PREV);
+      }
+      std::reverse(page.entries.begin(), page.entries.end());
+    } else {
+      if (after) {
+        std::array<Byte, 32> key = *after;
+        k = key_val(key);
+        rc = mdb_cursor_get(cur, &k, &v, MDB_SET_RANGE);
+        if (rc == MDB_SUCCESS && k.mv_size == key.size() &&
+            std::memcmp(k.mv_data, key.data(), key.size()) == 0) {
+          rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT);  // `after` is exclusive
+        }
+      } else {
+        rc = mdb_cursor_get(cur, &k, &v, MDB_FIRST);
+      }
+      while (rc == MDB_SUCCESS && take()) {
+        rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT);
+      }
+    }
+  } catch (...) {
+    done();
+    throw;
+  }
+  if (rc != MDB_SUCCESS && rc != MDB_NOTFOUND) {
+    done();
+    fail("cursor_get(page)", rc);
+  }
+  done();
+  return page;
 }
 
 CommitResult LmdbCoinStore::commit(const std::vector<Digest256>& coin_ids,
