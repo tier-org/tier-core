@@ -27,6 +27,16 @@ keepers sync with each other. Records are signed objects, so a keeper can lose
 one but not forge one; reads and deletes are signed by the recipient. Storage
 is free for now.
 
+A client's message goes to the recipient's keepers when the sender's node
+cannot hand it to the recipient's home node within 20 seconds: the home node is
+not found, or it does not come back in time after the connection to it died.
+A message counts as handed over only once the home node's QUIC stack has
+acknowledged it; one written into a connection that dies first (the home node
+stopped or crashed, and the connection only times out after 30 seconds of
+silence) is sent again, and kept by keepers if that fails too. A node that
+stops on SIGTERM or SIGINT closes its connections with a CONNECTION_CLOSE, so
+its peers know at once and stop sending to it.
+
 Other role names such as `validator` and `transmitter` are present in
 configuration; setting a `validator` role does not by itself grant payment
 authority (that comes from the committee in genesis), and the block-relay

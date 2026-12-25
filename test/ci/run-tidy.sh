@@ -24,7 +24,19 @@ configure() {
     -DCMAKE_CXX_COMPILER=clang++ \
     "${version_arg[@]}"
 }
-build_all() { cmake --build "$build" -j${JOBS:-}; }
+# clang-tidy needs the compile database (written by configure) and the headers
+# of every include, not the objects: the project's generated headers come from
+# configure_file, so only the vendored OpenSSL (its installed headers) is built.
+# A header this misses fails the check loudly ("file not found").
+build_all() { cmake --build "$build" -j${JOBS:-} --target openssl_ext; }
+# The ctcache wrapper when the image has it (CTCACHE_DISABLE=1 turns it off):
+# unchanged files that were clean last time are skipped. Its cache lives in the
+# gate's build directory, so CLEAN=1 empties it too.
+tidy_bin=clang-tidy
+if [ "${CTCACHE_DISABLE:-0}" != 1 ] && command -v clang-tidy-cached >/dev/null; then
+  tidy_bin=clang-tidy-cached
+  export CTCACHE_DIR="$build/ctcache"
+fi
 check() {
   # A stale database silently skips files and makes run-clang-tidy's exit code
   # meaningless, so fail loudly if a known project source is missing.
@@ -32,7 +44,9 @@ check() {
     echo "stale compile database in $build" >&2
     return 1
   }
-  run-clang-tidy ${JOBS:+-j "$JOBS"} -p "$build" -quiet -warnings-as-errors='*' '(libs|apps)/.*\.cpp'
+  echo "clang-tidy: $tidy_bin"
+  run-clang-tidy ${JOBS:+-j "$JOBS"} -clang-tidy-binary "$tidy_bin" -p "$build" -quiet \
+    -warnings-as-errors='*' '(libs|apps)/.*\.cpp'
 }
 
 steps() {

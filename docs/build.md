@@ -178,11 +178,11 @@ host compiler.
 
 | Target            | CI job | What it does |
 |-------------------|--------|--------------|
-| `make run-unit`   | `test` | Ubuntu 22.04, Debug with sanitizers and `-Werror`, full `ctest` |
+| `make run-unit`   | `test` | Ubuntu 22.04, Debug with sanitizers and `-Werror`, full `ctest` (tests in parallel, `JOBS` of them) |
 | `make run-e2e`    | `e2e`  | e2e binaries built in Ubuntu 22.04, then the Docker mesh gates listed below |
 | `make run-fuzz`   | `fuzz` | Clang with sanitizers, each libFuzzer target for 30 seconds |
-| `make run-tidy`   | `tidy` | Ubuntu 24.04, clang-tidy 18, every finding is an error |
-| `make run-tests`  | all    | All four gates in sequence, with a summary table at the end |
+| `make run-tidy`   | `tidy` | Ubuntu 24.04, clang-tidy 18, every finding is an error; reruns re-check only changed files (see below) |
+| `make run-tests`  | all    | All four gates in sequence (`PARALLEL=1`: partly at once, see below), with a summary table at the end |
 | `make report`     | -      | Print the last `run-tests` summary again |
 | `make ci-images`  | -      | Rebuild the two runner images |
 
@@ -195,6 +195,33 @@ directory first, for a from-scratch run like CI's.
 Output streams to the terminal and is also kept in `test/ci/artifacts/logs/`,
 next to the JUnit report, the fuzz corpus and any crash artifacts. Ctrl+C stops
 the current gate and the rest of `run-tests`.
+
+`make run-tidy` builds only the vendored OpenSSL (clang-tidy needs the compile
+database and the headers, not the objects; the CI job does the same), and runs
+clang-tidy through [ctcache](https://github.com/matus-chochlik/ctcache), pinned
+in the 24.04 image: a file whose preprocessed source, flags and `.clang-tidy`
+are unchanged since a clean check is skipped. Its cache is in
+`build-ci/tidy/ctcache` (`CLEAN=1` empties it); `CTCACHE_DISABLE=1` checks every
+file. The GitHub tidy job always checks every file.
+
+Progress is printed as the run goes: `gate [N/M]` with each gate's outcome and
+time, `e2e [N/M]` per e2e script, `N/M.` per step inside an e2e script, and
+`fuzz [N/M]` per fuzz target. Every total is counted from the real list, never
+written in.
+
+`PARALLEL=1 make run-tests` shortens the run on a machine with many cores:
+
+1. The CI images are built once.
+2. Phase 1: the unit, fuzz, e2e-binary and tidy builds at once (and tidy's
+   check), each with a quarter of the cores (`JOBS` overrides that).
+3. Phase 2: the e2e gates, which wait on timeouts and so must not compete with
+   compilers, beside the unit tests and the fuzz targets.
+
+Each terminal line is prefixed with its gate (`[unit]`, `[e2e]`, ...), every
+30 seconds a summary shows each gate's state and the last line of its log, and
+the per-gate logs and the summary table are the same as in a sequential run. A
+gate whose build failed is not run in phase 2. A single gate can be split the
+same way: `PHASE=build make run-unit`, then `PHASE=test make run-unit`.
 
 Without limits these targets build with as many parallel jobs as the machine
 has cores. On a small host set `JOBS` and `MEM_MAX`, see
@@ -222,7 +249,7 @@ Docker bridge with no route to the internet, uses a private network name
 | `e2e-payments.sh` | Spending genesis coins and rejecting double spends |
 | `e2e-clients.sh`  | `tier msg` and `tier wallet` between clients on different nodes: offline and live messages, receipts, payments (genesis, multi-hop, two-input, merge) |
 | `e2e-wallet.sh`   | `tierctl wallet`: delivery, multi-hop spend, offline recipient and resend |
-| `e2e-multisig.sh` | The genesis 2-of-4 multisig through the live committee, registry shard and keepers: the executor lease, the multisig's coins from keepers, a payout paid by the executor's approval, a deposit kept by keepers, a 1000-payment payout list found with keepers (`--keep`), withdraw, an executor handover, a signer change (same address, old proposals stale, threshold 3) and a cancel that takes the slot |
+| `e2e-multisig.sh` | The genesis 2-of-4 multisig through the live committee, registry shard and keepers: the executor lease, the multisig's coins from keepers, a payout paid by the executor's approval, a deposit kept by keepers, a 1000-payment payout list found with keepers (`--keep`), withdraw, an executor handover, a signer change (same address, old proposals stale, threshold 3), a cancel that takes the slot, the background executor (`multisig run --once`) and a message kept by keepers while the recipient's node is down |
 
 Every script runs in CI and in `make run-e2e` (binaries from
 `build-ci/e2e/`). `test/ci/check-e2e-gates.sh` fails both if a
@@ -383,8 +410,9 @@ The CI gates build with as many jobs as the machine has cores, which is what
 the CI runners want but can exhaust memory on a small host. Two variables cap
 them; unset, the gates behave as in CI:
 
-- `JOBS` - build (and clang-tidy) parallelism, passed into every gate
-  container, the e2e binary build and the clean-room build.
+- `JOBS` - build (and clang-tidy and `ctest`) parallelism, passed into every
+  gate container, the e2e binary build and the clean-room build. With
+  `PARALLEL=1` it is per gate.
 - `MEM_MAX` - hard memory cap (`docker run --memory`, swap disabled) for the
   unit, fuzz and tidy containers and the e2e binary build. The same variable
   caps the host build of `make build` / `make unit` (default 4G there).

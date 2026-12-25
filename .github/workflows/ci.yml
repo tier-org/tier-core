@@ -304,8 +304,10 @@ jobs:
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++
 
+      # clang-tidy needs the compile database and the headers, not the objects:
+      # only the vendored OpenSSL is built (its installed headers).
       - name: Build
-        run: cmake --build build-tidy -j
+        run: cmake --build build-tidy -j --target openssl_ext
 
       - name: clang-tidy
         id: tidy

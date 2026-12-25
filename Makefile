@@ -44,7 +44,7 @@ E2E_SCRIPTS ?= e2e.sh e2e-roles.sh e2e-multi.sh e2e-mesh.sh e2e-agent.sh e2e-pay
 # calling user so build-ci/ and the artifacts stay owned by them.
 DOCKER_RUN = docker run --rm --init \
 	--user "$$(id -u):$$(id -g)" -e HOME=/tmp \
-	-e QUIET -e JOBS -e PHASE -e TIER_VERSION_OVERRIDE \
+	-e QUIET -e JOBS -e PHASE -e CTCACHE_DISABLE -e TIER_VERSION_OVERRIDE \
 	$(if $(MEM_MAX),--memory=$(MEM_MAX) --memory-swap=$(MEM_MAX)) \
 	$(DOCKER_RUN_FLAGS) \
 	-v "$(CURDIR):/src:ro" -v "$(abspath $(FUZZ_ARTIFACTS)):/artifacts"

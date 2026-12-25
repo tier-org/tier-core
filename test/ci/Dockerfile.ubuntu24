@@ -11,8 +11,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         clang-tidy \
         git \
         perl \
+        python3 \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# ctcache (github.com/matus-chochlik/ctcache): a clang-tidy wrapper that skips a
+# file whose preprocessed source, flags and .clang-tidy are unchanged since a
+# clean run, so a rerun of `make run-tidy` re-checks only what changed. Only
+# its client is used, in local mode (the standard library suffices): one file,
+# pinned to a commit and checked against its sha256. The GitHub tidy job does
+# not use it.
+ARG CTCACHE_COMMIT=311a479de1ef92d7f5547181c31fd856f8c6e7cd
+ARG CTCACHE_SHA256=c56963d2ae8fc38d9790dac324ecbc637f7e5f3771c1df69a1e0d91c0c5da30e
+RUN mkdir -p /opt/ctcache \
+    && python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
+        "https://raw.githubusercontent.com/matus-chochlik/ctcache/${CTCACHE_COMMIT}/src/ctcache/clang_tidy_cache.py" \
+        /opt/ctcache/clang_tidy_cache.py \
+    && echo "${CTCACHE_SHA256}  /opt/ctcache/clang_tidy_cache.py" | sha256sum -c - \
+    && printf '#!/bin/sh\nexec python3 /opt/ctcache/clang_tidy_cache.py /usr/bin/clang-tidy "$@"\n' \
+        > /usr/local/bin/clang-tidy-cached \
+    && chmod 0755 /usr/local/bin/clang-tidy-cached
 
 # Toolchain only: `make run-*` mounts the source at /src and a persistent
 # build directory at /build, so rebuilding this image is rarely needed and
