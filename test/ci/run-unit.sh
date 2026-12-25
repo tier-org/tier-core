@@ -12,7 +12,8 @@ artifacts=${ARTIFACTS:-/artifacts}
 
 configure() { cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug "${version_arg[@]}"; }
 build_all() { cmake --build "$build" -j${JOBS:-}; }
-test_all() { ctest --test-dir "$build" --output-on-failure --output-junit "$artifacts/unit.xml"; }
+# Tests in parallel, as many as JOBS (unset: all cores).
+test_all() { ctest --test-dir "$build" -j "${JOBS:-$(nproc)}" --output-on-failure --output-junit "$artifacts/unit.xml"; }
 
 mkdir -p "$artifacts/logs"
 if [ "${QUIET:-0}" = 1 ]; then
