@@ -79,6 +79,17 @@ without `--keep` exists only in its recipient's wallet and is not listed. Each
 coin is checked against the node's coin store when the page is read, so a coin
 the validator has seen spent is never listed as unspent.
 
+A witness that runs the registry shard (a committee validator) serves one
+asset by its id: `GET /assets/<id>` (TIER is asset 0). There is no list of all
+assets. Each asset has its ticker, name, uri,
+metadata hash, decimals, capabilities (`freezable`, `seizable`, `pausable`),
+supply cap, minted amount, paused flag, creator and its mint, freeze and update
+authorities (a key or a multisig, or null when renounced). Amounts are decimal
+strings in minimal units; a display amount is the value divided by
+10^decimals. TIER has 9 decimals, a fixed supply of 10^18 minimal units (10^9
+TIER) and no authority. The minted amount does not drop when coins are burned
+(sent to the burn address, which no one can spend from).
+
 Each witness answers from its own stores; a spend it has not received yet is
 missing there until it does, and a keeper holds only the records of the
 recipients it is responsible for. The schemas of these documents are in

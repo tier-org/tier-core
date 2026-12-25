@@ -15,6 +15,7 @@
 #include "tier/core/witness.hpp"
 #include "tier/core/address.hpp"
 #include "tier/ledger/coin_store.hpp"
+#include "tier/modules/instruments/instruments.hpp"
 #include "tier/net/witness_prober.hpp"
 #include "unspent_coins.hpp"
 
@@ -462,6 +463,11 @@ inline std::string render_spent_page(const WitnessInfo& info, std::uint64_t now_
 // "owner" is the tier address (a module's address for a multisig; 64 hex for
 // any other owner kind). "locked": a vote locked the coin to a spend that is
 // not final yet. A coin this node's validator has seen spent is not listed.
+//
+// Errors of both views: 400 {"error": "..."} for a bad query (a malformed
+// after/before/owner, limit out of range, after with before, owner on
+// /coins/spent); 404 {"error": "..."} when the node has no coin store
+// (/coins/spent) or is not a keeper (/coins/unspent).
 
 inline std::string render_unspent_page(const WitnessInfo& info, std::uint64_t now_unix,
                                        const UnspentPage& page) {
@@ -517,6 +523,176 @@ inline std::string render_unspent_page(const WitnessInfo& info, std::uint64_t no
   }
   out += "],\"more\":";
   out += page.more ? "true" : "false";
+  out += "}\n";
+  return out;
+}
+
+// ---- Instruments (GET /assets/<id>) ----
+//
+// One instrument as this node's registry shard replica has it
+// (docs-internal/stateful-modules-shards-design.md 7.1), by id. There is no
+// list of all instruments on purpose.
+//
+//   GET /assets/<asset id>
+//
+//   {"schema": 1, "network": "mainnet", "generated_unix": ..., "witness": "<64 hex>",
+//    "asset": <asset>}
+//
+//   <asset> = {"id": 1, "address": "<64 hex>", "ticker": "USDX", "name": "...",
+//              "uri": "...", "metadata_hash": "<64 hex>" | null, "decimals": 6,
+//              "caps": ["freezable", "seizable", "pausable"], "max_supply": "..." | null,
+//              "minted": "...", "paused": false, "creator": "<64 hex key>",
+//              "mint_authority": <authority> | null, "freeze_authority": ...,
+//              "update_authority": ..., "nonce": 3}
+//   <authority> = {"kind": "key", "key": "<64 hex>"}
+//               | {"kind": "multisig", "address": "<tier module address>"}
+//
+// Amounts (max_supply, minted) are decimal strings in minimal units; a display
+// amount is the value / 10^decimals. "minted" does not drop when coins are
+// burned (sent to the burn address). Errors: 400 for a bad query or id, 404
+// for an unknown asset or a node that does not run the registry shard.
+
+namespace witness_json_detail {
+
+// A decimal u32 (no sign, no leading '+', at most 10 digits).
+inline std::optional<std::uint32_t> parse_u32(std::string_view s) {
+  if (s.empty() || s.size() > 10) {
+    return std::nullopt;
+  }
+  std::uint64_t n = 0;
+  for (const char c : s) {
+    if (c < '0' || c > '9') {
+      return std::nullopt;
+    }
+    n = (n * 10) + static_cast<std::uint64_t>(c - '0');
+  }
+  if (n > 0xFFFFFFFFULL) {
+    return std::nullopt;
+  }
+  return static_cast<std::uint32_t>(n);
+}
+
+// A string the registry checked is UTF-8 without control characters: its
+// non-ASCII bytes go out as they are (append_escaped would split them).
+inline void append_escaped_utf8(std::string& out, std::string_view s) {
+  out += '"';
+  for (const char ch : s) {
+    if (ch == '"' || ch == '\\') {
+      out += '\\';
+      out += ch;
+    } else if (static_cast<unsigned char>(ch) < 0x20) {
+      char buf[8];
+      std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
+      out += buf;
+    } else {
+      out += ch;
+    }
+  }
+  out += '"';
+}
+
+inline void append_authority(std::string& out,
+                             const std::optional<tier::modules::instruments::Authority>& a) {
+  if (!a) {
+    out += "null";
+    return;
+  }
+  if (a->kind == tier::modules::instruments::kAuthorityKey) {
+    out += "{\"kind\":\"key\",\"key\":\"";
+    out += hex_id(a->id);
+  } else {
+    out += "{\"kind\":\"multisig\",\"address\":\"";
+    out += tier::core::module_address_from_id(a->id);
+  }
+  out += "\"}";
+}
+
+inline void append_instrument(std::string& out,
+                              const tier::modules::instruments::Instrument& i) {
+  namespace ins = tier::modules::instruments;
+  out += "{\"id\":";
+  append_uint(out, i.asset_id);
+  out += ",\"address\":\"";
+  out += hex_id(ins::instrument_address(i));
+  out += "\",\"ticker\":";
+  append_escaped(out, i.meta.ticker);
+  out += ",\"name\":";
+  append_escaped_utf8(out, i.meta.name);
+  out += ",\"uri\":";
+  append_escaped(out, i.meta.uri);
+  out += ",\"metadata_hash\":";
+  if (i.meta.metadata_hash == tier::ledger::Digest256{}) {
+    out += "null";
+  } else {
+    out += '"';
+    out += hex_id(i.meta.metadata_hash);
+    out += '"';
+  }
+  out += ",\"decimals\":";
+  append_uint(out, i.decimals);
+  out += ",\"caps\":[";
+  bool first = true;
+  const auto cap = [&](std::uint8_t bit, const char* name) {
+    if ((i.caps & bit) != 0) {
+      out += first ? "\"" : ",\"";
+      out += name;
+      out += '"';
+      first = false;
+    }
+  };
+  cap(ins::kCapFreezable, "freezable");
+  cap(ins::kCapSeizable, "seizable");
+  cap(ins::kCapPausable, "pausable");
+  out += "],\"max_supply\":";
+  if (i.max_supply) {
+    out += '"';
+    append_uint(out, *i.max_supply);
+    out += '"';
+  } else {
+    out += "null";
+  }
+  out += ",\"minted\":\"";
+  append_uint(out, i.minted);
+  out += "\",\"paused\":";
+  out += i.paused ? "true" : "false";
+  out += ",\"creator\":\"";
+  out += hex_id(i.creator);
+  out += "\",\"mint_authority\":";
+  append_authority(out, i.mint_authority);
+  out += ",\"freeze_authority\":";
+  append_authority(out, i.freeze_authority);
+  out += ",\"update_authority\":";
+  append_authority(out, i.update_authority);
+  out += ",\"nonce\":";
+  append_uint(out, i.nonce);
+  out += '}';
+}
+
+inline void append_head(std::string& out, const WitnessInfo& info, std::uint64_t now_unix) {
+  out += "{\"schema\":1,\"network\":";
+  append_escaped(out, info.network);
+  out += ",\"generated_unix\":";
+  append_uint(out, now_unix);
+  out += ",\"witness\":\"";
+  out += hex_id(info.self);
+  out += '"';
+}
+
+}  // namespace witness_json_detail
+
+// The id in a GET /assets/<id> path tail, or nullopt.
+inline std::optional<std::uint32_t> parse_asset_id(std::string_view tail) {
+  return witness_json_detail::parse_u32(tail);
+}
+
+inline std::string render_asset(const WitnessInfo& info, std::uint64_t now_unix,
+                                const tier::modules::instruments::Instrument& i) {
+  using namespace witness_json_detail;  // NOLINT(google-build-using-namespace)
+  std::string out;
+  out.reserve(760);
+  append_head(out, info, now_unix);
+  out += ",\"asset\":";
+  append_instrument(out, i);
   out += "}\n";
   return out;
 }

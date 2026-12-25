@@ -12,6 +12,7 @@
 #include "tier/ledger/genesis.hpp"
 #include "tier/ledger/payment_wire.hpp"
 #include "tier/ledger/spend.hpp"
+#include "tier/modules/instruments/instruments.hpp"
 #include "tier/modules/multisig/multisig.hpp"
 #include "wallet_store.hpp"
 
@@ -70,7 +71,7 @@ struct PlannedSpend {
 // than one transfer takes (consolidate first).
 std::optional<std::vector<tier::cli::WalletCoin>> select_coins(
     std::vector<tier::cli::WalletCoin> candidates, std::uint64_t need,
-    std::string& err);
+    std::string& err, std::uint32_t asset_id = 0);
 
 // Choose spendable asset-0 coins covering amount + fee (select_coins) and
 // build the transfer paying `amount` to `to_owner`, change back to us.
@@ -82,12 +83,14 @@ std::optional<PlannedSpend> plan_payment(const Wallet& w,
                                          std::string& err);
 
 // The same, to any owner: a key (kind 1, sha256(pubkey)) or a module (kind 3,
-// its MDA - paying into a multisig).
+// its MDA - paying into a multisig), in any asset. The fee is paid in TIER
+// from the same coins, so a payment of another asset takes fee 0.
 std::optional<PlannedSpend> plan_payment_to(const Wallet& w,
                                             const tier::crypto::NodeIdentity& id,
                                             const tier::ledger::Owner& recipient,
                                             std::uint64_t amount,
-                                            std::uint64_t fee, std::string& err);
+                                            std::uint64_t fee, std::string& err,
+                                            std::uint32_t asset_id = 0);
 
 // A payment parcel is an encoded transfer_commit (a wallet's own transfer),
 // or a bare commit (keeper::encode_bare_commit: body + certificate) - what a
@@ -236,5 +239,66 @@ struct FullProposal {
 [[nodiscard]] std::optional<FullProposal> load_proposal(const tier::cli::WalletStore& store,
                                                         const std::string& mda_hex,
                                                         const std::string& subject_hex);
+
+// ---- Instruments (tokens) ----
+//
+// An instrument lives in the registry shard (libs/modules/instruments): its
+// record, authorities and mint records. The wallet builds the transfers that
+// move its coins: a recorded mint delivered, a seizure of frozen coins, a
+// payment or burn of the asset.
+
+// A mint list: one "<tier address>,<amount>" per line (blank lines and '#'
+// skipped), 1..kMaxMintOutputs recipients, as payments of `asset_id` (a
+// person's hint is its key, for the parcel). nullopt with `err`.
+[[nodiscard]] std::optional<std::vector<tier::modules::multisig::Payment>> parse_mint_list(
+    const std::string& text, std::uint32_t asset_id, std::string& err);
+
+// The transfer that delivers mint record `r` of nonce `nonce`: the registry's
+// mint marker in, exactly the record's outputs out, fee 0, the registry's mint
+// authorization. Anyone may send it; it commits once.
+[[nodiscard]] tier::ledger::Transfer mint_transfer(const tier::ledger::GenesisFile& genesis,
+                                                   std::uint64_t nonce,
+                                                   const tier::modules::instruments::MintRecord& r);
+
+// The coin `coin_id` as `commit` (a payment parcel) created it, ready to be
+// spent; nullopt if the commit has no such output.
+[[nodiscard]] std::optional<tier::ledger::SpendCoin> coin_in_commit(
+    const tier::ledger::CommitMessage& commit, const tier::crypto::Digest256& coin_id);
+
+// A coin the wallet DB holds (of any owner), ready to be spent: its stored
+// proof. nullopt with `err` when it is not there or has no proof.
+[[nodiscard]] std::optional<tier::ledger::SpendCoin> stored_spend_coin(const Wallet& w,
+                                                                       const std::string& coin_id,
+                                                                       std::string& err);
+
+// A seizure: `coins` (1..kMaxTransferInputs, transaction coins of one asset,
+// key-owned) taken keyless - zero owner_pub and witness - into one output of
+// their sum to `to`, fee 0, no authorization yet (the freeze authority signs
+// seize_digest(asset, tx_hash), see seize_auth). nullopt with `err`.
+[[nodiscard]] std::optional<tier::ledger::Transfer> seize_transfer(
+    const tier::ledger::GenesisFile& genesis, const std::vector<tier::ledger::SpendCoin>& coins,
+    const tier::ledger::Owner& to, std::string& err);
+
+// Attach the registry's seizure authorization to `t`.
+void add_seize_auth(tier::ledger::Transfer& t, std::uint32_t asset_id,
+                    const tier::modules::instruments::Authority& authority,
+                    const tier::modules::instruments::AuthProof& proof);
+
+// A multisig acting as an instrument authority proposes, as payload:
+//  - instrument: an authority op's signed bytes (instruments::*_signed), approvals
+//    over approve_digest(mda, epoch, op_digest(payload));
+//  - seize: [asset:4][the seizure transfer, submit form, no authorization],
+//    approvals over approve_digest(mda, epoch, seize_digest(asset, tx_hash)).
+struct SeizePayload {
+  std::uint32_t asset_id = 0;
+  tier::ledger::Transfer transfer;
+};
+[[nodiscard]] std::vector<std::uint8_t> encode_seize_payload(std::uint32_t asset_id,
+                                                             const tier::ledger::Transfer& t);
+[[nodiscard]] std::optional<SeizePayload> decode_seize_payload(tier::crypto::ByteSpan b);
+// The digest a instrument / seize proposal's approvals are for (its `inner`), from
+// its payload; nullopt if the payload is not a valid one of its kind.
+[[nodiscard]] std::optional<tier::crypto::Digest256> instrument_proposal_inner(
+    std::uint8_t kind, const std::vector<std::uint8_t>& payload);
 
 }  // namespace tier::client

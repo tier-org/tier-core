@@ -888,6 +888,9 @@ Digest256 proposal_subject(const Proposal& p) {
       return rotate_digest(p.mda, p.epoch, p.next);
     case kKindAssign:
       return assign_digest(p.mda, p.epoch, p.lease, p.executor);
+    case kKindInstrument:
+    case kKindSeize:
+      return approve_digest(p.mda, p.epoch, p.inner);
     default:
       return Digest256{};
   }
@@ -901,6 +904,9 @@ Digest256 proposal_digest(const Proposal& p) {
   e.bytes_u16(ByteSpan(reinterpret_cast<const Byte*>(p.memo.data()), p.memo.size()));
   e.u32(p.part_size);
   e.u32(p.payments);
+  if (p.kind == kKindInstrument || p.kind == kKindSeize) {
+    e.fixed(tier::crypto::sha256(ByteSpan(p.payload.data(), p.payload.size())));
+  }
   return tagged("tier-ms-proposal-v1", e);
 }
 
@@ -927,6 +933,11 @@ Bytes encode_proposal(const Proposal& p) {
     case kKindAssign:
       e.u64(p.lease);
       put_optional_member(e, p.executor);
+      break;
+    case kKindInstrument:
+    case kKindSeize:
+      e.fixed(p.inner);
+      e.bytes_u16(ByteSpan(p.payload.data(), p.payload.size()));
       break;
     default:
       break;
@@ -972,6 +983,14 @@ std::optional<Proposal> decode_proposal(ByteSpan b) {
       case kKindAssign:
         p.lease = d.u64();
         p.executor = get_optional_member(d);
+        break;
+      case kKindInstrument:
+      case kKindSeize:
+        p.inner = d.fixed<kKeyLen>();
+        p.payload = d.bytes_u16(kMaxPayload);
+        if (p.payload.empty()) {
+          return std::nullopt;
+        }
         break;
       default:
         return std::nullopt;

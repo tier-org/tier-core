@@ -97,6 +97,13 @@ target_link_libraries(fuzz_multisig PRIVATE tier::module_multisig tier::state ti
 target_compile_options(fuzz_multisig PRIVATE -fsanitize=fuzzer)
 target_link_options(fuzz_multisig PRIVATE -fsanitize=fuzzer)
 
+# The instrument registry's requests, records and queries (folded by apply()
+# under the system module), and its asset rules over decoded transfers.
+add_executable(fuzz_instruments fuzz_instruments.cpp)
+target_link_libraries(fuzz_instruments PRIVATE tier::module_system tier::module_instruments tier::module_multisig tier::state tier::ledger tier::codec tier::crypto tier::options)
+target_compile_options(fuzz_instruments PRIVATE -fsanitize=fuzzer)
+target_link_options(fuzz_instruments PRIVATE -fsanitize=fuzzer)
+
 # Keeper records, signed access, peer frames, pages and sync changes.
 add_executable(fuzz_keeper fuzz_keeper.cpp)
 target_link_libraries(fuzz_keeper PRIVATE tier::keeper tier::codec tier::crypto tier::options)

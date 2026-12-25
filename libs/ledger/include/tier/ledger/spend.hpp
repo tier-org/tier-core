@@ -86,6 +86,19 @@ class GenesisCoins {
       std::uint16_t genesis_index) const = 0;
 };
 
+// The value a module marker issues (ModuleAuthority::issued).
+struct IssuedValue {
+  std::uint32_t asset_id = 0;
+  std::uint64_t amount = 0;
+};
+
+// One coin input of a transfer as validated: its creating output and whether
+// it is seized (spent without its owner's key, ModuleAuthority::seizer).
+struct SpentInput {
+  Output coin;
+  bool seized = false;
+};
+
 // Authority oracle for module instances (MDA owners). A module coin has no key;
 // a transfer that spends module coins or markers carries one ModuleAuth per
 // module instance, and the module decides from it, the body and the tx_hash
@@ -108,6 +121,29 @@ class ModuleAuthority {
                                         const TransferBody& body,
                                         const Digest256& tx_hash,
                                         tier::crypto::ByteSpan auth) const = 0;
+
+  // Asset rules (the instrument registry, stateful-modules-shards-design.md
+  // 7.1). The defaults are a network without them: markers carry no value, no
+  // coin can be seized, no asset is frozen or paused.
+
+  // The value a module marker issues (a mint): it counts as an input of
+  // `amount` of `asset_id` in the per-asset balance. nullopt: no value.
+  [[nodiscard]] virtual std::optional<IssuedValue> issued(
+      const Digest256& /*module_id*/, const Digest256& /*marker*/) const {
+    return std::nullopt;
+  }
+  // The module instance that may authorize spending a key-owned coin without
+  // its key (a seizure): such an input carries a zero owner_pub and witness,
+  // and the transfer then needs this instance's ModuleAuth. nullopt: none.
+  [[nodiscard]] virtual std::optional<Digest256> seizer() const { return std::nullopt; }
+  // The final check of a transfer that is otherwise valid: `inputs` are its
+  // coin inputs (markers left out) in order. Returns why it is refused, or
+  // nullptr when it is not (frozen owners, paused assets, seizures).
+  [[nodiscard]] virtual const char* check_assets(const Transfer& /*transfer*/,
+                                                 const Digest256& /*tx_hash*/,
+                                                 const std::vector<SpentInput>& /*inputs*/) const {
+    return nullptr;
+  }
 };
 
 struct ValidateResult {
@@ -120,9 +156,10 @@ struct ValidateResult {
 // owner binding), each input's authorization (kind=1: an owner Ed25519 witness
 // over tx_hash; kind=module: the shard's authorization via `module_authority`),
 // and per-asset conservation sum(inputs) == sum(outputs) + fee (fee denominated
-// in fee_asset_id). Does not touch the double-spend guard - that is the spend
-// handler (slice 3b). `module_authority` may be null when no module coins are
-// expected.
+// in fee_asset_id), where a mint marker counts as an input of the value it
+// issues; then the asset rules (ModuleAuthority::check_assets). Does not touch
+// the double-spend guard - that is the spend handler (slice 3b).
+// `module_authority` may be null when no module coins are expected.
 [[nodiscard]] ValidateResult validate_transfer(
     const Transfer& transfer, const CommitteeSet& committees,
     const GenesisCoins& genesis, std::uint32_t fee_asset_id,

@@ -254,10 +254,16 @@ inline constexpr Byte kTagWithdraw = 0xC4;
 inline constexpr std::uint8_t kKindPay = 1;     // an intent (0 payments: cancel the slot)
 inline constexpr std::uint8_t kKindRotate = 2;  // a new signer set
 inline constexpr std::uint8_t kKindAssign = 3;  // set / clear the executor
+// The multisig acting as an instrument authority (libs/modules/instruments):
+// the payload is what the instrument registry checks the approvals against.
+inline constexpr std::uint8_t kKindInstrument = 4;  // an authority op's signed bytes
+inline constexpr std::uint8_t kKindSeize = 5;  // [asset:4][seizure transfer, submit form]
 
 // Payments in one chunk parcel (well under one sealed message).
 inline constexpr std::size_t kChunkPayments = 400;
 inline constexpr std::size_t kMaxMemo = 1024;
+// A instrument / seize payload, so the proposal fits one sealed message.
+inline constexpr std::size_t kMaxPayload = 48000;
 
 struct Proposal {
   std::uint8_t kind = kKindPay;
@@ -277,13 +283,20 @@ struct Proposal {
   // assign (lease: the registry's lease at proposal time):
   std::uint64_t lease = 0;
   std::optional<std::uint16_t> executor;
+  // instrument / seize: what is authorized, and `inner`, the digest the approvals
+  // sign under approve_digest. This module does not read the payload: the
+  // members' wallets check that `inner` is its digest before they keep it.
+  Bytes payload;
+  Digest256 inner{};
   // the creator's signature over proposal_digest
   Signature sig{};
 };
 // What votes sign: approve_digest(intent_id) for a pay proposal, the
-// registry's rotate / assign digest for the others.
+// registry's rotate / assign digest for those, approve_digest(inner) for a
+// instrument / seize proposal.
 [[nodiscard]] Digest256 proposal_subject(const Proposal& p);
-// What the creator signs (the subject and the memo).
+// What the creator signs (the subject and the memo; a instrument / seize payload
+// too).
 [[nodiscard]] Digest256 proposal_digest(const Proposal& p);
 [[nodiscard]] Bytes encode_proposal(const Proposal& p);  // starts with kTagProposal
 [[nodiscard]] std::optional<Proposal> decode_proposal(ByteSpan b);

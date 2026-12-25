@@ -151,6 +151,8 @@ ValidateResult validate_transfer(const Transfer& transfer,
   std::map<std::uint32_t, std::uint64_t> in_sum;
   std::map<std::uint32_t, std::uint64_t> out_sum;
   std::set<Digest256> modules;  // module instances the inputs spend from
+  std::vector<SpentInput> spent;  // the coin inputs, for the asset rules
+  spent.reserve(body.inputs.size());
 
   std::size_t proof_idx = 0;
   for (std::size_t i = 0; i < body.inputs.size(); ++i) {
@@ -169,6 +171,14 @@ ValidateResult validate_transfer(const Transfer& transfer,
         return reject("marker input owner_pub and witness must be zero");
       }
       modules.insert(in.module_id);
+      // A mint marker issues value of its asset (the instrument registry).
+      if (module_authority != nullptr) {
+        if (const auto v = module_authority->issued(in.module_id, in.marker)) {
+          if (!add_checked(in_sum[v->asset_id], v->amount)) {
+            return reject("input amount overflow");
+          }
+        }
+      }
       continue;
     }
     if (in.source == InputSource::genesis) {
@@ -211,7 +221,19 @@ ValidateResult validate_transfer(const Transfer& transfer,
     // (MDA): keyless - the owner_pub and witness slots are unused (required zero
     // for one canonical form) and the instance's ModuleAuth, checked below by
     // the module authority, authorizes the whole transfer.
-    if (coin.owner.kind == tier::codec::kOwnerKindSingleKey) {
+    // A key-owned coin with a zero owner_pub and witness is seized: the
+    // seizer's ModuleAuth authorizes it and check_assets confirms the asset
+    // allows it.
+    bool seized = false;
+    if (coin.owner.kind == tier::codec::kOwnerKindSingleKey &&
+        in.owner_pub == tier::crypto::Ed25519PublicKey{} &&
+        transfer.witnesses[i] == Signature{} && module_authority != nullptr) {
+      if (const auto seizer = module_authority->seizer()) {
+        modules.insert(*seizer);
+        seized = true;
+      }
+    }
+    if (!seized && coin.owner.kind == tier::codec::kOwnerKindSingleKey) {
       if (tier::crypto::sha256(in.owner_pub) != coin.owner.id) {
         return reject("owner key does not match coin owner");
       }
@@ -227,13 +249,14 @@ ValidateResult validate_transfer(const Transfer& transfer,
         return reject("module input witness must be zero");
       }
       modules.insert(coin.owner.id);
-    } else {
+    } else if (!seized) {
       return reject("unsupported owner kind");
     }
 
     if (!add_checked(in_sum[coin.asset_id], coin.amount)) {
       return reject("input amount overflow");
     }
+    spent.push_back(SpentInput{coin, seized});
   }
 
   // Exactly one authorization per module instance spent from, each accepted by
@@ -264,8 +287,8 @@ ValidateResult validate_transfer(const Transfer& transfer,
     return reject("fee amount overflow");
   }
 
-  // Per-asset conservation: every asset must balance exactly (no minting, no
-  // burning beyond the fee).
+  // Per-asset conservation: every asset must balance exactly (value enters
+  // only through a mint marker, leaves only as the fee).
   for (const auto& [asset, amount] : in_sum) {
     if (out_sum[asset] != amount) {
       return reject("conservation violated");
@@ -274,6 +297,13 @@ ValidateResult validate_transfer(const Transfer& transfer,
   for (const auto& [asset, amount] : out_sum) {
     if (in_sum[asset] != amount) {
       return reject("conservation violated");
+    }
+  }
+
+  // The asset rules: frozen owners, paused assets, seizures.
+  if (module_authority != nullptr) {
+    if (const char* why = module_authority->check_assets(transfer, tx_hash, spent)) {
+      return reject(why);
     }
   }
 

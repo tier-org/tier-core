@@ -25,6 +25,7 @@
 #include "tier/ledger/genesis_json.hpp"
 #include "tier/ledger/payment_client.hpp"
 #include "tier/ledger/quorum.hpp"
+#include "tier/modules/instruments/instruments.hpp"
 #include "tier/modules/multisig/multisig.hpp"
 
 namespace tier::client {
@@ -208,7 +209,7 @@ std::optional<PlannedSpend> plan_payment(const Wallet& w,
 
 std::optional<std::vector<tier::cli::WalletCoin>> select_coins(
     std::vector<tier::cli::WalletCoin> candidates, std::uint64_t need,
-    std::string& err) {
+    std::string& err, std::uint32_t asset_id) {
   std::sort(candidates.begin(), candidates.end(), coin_less);
   for (const auto& c : candidates) {
     if (c.amount >= need) {
@@ -231,8 +232,8 @@ std::optional<std::vector<tier::cli::WalletCoin>> select_coins(
   }
   if (sum < need) {
     if (total < need) {
-      err = "not enough funds: " + std::to_string(total) +
-            " spendable (asset 0), " + std::to_string(need) + " needed";
+      err = "not enough funds: " + std::to_string(total) + " spendable (asset " +
+            std::to_string(asset_id) + "), " + std::to_string(need) + " needed";
     } else {
       err = "paying " + std::to_string(need) + " takes more than " +
             std::to_string(tier::codec::kMaxTransferInputs) +
@@ -253,9 +254,15 @@ std::optional<PlannedSpend> plan_payment_to(const Wallet& w,
                                             const tier::crypto::NodeIdentity& id,
                                             const tier::ledger::Owner& recipient,
                                             std::uint64_t amount,
-                                            std::uint64_t fee, std::string& err) {
+                                            std::uint64_t fee, std::string& err,
+                                            std::uint32_t asset_id) {
   if (amount == 0) {
     err = "amount must be positive";
+    return std::nullopt;
+  }
+  if (asset_id != 0 && fee != 0) {
+    err = "the fee is paid in TIER (asset 0): a payment of asset " + std::to_string(asset_id) +
+          " takes fee 0";
     return std::nullopt;
   }
   if (owner_id_of(id.public_key()) != w.owner_id) {
@@ -268,11 +275,11 @@ std::optional<PlannedSpend> plan_payment_to(const Wallet& w,
   }
   std::vector<tier::cli::WalletCoin> free;
   for (auto& c : w.store.spendable(w.owner_hex)) {
-    if (c.asset_id == 0) {
+    if (c.asset_id == asset_id) {
       free.push_back(std::move(c));
     }
   }
-  auto coins = select_coins(std::move(free), amount + fee, err);
+  auto coins = select_coins(std::move(free), amount + fee, err, asset_id);
   if (!coins) {
     return std::nullopt;
   }
@@ -968,6 +975,12 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
       if (!p) {
         return false;
       }
+      // A instrument / seize proposal's approvals are for `inner`: keep it only when
+      // that is its payload's digest (what the members are shown).
+      if ((p->kind == ms::kKindInstrument || p->kind == ms::kKindSeize) &&
+          instrument_proposal_inner(p->kind, p->payload) != p->inner) {
+        return false;
+      }
       item.mda = hex_of(p->mda);
       item.kind = "P";
       item.subject = hex_of(ms::proposal_subject(*p));
@@ -1094,6 +1107,182 @@ std::optional<FullProposal> load_proposal(const tier::cli::WalletStore& store,
       return f;
     }
   }
+}
+
+// ---- Instruments (tokens) ----
+
+namespace ins = tier::modules::instruments;
+
+std::optional<std::vector<ms::Payment>> parse_mint_list(const std::string& text,
+                                                        std::uint32_t asset_id,
+                                                        std::string& err) {
+  auto list = parse_payments(text, err);
+  if (!list) {
+    return std::nullopt;
+  }
+  if (list->size() > ins::kMaxMintOutputs) {
+    err = "a mint takes at most " + std::to_string(ins::kMaxMintOutputs) + " recipients, not " +
+          std::to_string(list->size());
+    return std::nullopt;
+  }
+  for (auto& p : *list) {
+    if (p.output.asset_id != 0) {
+      err = "a mint list is \"<tier address>,<amount>\" per line (no asset column)";
+      return std::nullopt;
+    }
+    p.output.asset_id = asset_id;
+  }
+  return list;
+}
+
+tier::ledger::Transfer mint_transfer(const tier::ledger::GenesisFile& genesis,
+                                     std::uint64_t nonce, const ins::MintRecord& r) {
+  tier::ledger::Transfer t;
+  t.body.network_id = genesis.committee.network_id;
+  t.body.committee_hash = tier::codec::committee_version_hash(genesis.committee);
+  tier::codec::InputRef marker;
+  marker.source = tier::codec::InputSource::marker;
+  marker.module_id = ins::instruments_id();
+  marker.marker = ins::mint_marker(r.asset_id, nonce);
+  marker.coin_id = tier::codec::compute_marker_coin_id(marker.module_id, marker.marker);
+  t.body.inputs.push_back(marker);
+  t.body.outputs = r.outputs;
+  t.body.fee = 0;
+  t.witnesses.assign(t.body.inputs.size(), tier::ledger::Signature{});
+  t.module_auths.push_back(tier::ledger::ModuleAuth{ins::instruments_id(), ins::encode_mint_auth()});
+  return t;
+}
+
+std::optional<tier::ledger::SpendCoin> coin_in_commit(const tier::ledger::CommitMessage& commit,
+                                                      const tier::crypto::Digest256& coin_id) {
+  const auto& body = commit.transfer.body;
+  const auto tx = tier::codec::transfer_tx_hash(body);
+  for (std::size_t i = 0; i < body.outputs.size(); ++i) {
+    const auto idx = static_cast<std::uint16_t>(i);
+    if (tier::codec::compute_coin_id(tx, idx) == coin_id) {
+      return tier::ledger::tx_spend_coin(body, commit.cert, idx);
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<tier::ledger::SpendCoin> stored_spend_coin(const Wallet& w,
+                                                         const std::string& coin_id,
+                                                         std::string& err) {
+  const auto c = w.store.coin(coin_id);
+  if (!c) {
+    err = "coin " + coin_id + " is not in this wallet";
+    return std::nullopt;
+  }
+  if (c->source != 1 || c->proof.empty()) {
+    err = "coin " + coin_id + " has no transaction proof here";
+    return std::nullopt;
+  }
+  const auto commit = decode_commit_any(tier::crypto::ByteSpan(c->proof.data(), c->proof.size()));
+  if (!commit || !c->output_index ||
+      hex_of(tier::codec::compute_coin_id(tier::codec::transfer_tx_hash(commit->transfer.body),
+                                          *c->output_index)) != coin_id) {
+    err = "stored proof of coin " + coin_id + " is corrupt";
+    return std::nullopt;
+  }
+  auto s = tier::ledger::tx_spend_coin(commit->transfer.body, commit->cert, *c->output_index);
+  if (!s) {
+    err = "stored proof of coin " + coin_id + " is corrupt";
+  }
+  return s;
+}
+
+std::optional<tier::ledger::Transfer> seize_transfer(
+    const tier::ledger::GenesisFile& genesis, const std::vector<tier::ledger::SpendCoin>& coins,
+    const tier::ledger::Owner& to, std::string& err) {
+  if (coins.empty() || coins.size() > tier::codec::kMaxTransferInputs) {
+    err = "seize 1.." + std::to_string(tier::codec::kMaxTransferInputs) + " coins at a time";
+    return std::nullopt;
+  }
+  tier::ledger::Transfer t;
+  t.body.network_id = genesis.committee.network_id;
+  t.body.committee_hash = tier::codec::committee_version_hash(genesis.committee);
+  const std::uint32_t asset = coins.front().coin.asset_id;
+  std::uint64_t sum = 0;
+  for (const auto& c : coins) {
+    if (c.source != tier::codec::InputSource::transaction ||
+        c.coin.owner.kind != tier::codec::kOwnerKindSingleKey || c.coin.asset_id != asset ||
+        c.output_index >= c.parent_body.outputs.size()) {
+      err = "only key-owned coins of one asset, created by a transfer, can be seized together";
+      return std::nullopt;
+    }
+    if (c.coin.amount > std::numeric_limits<std::uint64_t>::max() - sum) {
+      err = "the coins' sum overflows";
+      return std::nullopt;
+    }
+    sum += c.coin.amount;
+    tier::codec::InputRef in;  // keyless: zero owner_pub, the seizure
+    in.source = tier::codec::InputSource::transaction;
+    in.parent_tx_hash = tier::codec::transfer_tx_hash(c.parent_body);
+    in.output_index = c.output_index;
+    in.coin_id = tier::codec::compute_coin_id(in.parent_tx_hash, c.output_index);
+    for (const auto& prev : t.body.inputs) {
+      if (prev.coin_id == in.coin_id) {
+        err = "the same coin twice";
+        return std::nullopt;
+      }
+    }
+    t.body.inputs.push_back(in);
+    t.input_proofs.push_back(tier::ledger::InputProof{c.parent_body, c.parent_cert});
+  }
+  t.body.outputs.push_back(tier::codec::Output{to, asset, sum});
+  t.body.fee = 0;
+  t.witnesses.assign(t.body.inputs.size(), tier::ledger::Signature{});
+  return t;
+}
+
+void add_seize_auth(tier::ledger::Transfer& t, std::uint32_t asset_id,
+                    const ins::Authority& authority, const ins::AuthProof& proof) {
+  t.module_auths.push_back(tier::ledger::ModuleAuth{
+      ins::instruments_id(), ins::encode_seize_auth(asset_id, authority, proof)});
+}
+
+std::vector<std::uint8_t> encode_seize_payload(std::uint32_t asset_id,
+                                               const tier::ledger::Transfer& t) {
+  tier::codec::Encoder e;
+  e.u32(asset_id);
+  const auto bytes = tier::ledger::encode_transfer_submit(t);
+  e.fixed(tier::crypto::ByteSpan(bytes.data(), bytes.size()));
+  return e.take();
+}
+
+std::optional<SeizePayload> decode_seize_payload(tier::crypto::ByteSpan b) {
+  if (b.size() <= 4) {
+    return std::nullopt;
+  }
+  SeizePayload p;
+  p.asset_id = (std::uint32_t{b[0]} << 24) | (std::uint32_t{b[1]} << 16) |
+               (std::uint32_t{b[2]} << 8) | std::uint32_t{b[3]};
+  auto t = tier::ledger::decode_transfer_submit(b.subspan(4));
+  if (!t || !t->module_auths.empty()) {
+    return std::nullopt;
+  }
+  p.transfer = std::move(*t);
+  return p;
+}
+
+std::optional<tier::crypto::Digest256> instrument_proposal_inner(
+    std::uint8_t kind, const std::vector<std::uint8_t>& payload) {
+  const tier::crypto::ByteSpan b(payload.data(), payload.size());
+  if (kind == ms::kKindInstrument) {
+    if (!ins::decode_op_signed(b)) {
+      return std::nullopt;
+    }
+    return ins::op_digest(b);
+  }
+  if (kind == ms::kKindSeize) {
+    const auto p = decode_seize_payload(b);
+    if (!p) {
+      return std::nullopt;
+    }
+    return ins::seize_digest(p->asset_id, tier::ledger::transfer_hash(p->transfer));
+  }
+  return std::nullopt;
 }
 
 }  // namespace tier::client

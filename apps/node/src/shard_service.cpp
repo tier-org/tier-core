@@ -31,12 +31,6 @@ PeerId peer_of(const tier::crypto::Ed25519PublicKey& key) {
 
 }  // namespace
 
-bool MultisigAuthority::authorizes(const Digest256& module_id,
-                                   const tier::codec::TransferBody& body,
-                                   const Digest256& tx_hash, ByteSpan auth) const {
-  return ms::verify_spend(state_(), locks_, module_id, body, tx_hash, auth);
-}
-
 ShardService::ShardService(const tier::codec::CommitteeVersion& committee,
                            const tier::crypto::NodeIdentity& identity,
                            std::uint16_t self_index, std::vector<Byte> config,
@@ -109,7 +103,7 @@ std::unique_ptr<ShardService> ShardService::create(
   } catch (const std::exception& e) {
     return fail(std::string("shard: ") + e.what());
   }
-  svc->authority_ = std::make_unique<MultisigAuthority>(
+  svc->authority_ = std::make_unique<tier::modules::system::SystemAuthority>(
       [raw]() -> const tier::state::StateView& { return raw->shard_->state(); },
       std::move(locks));
   return svc;
@@ -168,7 +162,7 @@ void ShardService::handle(Clock::time_point now, const PeerId& from,
       return;
     }
     case Kind::kSubmit:
-      // A client-submitted registry request (register, rotate, executor). The
+      // A client-submitted registry request (multisig or instrument). The
       // module validates it inside apply(); an invalid one is a clean reject.
       shard_->submit(now, payload);
       return;
@@ -190,7 +184,7 @@ void ShardService::handle(Clock::time_point now, const PeerId& from,
 
 std::optional<std::vector<Byte>> ShardService::answer_payload(
     ByteSpan nonce, ByteSpan query) const {
-  const auto result = ms::answer_query(shard_->state(), query);
+  const auto result = tier::modules::system::answer_query(shard_->state(), query);
   if (!result) {
     return std::nullopt;
   }

@@ -20,9 +20,10 @@
 #include "tier/ledger/spend.hpp"  // ModuleAuthority, Owner
 #include "tier/codec/transfer.hpp"
 #include "tier/modules/multisig/multisig.hpp"
+#include "tier/modules/system/system.hpp"
 #include "tier/state/kv.hpp"
 
-// The node's binding between the multisig registry shard (libs/consensus) and
+// The node's binding between the system registry shard (libs/consensus) and
 // the daemon's transport (libs/net). It is transport-agnostic: all network
 // effects go through an injected send function keyed by committee-member
 // PeerId, so the service is unit-testable without libs/net (two services wired
@@ -32,31 +33,14 @@
 //
 // The registry keeps, per multisig, its signer set and its executor
 // (multisig-v2-design.md section 3); the genesis multisigs are its initial
-// state, the rest register at run time. The committee validators order the
-// requests; the multisig members are distinct from them.
+// state, the rest register at run time. The same shard keeps the instrument
+// registry (stateful-modules-shards-design.md 7.1, system::SystemModule). The
+// committee validators order the requests; the multisig members are distinct
+// from them.
 namespace tier::node {
 
 using tier::core::PeerId;
 using tier::crypto::Digest256;
-
-// A transfer spending multisig coins or markers is authorized by the members'
-// signatures it carries, checked against the registry's current record of that
-// multisig and this validator's lock table (multisig::verify_spend). Reads the
-// state each call, so it tracks the shard as it advances.
-class MultisigAuthority final : public tier::ledger::ModuleAuthority {
- public:
-  using StateFn = std::function<const tier::state::StateView&()>;
-  MultisigAuthority(StateFn state, tier::modules::multisig::LockLookup locks)
-      : state_(std::move(state)), locks_(std::move(locks)) {}
-  [[nodiscard]] bool authorizes(const Digest256& module_id,
-                                const tier::codec::TransferBody& body,
-                                const Digest256& tx_hash,
-                                tier::crypto::ByteSpan auth) const override;
-
- private:
-  StateFn state_;
-  tier::modules::multisig::LockLookup locks_;
-};
 
 class ShardService {
  public:
@@ -115,7 +99,7 @@ class ShardService {
 
   // Envelope kinds inside a shard_message payload (after the ControlType byte).
   // kQuery [nonce:8][query] asks a replica a registry query
-  // (multisig::answer_query); it answers kState [nonce:8][id:32][seq:8]
+  // (system::answer_query); it answers kState [nonce:8][id:32][seq:8]
   // [result] (id: multisig::registry_id()), read by
   // TransferProxy::on_shard_state, which needs > 1/3 of the committee weight
   // on one identical result before it trusts it.
@@ -145,7 +129,7 @@ class ShardService {
   void send_framed(const PeerId& to, Kind kind, tier::codec::ByteSpan payload);
   [[nodiscard]] std::optional<std::uint16_t> index_of(const PeerId& from) const;
 
-  tier::modules::multisig::RegistryModule module_;
+  tier::modules::system::SystemModule module_;
   tier::crypto::NodeIdentity identity_;  // copy: its signer must outlive shard_
   tier::codec::CommitteeVersion committee_;
   std::uint16_t self_index_ = 0;
@@ -156,7 +140,7 @@ class ShardService {
   std::vector<PeerId> peer_of_index_;      // committee index -> PeerId
   std::map<PeerId, std::uint16_t> index_of_peer_;
   std::unique_ptr<tier::consensus::Shard> shard_;
-  std::unique_ptr<MultisigAuthority> authority_;
+  std::unique_ptr<tier::modules::system::SystemAuthority> authority_;
   Clock::time_point last_sync_{};
   std::uint16_t next_sync_peer_ = 0;
 };

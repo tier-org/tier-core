@@ -1183,9 +1183,30 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
     }
   }
   const auto witness_handler =
-      [&node, &witness_info, &payments, &keeper_store](
+      [&node, &witness_info, &payments, &keeper_store, &shard](
           std::string_view path,
           std::string_view query) -> tier::net::HttpListener::Response {
+    if (path.starts_with("/assets/")) {
+      // One instrument, from this node's registry shard replica.
+      if (!shard.service) {
+        return {404, "application/json",
+                "{\"error\":\"this node does not run the registry shard\"}\n"};
+      }
+      const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+      try {
+        const auto id = tier::node::parse_asset_id(path.substr(std::string_view("/assets/").size()));
+        if (!id) {
+          return {400, "application/json", "{\"error\":\"asset id must be a number\"}\n"};
+        }
+        const auto inst = tier::modules::instruments::read_instrument(shard.service->state(), *id);
+        if (!inst) {
+          return {404, "application/json", "{\"error\":\"no such asset\"}\n"};
+        }
+        return {200, "application/json", tier::node::render_asset(witness_info, now, *inst)};
+      } catch (const tier::codec::CodecError&) {
+        return {500, "application/json", "{\"error\":\"corrupt registry record\"}\n"};
+      }
+    }
     if (path == "/coins/spent" || path == "/coins/unspent") {
       const auto q = tier::node::parse_page_query(query);
       if (!q.error.empty()) {

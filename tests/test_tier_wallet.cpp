@@ -9,6 +9,7 @@
 #include <optional>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "tier/codec/coin.hpp"
@@ -21,6 +22,7 @@
 #include "tier/ledger/quorum.hpp"
 #include "tier/ledger/spend.hpp"
 #include "tier/keeper/keeper.hpp"
+#include "tier/modules/instruments/instruments.hpp"
 #include "tier/modules/multisig/multisig.hpp"
 #include "tier/state/instance.hpp"
 #include "session.hpp"  // to_hex
@@ -676,14 +678,207 @@ void run_multi_input(const fs::path& dir) {
   }
 }
 
+
+// Instruments: a mint list, the mint delivery transfer, a payment of the
+// asset, the seizure transfer, and the payloads of a multisig's instrument /
+// seize proposals.
+void run_instruments(const fs::path& dir) {
+  namespace ins = tier::modules::instruments;
+  namespace ms = tier::modules::multisig;
+  const auto c = make_committee(0x35);
+  const auto alice = NodeIdentity::generate();  // the issuer
+  const auto bob = NodeIdentity::generate();
+  tier::ledger::GenesisFile gen;
+  gen.committee = c.version;
+  gen.outputs.push_back(tier::codec::Output{
+      tier::ledger::Owner{1, tier::client::owner_id_of(alice.public_key())}, 0, 1000});
+  std::string err;
+  auto aw = tier::client::open_wallet((dir / "ins_alice.db").string(), kNetwork, gen,
+                                      alice.public_key(), err);
+  auto bw = tier::client::open_wallet((dir / "ins_bob.db").string(), kNetwork, gen,
+                                      bob.public_key(), err);
+  check(aw && bw, "instruments: wallets open");
+  if (!aw || !bw) {
+    return;
+  }
+  const auto of_asset = [](const tier::client::Wallet& w, std::uint32_t asset) {
+    std::uint64_t total = 0;
+    for (const auto& x : w.store.spendable(w.owner_hex)) {
+      total += x.asset_id == asset ? x.amount : 0;
+    }
+    return total;
+  };
+  const tier::ledger::Owner bob_owner{1, tier::client::owner_id_of(bob.public_key())};
+  const tier::ledger::Owner alice_owner{1, tier::client::owner_id_of(alice.public_key())};
+  const std::string bob_addr = tier::client::address_of(bob.public_key());
+  const std::string alice_addr = tier::client::address_of(alice.public_key());
+
+  // The mint list.
+  const auto list =
+      tier::client::parse_mint_list(bob_addr + ",100\n# note\n\n" + alice_addr + ",5\n", 7, err);
+  check(list && list->size() == 2 && (*list)[0].output.asset_id == 7 &&
+            (*list)[0].output.amount == 100 && (*list)[0].hint == bob.public_key() &&
+            (*list)[1].output.asset_id == 7,
+        "mint list: two recipients of asset 7, keys as hints");
+  check(!tier::client::parse_mint_list(bob_addr + ",100,3\n", 7, err) &&
+            err.find("no asset column") != std::string::npos,
+        "mint list: an asset column refused");
+  std::string many;
+  for (int i = 0; i < 17; ++i) {
+    many += bob_addr + ",1\n";
+  }
+  check(!tier::client::parse_mint_list(many, 7, err) && err.find("at most 16") != std::string::npos,
+        "mint list: 17 recipients refused");
+
+  // The mint delivery: the registry marker in, the record's outputs out.
+  ins::MintRecord rec;
+  rec.asset_id = 7;
+  rec.outputs = {tier::codec::Output{bob_owner, 7, 100}, tier::codec::Output{alice_owner, 7, 5}};
+  const auto mt = tier::client::mint_transfer(gen, 3, rec);
+  check(mt.body.inputs.size() == 1 &&
+            mt.body.inputs[0].source == tier::codec::InputSource::marker &&
+            mt.body.inputs[0].module_id == ins::instruments_id() &&
+            mt.body.inputs[0].marker == ins::mint_marker(7, 3) &&
+            mt.body.inputs[0].coin_id ==
+                tier::codec::compute_marker_coin_id(ins::instruments_id(), ins::mint_marker(7, 3)),
+        "mint transfer: spends the mint marker");
+  check(mt.body.outputs.size() == 2 && mt.body.outputs[0].amount == 100 && mt.body.fee == 0 &&
+            mt.witnesses.size() == 1 && mt.module_auths.size() == 1 &&
+            mt.module_auths[0].module_id == ins::instruments_id() &&
+            mt.module_auths[0].auth == ins::encode_mint_auth(),
+        "mint transfer: the record's outputs, fee 0, the mint authorization");
+  const auto parcel = certify(c, mt);
+  (void)tier::client::ingest_parcel(*bw, parcel);
+  (void)tier::client::ingest_parcel(*aw, parcel);
+  check(of_asset(*bw, 7) == 100 && of_asset(*aw, 7) == 5, "mint delivered: bob 100, alice 5");
+
+  // Paying the asset: fee 0 only, coins of that asset.
+  check(!tier::client::plan_payment_to(*bw, bob, alice_owner, 30, 1, err, 7) &&
+            err.find("fee 0") != std::string::npos,
+        "asset payment: a fee refused");
+  check(!tier::client::plan_payment_to(*bw, bob, alice_owner, 101, 0, err, 7) &&
+            err.find("(asset 7)") != std::string::npos,
+        "asset payment: not enough of asset 7");
+  const auto pay = tier::client::plan_payment_to(*bw, bob, alice_owner, 30, 0, err, 7);
+  check(pay && pay->transfer.body.outputs.size() == 2 &&
+            pay->transfer.body.outputs[0].asset_id == 7 &&
+            pay->transfer.body.outputs[1].amount == 70,
+        "asset payment: 30 of asset 7, 70 change");
+
+  // The coin bob got, as the mint commit shows it and as wallets store it.
+  const auto commit = tier::client::decode_commit_any(
+      tier::crypto::ByteSpan(parcel.data(), parcel.size()));
+  const auto bob_coin = tier::codec::compute_coin_id(tier::codec::transfer_tx_hash(mt.body), 0);
+  const auto sc = commit ? tier::client::coin_in_commit(*commit, bob_coin) : std::nullopt;
+  check(sc && sc->coin.amount == 100 && sc->coin.owner.id == bob_owner.id,
+        "coin in commit: bob's 100");
+  check(commit && !tier::client::coin_in_commit(*commit, tier::crypto::Digest256{}),
+        "coin in commit: an unknown id");
+  check(!tier::client::stored_spend_coin(*aw, tier::client::to_hex(bob_coin), err),
+        "stored coin: the issuer does not hold bob's coin yet");
+  (void)tier::client::ingest_parcel_for(*aw, parcel, bob_owner);  // the issuer notes it
+  const auto stored = tier::client::stored_spend_coin(*aw, tier::client::to_hex(bob_coin), err);
+  check(stored && stored->coin.amount == 100, "stored coin: the issuer's note of bob's coin");
+  check(of_asset(*aw, 7) == 5, "noting bob's coin does not change alice's balance");
+
+  // The seizure: keyless inputs, all to one owner, fee 0.
+  auto st = sc ? tier::client::seize_transfer(gen, {*sc}, alice_owner, err) : std::nullopt;
+  check(st && st->body.inputs.size() == 1 &&
+            st->body.inputs[0].owner_pub == tier::crypto::Ed25519PublicKey{} &&
+            st->body.inputs[0].coin_id == bob_coin && st->input_proofs.size() == 1 &&
+            st->witnesses.size() == 1 && st->witnesses[0] == tier::ledger::Signature{},
+        "seizure: bob's coin, keyless");
+  check(st && st->body.outputs.size() == 1 && st->body.outputs[0].amount == 100 &&
+            st->body.outputs[0].asset_id == 7 && st->body.outputs[0].owner.id == alice_owner.id &&
+            st->body.fee == 0 && st->module_auths.empty(),
+        "seizure: 100 to alice, fee 0, no authorization yet");
+  check(!tier::client::seize_transfer(gen, {}, alice_owner, err), "seizure: no coins refused");
+  if (sc) {
+    check(!tier::client::seize_transfer(gen, {*sc, *sc}, alice_owner, err),
+          "seizure: the same coin twice refused");
+    tier::ledger::SpendCoin genesis_coin;
+    genesis_coin.coin = tier::codec::Output{alice_owner, 7, 1};
+    check(!tier::client::seize_transfer(gen, {*sc, genesis_coin}, alice_owner, err),
+          "seizure: a genesis coin refused");
+    auto other = *sc;
+    other.coin.asset_id = 8;
+    check(!tier::client::seize_transfer(gen, {*sc, other}, alice_owner, err),
+          "seizure: mixed assets refused");
+  }
+  if (!st) {
+    return;
+  }
+
+  // Proposal payloads.
+  const auto sp = tier::client::encode_seize_payload(7, *st);
+  const auto back = tier::client::decode_seize_payload(tier::crypto::ByteSpan(sp.data(), sp.size()));
+  check(back && back->asset_id == 7 &&
+            tier::ledger::transfer_hash(back->transfer) == tier::ledger::transfer_hash(*st),
+        "seize payload: round trip");
+  check(tier::client::instrument_proposal_inner(ms::kKindSeize, sp) ==
+            ins::seize_digest(7, tier::ledger::transfer_hash(*st)),
+        "seize payload: approvals are for seize_digest(asset, tx_hash)");
+  auto authorized = *st;
+  tier::client::add_seize_auth(authorized, 7, ins::Authority{ins::kAuthorityKey, alice.public_key()},
+                               ins::AuthProof{});
+  check(authorized.module_auths.size() == 1 &&
+            authorized.module_auths[0].module_id == ins::instruments_id(),
+        "seizure: the registry's authorization attached");
+  const auto with_auth = tier::client::encode_seize_payload(7, authorized);
+  check(!tier::client::decode_seize_payload(
+            tier::crypto::ByteSpan(with_auth.data(), with_auth.size())),
+        "seize payload: one already authorized refused");
+  const auto op = ins::pause_signed(ins::kOpPause, 7, 2);
+  check(tier::client::instrument_proposal_inner(ms::kKindInstrument, op) ==
+            ins::op_digest(tier::crypto::ByteSpan(op.data(), op.size())),
+        "instrument payload: approvals are for op_digest(op)");
+  check(!tier::client::instrument_proposal_inner(ms::kKindInstrument, {0x41, 1, 2}),
+        "instrument payload: not an authority op");
+  check(!tier::client::instrument_proposal_inner(ms::kKindPay, op), "payload: wrong kind");
+
+  // A wallet keeps an instrument proposal only when its inner digest is its
+  // payload's.
+  ms::Proposal p;
+  p.kind = ms::kKindInstrument;
+  p.mda.fill(0x5A);
+  p.epoch = 1;
+  p.creator = alice.public_key();
+  p.payload = op;
+  p.inner = ins::op_digest(tier::crypto::ByteSpan(op.data(), op.size()));
+  p.sig = sign_ms(alice, ms::proposal_digest(p));
+  const auto good = ms::encode_proposal(p);
+  const auto decoded = ms::decode_proposal(tier::crypto::ByteSpan(good.data(), good.size()));
+  check(decoded && decoded->payload == op && decoded->inner == p.inner &&
+            ms::proposal_subject(*decoded) == ms::approve_digest(p.mda, 1, p.inner),
+        "instrument proposal: round trip, subject over inner");
+  check(tier::client::store_coordination(*aw, good), "instrument proposal: kept");
+  ms::Proposal forged = p;
+  forged.inner = ins::op_digest(tier::crypto::ByteSpan(sp.data(), sp.size()));
+  forged.sig = sign_ms(alice, ms::proposal_digest(forged));
+  check(!tier::client::store_coordination(*aw, ms::encode_proposal(forged)),
+        "instrument proposal: inner not the payload's refused");
+  ms::Proposal swapped = p;
+  swapped.payload = ins::pause_signed(ins::kOpUnpause, 7, 2);
+  const auto swapped_bytes = ms::encode_proposal(swapped);  // the old signature
+  check(!ms::decode_proposal(tier::crypto::ByteSpan(swapped_bytes.data(), swapped_bytes.size())),
+        "instrument proposal: the creator signs the payload");
+}
+
 int main() {
+  (void)std::setvbuf(stdout, nullptr, _IOLBF, 0);
   const auto dir = fs::temp_directory_path() / "tier_wallet_test";
   fs::remove_all(dir);
   fs::create_directories(dir);
-  run(dir);
-  run_multisig(dir);
-  run_pending(dir);
-  run_multi_input(dir);
+  const std::vector<std::pair<const char*, void (*)(const fs::path&)>> parts = {
+      {"payments", run},         {"multisig", run_multisig},
+      {"pending", run_pending},  {"multi-input", run_multi_input},
+      {"instruments", run_instruments}};
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    const int before = g_failures;
+    parts[i].second(dir);
+    std::printf("tier_wallet [%zu/%zu] %s: %s\n", i + 1, parts.size(), parts[i].first,
+                g_failures == before ? "ok" : "FAILED");
+  }
   fs::remove_all(dir);
   if (g_failures == 0) {
     std::puts("tier_wallet: all checks passed");
