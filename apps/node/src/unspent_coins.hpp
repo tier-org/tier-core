@@ -64,7 +64,7 @@ inline std::optional<UnspentCoin> resolve(const tier::keeper::Store::HeldCoin& h
     if (!index || *index >= genesis.size()) {
       return std::nullopt;
     }
-    c.genesis_index = *index;
+    c.genesis_index = index;
     c.output = genesis[*index];
     return c;
   }

@@ -21,6 +21,8 @@
 #   DELIVER_TIMEOUT         seconds to wait for delivery (default 60)
 #   TIERD_BIN / TIERCTL_BIN / TIER_AGENT_BIN
 #                           reuse prebuilt binaries instead of a clean-room build
+#   E2E_STAGED=1            the image is already built (test/ci/run-e2e.sh):
+#                           skip staging and the image build
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,6 +41,13 @@ cleanup() { compose down -v --remove-orphans >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 # --- stage binaries (tierd, tierctl, tier-agent) ---
+if [ "${E2E_STAGED:-0}" = 1 ]; then
+  if ! docker image inspect "$image" >/dev/null 2>&1; then
+    echo "e2e-agent: E2E_STAGED=1 but there is no $image image" >&2
+    exit 1
+  fi
+  echo "== using the staged $image (E2E_STAGED=1) =="
+else
 mkdir -p bin
 if [ -n "${TIERD_BIN:-}" ] && [ -n "${TIERCTL_BIN:-}" ] && \
    [ -n "${TIER_AGENT_BIN:-}" ]; then
@@ -62,6 +71,7 @@ fi
 
 echo "== building image $image =="
 docker build -t "$image" -f Dockerfile.agent .
+fi
 
 echo "== bringing up 2 communicators + 2 clients (IPv4-only) =="
 compose up -d

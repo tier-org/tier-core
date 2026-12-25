@@ -180,7 +180,7 @@ host compiler.
 | Target            | CI job | What it does |
 |-------------------|--------|--------------|
 | `make run-unit`   | `test` | Ubuntu 22.04, Debug with sanitizers and `-Werror`, full `ctest` (tests in parallel, `JOBS` of them) |
-| `make run-e2e`    | `e2e-build`, `e2e` | e2e binaries built in Ubuntu 22.04, then the Docker mesh gates listed below (in CI each script runs on its own machine, all at once) |
+| `make run-e2e`    | `e2e-build`, `e2e` | e2e binaries built in Ubuntu 22.04, then the Docker mesh gates listed below, all at once (in CI each script on its own machine) |
 | `make run-fuzz`   | `fuzz` | Clang with sanitizers, each libFuzzer target for 30 seconds |
 | `make run-tidy`   | `tidy` | Ubuntu 24.04, clang-tidy 18, every finding is an error; reruns re-check only changed files (see below) |
 | `make run-tests`  | all    | All four gates in sequence (`PARALLEL=1`: partly at once, see below), with a summary table at the end |
@@ -258,9 +258,18 @@ the seeds of a mounted config. The tests cannot reach the public Tier network.
 | `e2e-multisig.sh` | The genesis 2-of-4 multisig through the live committee, registry shard and keepers: the executor lease, the multisig's coins from keepers, a payout paid by the executor's approval, a deposit kept by keepers, a 1000-payment payout list found with keepers (`--keep`), withdraw, an executor handover, a signer change (same address, old proposals stale, threshold 3), a cancel that takes the slot, the background executor (`multisig run --once`) and a message kept by keepers while the recipient's node is down |
 
 Every script runs in CI and in `make run-e2e` (binaries from
-`build-ci/e2e/`). In CI the job `e2e-build` builds the binaries once and the
-job `e2e` runs every script on its own machine at the same time, so the e2e
-gate takes as long as the slowest script. `test/ci/check-e2e-gates.sh` fails
+`build-ci/e2e/`), all at the same time, so the e2e gate takes about as long as
+the slowest script. In CI the job `e2e-build` builds the binaries once and the
+job `e2e` runs every script on its own machine. `make run-e2e`
+(`test/ci/run-e2e.sh`) stages the binaries and builds both runtime images once,
+then starts every script on this machine with `E2E_STAGED=1`, which makes a
+script skip its own staging. Each script has its own compose project, container
+names, subnets and work dir, so they do not collide. Every output line is
+prefixed with its script and kept in `test/ci/artifacts/logs/<script>.log`;
+`e2e [N/M]` reports each script as it ends, a failure does not stop the others,
+and the full log of every failed script is printed again at the end.
+`E2E_JOBS=<n>` caps how many run at once (default: all), for a machine short of
+CPU or memory, where the scripts' timeouts could otherwise fire. `test/ci/check-e2e-gates.sh` fails
 both if a `test/net/e2e*.sh` is missing from `E2E_SCRIPTS` in the Makefile or
 from the matrix of the e2e job in `.github/workflows/ci.yml`. To run a subset, list the scripts:
 

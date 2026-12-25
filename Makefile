@@ -104,24 +104,12 @@ run-e2e-bins: ci-image-22
 	$(DOCKER_RUN) -e BUILD_DIR=/build -v "$(E2E_BIN):/build" \
 		$(CI_IMAGE_22) bash /src/test/ci/build-e2e.sh
 
-# CI job "e2e": every mesh gate, stopping at the first failure. Docker IPv6
-# must be enabled once first (make docker-ipv6).
+# CI job "e2e": every mesh gate, all at once like the GitHub matrix (binaries
+# and images staged once; E2E_JOBS caps how many run at once, default all).
+# Docker IPv6 must be enabled once first (make docker-ipv6).
 run-e2e: run-e2e-bins
 	@bash test/ci/check-e2e-gates.sh
-	@set -e; total=$(words $(E2E_SCRIPTS)); n=0; for t in $(E2E_SCRIPTS); do \
-		n=$$((n + 1)); start=$$(date +%s); \
-		echo "== e2e [$$n/$$total] $$t =="; \
-		if TIERD_BIN="$(E2E_BIN)/apps/node/tierd" \
-		TIERCTL_BIN="$(E2E_BIN)/apps/cli/tierctl" \
-		TIER_AGENT_BIN="$(E2E_BIN)/apps/agent/tier-agent" \
-		TIER_BIN="$(E2E_BIN)/apps/tier/tier" \
-		./test/net/$$t; then \
-			echo "== e2e [$$n/$$total] $$t: ok in $$(( $$(date +%s) - start ))s =="; \
-		else \
-			echo "== e2e [$$n/$$total] $$t: FAILED in $$(( $$(date +%s) - start ))s (later scripts not run) =="; \
-			exit 1; \
-		fi; \
-	done
+	@E2E_SCRIPTS="$(E2E_SCRIPTS)" E2E_BIN="$(E2E_BIN)" bash test/ci/run-e2e.sh
 
 # CI job "fuzz": Clang + sanitizers inside the 22.04 image. Corpus and any
 # timeout/crash artifacts land in $(FUZZ_ARTIFACTS) for post-mortem analysis.

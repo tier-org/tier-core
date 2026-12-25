@@ -404,7 +404,7 @@ inline PageQuery parse_page_query(std::string_view query) {
         q.error = "owner must be a tier address";
         return q;
       }
-      q.owner = *id;
+      q.owner = id;
     }
   }
   if (q.after && q.before) {

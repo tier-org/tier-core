@@ -11,7 +11,20 @@
 # (e.g. the release workflow's build/ on the ubuntu-22.04 runner); the clean-room
 # build is then skipped. TIER_BIN adds the `tier` client (needed by the gates
 # that drive thin clients, e.g. e2e-clients.sh); without it the image has none.
+#
+# E2E_STAGED=1: test/ci/run-e2e.sh has already staged test/net/bin and built
+# the image once for all the gates it runs at once; do nothing (restaging here
+# would race the other gates).
 set -euo pipefail
+
+if [ "${E2E_STAGED:-0}" = 1 ]; then
+  if ! docker image inspect tier-localnet:latest >/dev/null 2>&1; then
+    echo "build.sh: E2E_STAGED=1 but there is no tier-localnet:latest image" >&2
+    exit 1
+  fi
+  echo "== using the staged tier-localnet:latest (E2E_STAGED=1) =="
+  exit 0
+fi
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
