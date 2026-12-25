@@ -190,6 +190,46 @@ Store::PutResult Store::put(const Record& r, const std::vector<Digest256>& coins
   return ok ? PutResult::stored : PutResult::error;
 }
 
+void Store::for_each_coin(const std::optional<Digest256>& after,
+                          const std::optional<Digest256>& before,
+                          const std::optional<Digest256>& owner,
+                          const std::function<bool(const HeldCoin&)>& visit) const {
+  // Without an owner the coins table's primary key orders the walk and each
+  // coin's record comes along. With one, CROSS JOIN fixes the join order so
+  // the walk starts from the owner's records (records_by_recipient) and takes
+  // their coins (coins_by_record); the unary + keeps the planner off the
+  // coin_id primary key, which would mean reading every coin. The owner's
+  // coins are then sorted.
+  std::string sql = "SELECT c.coin_id, r.type, r.recipient, r.expires, r.payer, r.data ";
+  const std::string col = owner ? "+c.coin_id" : "c.coin_id";
+  sql += owner ? "FROM records r CROSS JOIN coins c ON c.id = r.id WHERE r.recipient = ?2"
+               : "FROM coins c JOIN records r ON r.id = c.id WHERE 1";
+  if (before) {
+    sql += " AND " + col + " < ?1 ORDER BY " + col + " DESC;";
+  } else if (after) {
+    sql += " AND " + col + " > ?1 ORDER BY " + col + ";";
+  } else {
+    sql += " ORDER BY " + col + ";";
+  }
+  Stmt st(db_, sql.c_str());
+  if (before) {
+    st.blob(1, span(*before));
+  } else if (after) {
+    st.blob(1, span(*after));
+  }
+  if (owner) {
+    st.blob(2, span(*owner));
+  }
+  while (st.row()) {
+    HeldCoin h;
+    h.coin_id = st.col_digest(0);
+    h.record = record_from(st, 1, 2, 3, 4, 5);
+    if (!visit(h)) {
+      return;
+    }
+  }
+}
+
 bool Store::has(const Digest256& id) const {
   Stmt st(db_, "SELECT 1 FROM records WHERE id = ?1;");
   st.blob(1, span(id));

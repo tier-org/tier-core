@@ -14,6 +14,12 @@
 #include "tier/core/witness.hpp"
 #include "tier/net/http_listener.hpp"
 #include "tier/net/witness_prober.hpp"
+#include "tier/codec/coin.hpp"
+#include "tier/codec/transfer.hpp"
+#include "tier/keeper/keeper.hpp"
+#include "tier/keeper/store.hpp"
+#include "tier/ledger/coin_store.hpp"
+#include "unspent_coins.hpp"
 #include "witness_json.hpp"
 
 namespace {
@@ -493,29 +499,29 @@ void test_http_framing() {
 }
 
 void test_spent_query() {
-  using tier::node::parse_spent_query;
+  using tier::node::parse_page_query;
   const std::string a64(64, 'a');
   const std::string b64 = std::string(62, '0') + "Ff";
 
-  auto q = parse_spent_query("");
+  auto q = parse_page_query("");
   check(q.error.empty() && !q.after && !q.before && q.limit == 100,
         "spent query: defaults");
-  q = parse_spent_query("after=" + a64 + "&limit=5");
+  q = parse_page_query("after=" + a64 + "&limit=5");
   check(q.error.empty() && q.after && (*q.after)[0] == 0xAA && !q.before && q.limit == 5,
         "spent query: after + limit");
-  q = parse_spent_query("before=" + b64);
+  q = parse_page_query("before=" + b64);
   check(q.error.empty() && q.before && (*q.before)[31] == 0xFF && (*q.before)[0] == 0,
         "spent query: before, mixed-case hex");
-  q = parse_spent_query("limit=1000&x=1&t=123");
+  q = parse_page_query("limit=1000&x=1&t=123");
   check(q.error.empty() && q.limit == 1000, "spent query: max limit, unknown keys ignored");
-  check(!parse_spent_query("limit=0").error.empty(), "spent query: limit 0 refused");
-  check(!parse_spent_query("limit=1001").error.empty(), "spent query: limit over max refused");
-  check(!parse_spent_query("limit=-1").error.empty(), "spent query: negative limit refused");
-  check(!parse_spent_query("limit=").error.empty(), "spent query: empty limit refused");
-  check(!parse_spent_query("after=abc").error.empty(), "spent query: short id refused");
-  check(!parse_spent_query("after=" + std::string(64, 'g')).error.empty(),
+  check(!parse_page_query("limit=0").error.empty(), "spent query: limit 0 refused");
+  check(!parse_page_query("limit=1001").error.empty(), "spent query: limit over max refused");
+  check(!parse_page_query("limit=-1").error.empty(), "spent query: negative limit refused");
+  check(!parse_page_query("limit=").error.empty(), "spent query: empty limit refused");
+  check(!parse_page_query("after=abc").error.empty(), "spent query: short id refused");
+  check(!parse_page_query("after=" + std::string(64, 'g')).error.empty(),
         "spent query: non-hex id refused");
-  check(!parse_spent_query("after=" + a64 + "&before=" + a64).error.empty(),
+  check(!parse_page_query("after=" + a64 + "&before=" + a64).error.empty(),
         "spent query: after and before together refused");
 }
 
@@ -550,6 +556,140 @@ void test_spent_json() {
         "spent json: empty page");
 }
 
+// A keeper store with: a utxo record paying multisig M (coin m, unspent), a
+// utxo record paying key K from the same transfer (coin k, spent on this
+// node), and a genesis record of multisig G (coin g, locked by a vote).
+void test_unspent() {
+  namespace kp = tier::keeper;
+  using tier::codec::Output;
+  using tier::crypto::Digest256;
+  auto store = kp::Store::open("");
+  check(store.has_value(), "unspent: keeper store opens");
+  if (!store) {
+    return;
+  }
+  Digest256 m_id{};
+  m_id.fill(0x4D);
+  Digest256 k_id{};
+  k_id.fill(0x4B);
+  Digest256 g_id{};
+  g_id.fill(0x47);
+
+  tier::codec::TransferBody body;
+  body.inputs.resize(1);
+  body.outputs.push_back(Output{{tier::codec::kOwnerKindModule, m_id}, 0, 7});
+  body.outputs.push_back(Output{{tier::codec::kOwnerKindSingleKey, k_id}, 0, 5});
+  const Digest256 tx = tier::codec::transfer_tx_hash(body);
+  tier::codec::Certificate cert;
+  cert.tx_hash = tx;
+  const auto commit = kp::encode_bare_commit(body, cert);
+  const Digest256 m_coin = tier::codec::compute_coin_id(tx, 0);
+  const Digest256 k_coin = tier::codec::compute_coin_id(tx, 1);
+  Digest256 g_coin{};
+  g_coin.fill(0x99);
+
+  kp::Record rm;
+  rm.type = kp::RecordType::utxo;
+  rm.recipient = m_id;
+  rm.data = commit;
+  kp::Record rk = rm;
+  rk.recipient = k_id;
+  kp::Record rg;
+  rg.type = kp::RecordType::genesis;
+  rg.recipient = g_id;
+  rg.data = kp::encode_genesis_data(0);
+  check(store->put(rm, {m_coin}, 1000) == kp::Store::PutResult::stored &&
+            store->put(rk, {k_coin}, 1000) == kp::Store::PutResult::stored &&
+            store->put(rg, {g_coin}, 1000) == kp::Store::PutResult::stored,
+        "unspent: records stored");
+  const std::vector<Output> genesis = {Output{{tier::codec::kOwnerKindModule, g_id}, 0, 1000}};
+
+  tier::ledger::InMemoryCoinStore coins;
+  Digest256 spend_tx{};
+  spend_tx.fill(0x01);
+  (void)coins.commit({k_coin}, spend_tx);
+  check(coins.try_lock({g_coin}, spend_tx), "unspent: genesis coin locked");
+
+  const std::nullopt_t none = std::nullopt;
+  auto page = tier::node::unspent_page(*store, &coins, genesis, none, none, none, 100);
+  check(page.coins.size() == 2 && !page.more, "unspent: the spent coin is left out");
+  bool saw_m = false;
+  bool saw_g = false;
+  for (const auto& c : page.coins) {
+    if (c.coin_id == m_coin) {
+      saw_m = c.tx_hash == tx && !c.genesis_index && c.output.amount == 7 &&
+              c.output.owner.id == m_id && !c.locked;
+    }
+    if (c.coin_id == g_coin) {
+      saw_g = !c.tx_hash && c.genesis_index == 0 && c.output.amount == 1000 && c.locked;
+    }
+  }
+  check(saw_m, "unspent: multisig coin from its certified transfer");
+  check(saw_g, "unspent: genesis coin, locked");
+  check(page.coins.size() == 2 && page.coins[0].coin_id < page.coins[1].coin_id,
+        "unspent: coin id order");
+
+  page = tier::node::unspent_page(*store, &coins, genesis, none, none, none, 1);
+  check(page.coins.size() == 1 && page.more, "unspent: limit, more");
+  const Digest256 first = page.coins.empty() ? Digest256{} : page.coins[0].coin_id;
+  page = tier::node::unspent_page(*store, &coins, genesis, first, none, none, 1);
+  check(page.coins.size() == 1 && page.coins[0].coin_id != first && !page.more,
+        "unspent: after the first page");
+  Digest256 top{};
+  top.fill(0xFF);
+  page = tier::node::unspent_page(*store, &coins, genesis, none, top, none, 2);
+  check(page.coins.size() == 2 && page.coins[0].coin_id < page.coins[1].coin_id && !page.more,
+        "unspent: before past the end, in order");
+
+  page = tier::node::unspent_page(*store, nullptr, genesis, none, none, none, 100);
+  check(page.coins.size() == 3, "unspent: no coin store -> no spent check");
+
+  // owner filter: the multisig's coin only; K's coin is spent, so K has none.
+  page = tier::node::unspent_page(*store, &coins, genesis, none, none, m_id, 100);
+  check(page.coins.size() == 1 && page.coins[0].coin_id == m_coin, "unspent: owner filter");
+  page = tier::node::unspent_page(*store, &coins, genesis, none, none, k_id, 100);
+  check(page.coins.empty(), "unspent: owner whose coin is spent has none");
+  page = tier::node::unspent_page(*store, nullptr, genesis, none, none, k_id, 100);
+  check(page.coins.size() == 1 && page.coins[0].coin_id == k_coin,
+        "unspent: owner filter, key owner");
+  page = tier::node::unspent_page(*store, &coins, genesis, m_coin, none, m_id, 100);
+  check(page.coins.empty(), "unspent: owner filter after its only coin");
+  page = tier::node::unspent_page(*store, &coins, genesis, none, top, g_id, 100);
+  check(page.coins.size() == 1 && page.coins[0].coin_id == g_coin,
+        "unspent: owner filter with before (genesis coin)");
+  Digest256 nobody{};
+  nobody.fill(0x33);
+  page = tier::node::unspent_page(*store, &coins, genesis, none, none, nobody, 100);
+  check(page.coins.empty() && !page.more, "unspent: unknown owner, empty");
+
+  // owner in the query: key and module addresses, both forms; junk refused.
+  auto q = tier::node::parse_page_query("owner=" + tier::core::address_from_id(k_id));
+  check(q.error.empty() && q.owner == k_id, "owner query: key address");
+  q = tier::node::parse_page_query("owner=" + tier::core::address_from_id_prefixed(k_id));
+  check(q.error.empty() && q.owner == k_id, "owner query: tier1 address");
+  q = tier::node::parse_page_query("owner=" + tier::core::module_address_from_id(m_id));
+  check(q.error.empty() && q.owner == m_id, "owner query: module address");
+  check(!tier::node::parse_page_query("owner=xyz").error.empty(), "owner query: junk refused");
+  check(!tier::node::parse_page_query("owner=").error.empty(), "owner query: empty refused");
+
+  tier::node::WitnessInfo info;
+  info.network = "mainnet";
+  info.self = id_of(0x01);
+  page = tier::node::unspent_page(*store, &coins, genesis, none, none, none, 100);
+  const std::string json = tier::node::render_unspent_page(info, 1700000000, page);
+  check(json.find("\"amount\":\"7\"") != std::string::npos &&
+            json.find("\"owner_kind\":\"module\"") != std::string::npos,
+        "unspent json: amount as a string, module owner");
+  check(json.find("\"owner\":\"" + tier::core::module_address_from_id(m_id) + "\"") !=
+            std::string::npos,
+        "unspent json: owner as a module address");
+  check(json.find("\"genesis\":0") != std::string::npos &&
+            json.find("\"state\":\"locked\"") != std::string::npos &&
+            json.find("\"tx\":null") != std::string::npos,
+        "unspent json: genesis coin, locked, no tx");
+  check(json.find("\"more\":false}") != std::string::npos, "unspent json: more flag");
+}
+
 }  // namespace
 
 int main() {
@@ -562,6 +702,7 @@ int main() {
   test_http_framing();
   test_spent_query();
   test_spent_json();
+  test_unspent();
   if (g_failures == 0) {
     std::printf("witness: all checks passed\n");
   }

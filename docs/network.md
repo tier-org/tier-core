@@ -65,8 +65,23 @@ coin locked by a vote but not committed is not). Page with
 `after=<coin id>` (the next page) or `before=<coin id>` (the previous one);
 `limit` is 1 to 1000, 100 by default; `more` says whether another spend lies
 beyond the page. Amounts and owners are not in the coin store, so they are not
-shown. Each witness answers from its own store; a spend it has not received yet
-is missing there until it does. The schemas of both documents are in
+shown.
+
+A witness that is also a keeper serves the unspent coins it holds:
+`GET /coins/unspent`, paged the same way; `owner=<address>` (a key or a
+multisig address) narrows it to one owner's coins. Each entry has the coin, the transfer
+that created it (or its genesis index), the owner's address, the asset, the
+amount (a decimal string) and its state: `unspent`, or `locked` while a vote
+holds it for a spend that is not final yet. These are the coins keepers keep:
+multisig coins, payments sent with `--keep` (a payment kept with keepers is
+public, transfers are not zero-knowledge) and unspent genesis coins. A payment
+without `--keep` exists only in its recipient's wallet and is not listed. Each
+coin is checked against the node's coin store when the page is read, so a coin
+the validator has seen spent is never listed as unspent.
+
+Each witness answers from its own stores; a spend it has not received yet is
+missing there until it does, and a keeper holds only the records of the
+recipients it is responsible for. The schemas of these documents are in
 `apps/node/src/witness_json.hpp`.
 
 Only the node ids listed in the network's policy file (`witnesses` in

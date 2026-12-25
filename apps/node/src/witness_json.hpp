@@ -13,8 +13,10 @@
 #include "roles.hpp"
 #include "tier/core/membership.hpp"
 #include "tier/core/witness.hpp"
+#include "tier/core/address.hpp"
 #include "tier/ledger/coin_store.hpp"
 #include "tier/net/witness_prober.hpp"
+#include "unspent_coins.hpp"
 
 // The witness status document served over HTTP (GET / or /status). Free of I/O
 // so its shape is unit-tested directly. Schema (version 1):
@@ -314,13 +316,14 @@ inline std::string render_witness_status(
 // `before=<first coin>`. "more" says whether another spend lies beyond the page
 // in the direction it was read. limit: 1..1000, default 100.
 
-inline constexpr std::size_t kSpentPageDefault = 100;
-inline constexpr std::size_t kSpentPageMax = 1000;
+inline constexpr std::size_t kPageDefault = 100;
+inline constexpr std::size_t kPageMax = 1000;
 
-struct SpentQuery {
+struct PageQuery {
   std::optional<tier::ledger::Digest256> after;
   std::optional<tier::ledger::Digest256> before;
-  std::size_t limit = kSpentPageDefault;
+  std::size_t limit = kPageDefault;
+  std::optional<tier::ledger::Digest256> owner;  // /coins/unspent only
   std::string error;  // non-empty = a bad request
 };
 
@@ -357,10 +360,11 @@ inline std::optional<tier::ledger::Digest256> parse_digest(std::string_view s) {
 
 }  // namespace witness_json_detail
 
-// Parse the query string of GET /coins/spent. Unknown keys are ignored.
-inline SpentQuery parse_spent_query(std::string_view query) {
+// Parse the query string of a paged view (GET /coins/spent, /coins/unspent).
+// Unknown keys are ignored.
+inline PageQuery parse_page_query(std::string_view query) {
   using namespace witness_json_detail;  // NOLINT(google-build-using-namespace)
-  SpentQuery q;
+  PageQuery q;
   while (!query.empty()) {
     const std::size_t amp = query.find('&');
     const std::string_view pair = query.substr(0, amp);
@@ -385,11 +389,22 @@ inline SpentQuery parse_spent_query(std::string_view query) {
           n = (n * 10) + static_cast<std::size_t>(c - '0');
         }
       }
-      if (!ok || n == 0 || n > kSpentPageMax) {
-        q.error = "limit must be 1.." + std::to_string(kSpentPageMax);
+      if (!ok || n == 0 || n > kPageMax) {
+        q.error = "limit must be 1.." + std::to_string(kPageMax);
         return q;
       }
       q.limit = n;
+    } else if (key == "owner") {
+      // A key address or a multisig (module) address, either form.
+      auto id = tier::core::id_from_address(value);
+      if (!id) {
+        id = tier::core::module_id_from_address(value);
+      }
+      if (!id) {
+        q.error = "owner must be a tier address";
+        return q;
+      }
+      q.owner = *id;
     }
   }
   if (q.after && q.before) {
@@ -418,6 +433,86 @@ inline std::string render_spent_page(const WitnessInfo& info, std::uint64_t now_
     out += hex_id(e.coin_id);
     out += "\",\"tx\":\"";
     out += hex_id(e.tx_hash);
+    out += "\"}";
+  }
+  out += "],\"more\":";
+  out += page.more ? "true" : "false";
+  out += "}\n";
+  return out;
+}
+
+// ---- Unspent coins (GET /coins/unspent) ----
+//
+// The unspent coins this node holds as a keeper: multisig coins, payments kept
+// with `--keep`, and unspent genesis coins of multisigs. Paged like
+// /coins/spent (after / before / limit); `owner=<address>` (a key or a
+// multisig address) keeps only that owner's coins:
+//
+//   {
+//     "schema": 1, "network": "mainnet", "generated_unix": ..., "witness": "<64 hex>",
+//     "unspent": [{"coin": "<64 hex>", "tx": "<64 hex>" | null,
+//                  "genesis": <index> | null, "owner": "<address>",
+//                  "owner_kind": "key" | "module" | "other", "asset": 0,
+//                  "amount": "1000", "state": "unspent" | "locked"}, ...],
+//     "more": false
+//   }
+//
+// "tx" is the transfer that created the coin (null for a genesis coin).
+// "amount" is a decimal string (a u64 does not fit a JSON number exactly).
+// "owner" is the tier address (a module's address for a multisig; 64 hex for
+// any other owner kind). "locked": a vote locked the coin to a spend that is
+// not final yet. A coin this node's validator has seen spent is not listed.
+
+inline std::string render_unspent_page(const WitnessInfo& info, std::uint64_t now_unix,
+                                       const UnspentPage& page) {
+  using namespace witness_json_detail;  // NOLINT(google-build-using-namespace)
+  std::string out;
+  out.reserve(160 + (page.coins.size() * 320));
+  out += "{\"schema\":1,\"network\":";
+  append_escaped(out, info.network);
+  out += ",\"generated_unix\":";
+  append_uint(out, now_unix);
+  out += ",\"witness\":\"";
+  out += hex_id(info.self);
+  out += "\",\"unspent\":[";
+  bool first = true;
+  for (const auto& c : page.coins) {
+    out += first ? "" : ",";
+    first = false;
+    out += "{\"coin\":\"";
+    out += hex_id(c.coin_id);
+    out += "\",\"tx\":";
+    if (c.tx_hash) {
+      out += '"';
+      out += hex_id(*c.tx_hash);
+      out += '"';
+    } else {
+      out += "null";
+    }
+    out += ",\"genesis\":";
+    if (c.genesis_index) {
+      append_uint(out, *c.genesis_index);
+    } else {
+      out += "null";
+    }
+    const auto& owner = c.output.owner;
+    out += ",\"owner\":\"";
+    if (owner.kind == tier::codec::kOwnerKindSingleKey) {
+      out += tier::core::address_from_id(owner.id);
+      out += "\",\"owner_kind\":\"key\"";
+    } else if (owner.kind == tier::codec::kOwnerKindModule) {
+      out += tier::core::module_address_from_id(owner.id);
+      out += "\",\"owner_kind\":\"module\"";
+    } else {
+      out += hex_id(owner.id);
+      out += "\",\"owner_kind\":\"other\"";
+    }
+    out += ",\"asset\":";
+    append_uint(out, c.output.asset_id);
+    out += ",\"amount\":\"";
+    append_uint(out, c.output.amount);
+    out += "\",\"state\":\"";
+    out += c.locked ? "locked" : "unspent";
     out += "\"}";
   }
   out += "],\"more\":";

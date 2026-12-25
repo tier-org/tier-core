@@ -47,6 +47,21 @@ class Store {
                   std::uint64_t now);
   // These coins were spent: a record whose coins are all spent goes.
   void spent(const std::vector<Digest256>& coins, std::uint64_t now);
+
+  // A coin this store holds (not spent as far as it knows) and its record.
+  struct HeldCoin {
+    Digest256 coin_id{};
+    Record record;
+  };
+  // Walk the held coins in coin_id order: ascending after `after` (exclusive;
+  // from the start when unset) or, with `before`, descending below it
+  // (exclusive). With `owner`, only the coins of records for that recipient
+  // (the coins' owner), read through the recipient index. `visit` returns
+  // false to stop.
+  void for_each_coin(const std::optional<Digest256>& after,
+                     const std::optional<Digest256>& before,
+                     const std::optional<Digest256>& owner,
+                     const std::function<bool(const HeldCoin&)>& visit) const;
   // Drop expired records and old tombstones.
   void expire(std::uint64_t now);
 

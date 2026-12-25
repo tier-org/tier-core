@@ -399,7 +399,7 @@ endforeach()
 # transport, the [witness] config table and JSON document (apps/node/src
 # headers) and HTTP framing; then the same over live nodes and a real socket.
 add_executable(test_witness test_witness.cpp)
-target_link_libraries(test_witness PRIVATE tier::net tier::core tier::ledger tier::options)
+target_link_libraries(test_witness PRIVATE tier::net tier::core tier::codec tier::ledger tier::keeper tier::options)
 target_include_directories(test_witness PRIVATE
   "${CMAKE_SOURCE_DIR}/apps/node/src")
 add_test(NAME witness COMMAND test_witness)

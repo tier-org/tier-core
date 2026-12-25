@@ -1183,25 +1183,42 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
     }
   }
   const auto witness_handler =
-      [&node, &witness_info, &payments](
+      [&node, &witness_info, &payments, &keeper_store](
           std::string_view path,
           std::string_view query) -> tier::net::HttpListener::Response {
-    if (path == "/coins/spent") {
-      // The committed spends of this node's coin store (a validator's).
-      if (!payments.store) {
-        return {404, "application/json", "{\"error\":\"no coin store on this node\"}\n"};
-      }
-      const auto q = tier::node::parse_spent_query(query);
+    if (path == "/coins/spent" || path == "/coins/unspent") {
+      const auto q = tier::node::parse_page_query(query);
       if (!q.error.empty()) {
         std::string body = "{\"error\":";
         tier::node::witness_json_detail::append_escaped(body, q.error);
         body += "}\n";
         return {400, "application/json", body};
       }
+      const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+      if (path == "/coins/spent") {
+        // The committed spends of this node's coin store (a validator's).
+        if (q.owner) {
+          return {400, "application/json",
+                  "{\"error\":\"owner is not known for spent coins\"}\n"};
+        }
+        if (!payments.store) {
+          return {404, "application/json", "{\"error\":\"no coin store on this node\"}\n"};
+        }
+        return {200, "application/json",
+                tier::node::render_spent_page(
+                    witness_info, now, payments.store->spent_page(q.after, q.before, q.limit))};
+      }
+      // The unspent coins this node holds as a keeper, checked against its
+      // coin store.
+      if (!keeper_store) {
+        return {404, "application/json", "{\"error\":\"this node is not a keeper\"}\n"};
+      }
       return {200, "application/json",
-              tier::node::render_spent_page(
-                  witness_info, static_cast<std::uint64_t>(std::time(nullptr)),
-                  payments.store->spent_page(q.after, q.before, q.limit))};
+              tier::node::render_unspent_page(
+                  witness_info, now,
+                  tier::node::unspent_page(*keeper_store, payments.store.get(),
+                                           payments.genesis_outputs, q.after, q.before,
+                                           q.owner, q.limit))};
     }
     if (path != "/" && path != "/status") {
       return {404, "application/json", "{\"error\":\"Not Found\"}\n"};
