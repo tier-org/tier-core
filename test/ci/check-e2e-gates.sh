@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Every e2e script must actually run: each test/net/e2e*.sh has to be in the
-# local gate list (E2E_SCRIPTS in the Makefile) and be a step of the GitHub e2e
-# job (.github/workflows/ci.yml), and every listed script has to exist. A test
+# local gate list (E2E_SCRIPTS in the Makefile) and in the matrix of the GitHub
+# e2e job (.github/workflows/ci.yml), and every listed script has to exist. A test
 # that is written but never run fails here, locally and in CI.
 set -euo pipefail
 
@@ -22,8 +22,8 @@ for path in "$root"/test/net/e2e*.sh; do
     echo "e2e gates: $name is not in E2E_SCRIPTS (Makefile)" >&2
     failed=1
   fi
-  if ! grep -q "run: \./test/net/$name\$" "$workflow"; then
-    echo "e2e gates: $name is not a step of the e2e job (ci.yml)" >&2
+  if ! grep -qE "^[[:space:]]+- ${name//./\\.}[[:space:]]*\$" "$workflow"; then
+    echo "e2e gates: $name is not in the matrix of the e2e job (ci.yml)" >&2
     failed=1
   fi
 done
