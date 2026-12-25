@@ -1673,7 +1673,9 @@ void Node::lookup_client_record(const tier::crypto::Ed25519PublicKey& client_pub
       done(c->second.record);
       return;
     }
-    client_record_cache_.erase(c);
+    // Stale: ask the network again, but keep the entry. If no home node
+    // answers (the client's node is down), the lookup falls back to it, so a
+    // message to an offline client still gets sealed and left with keepers.
   }
   auto& wait = client_record_waits_[uid];
   const bool first = wait.done.empty();
@@ -1774,19 +1776,27 @@ void Node::handle_client_app(tier::crypto::Byte kind,
 }
 
 void Node::service_client_lookups(std::chrono::steady_clock::time_point now) {
-  std::vector<ClientRecordDone> expired;
+  std::vector<std::pair<ClientRecordDone, std::optional<std::vector<tier::crypto::Byte>>>>
+      expired;
   for (auto it = client_record_waits_.begin(); it != client_record_waits_.end();) {
     if (now >= it->second.deadline) {
+      // No home node answered: a record fetched earlier (stale, but signed by
+      // the client) beats "unknown".
+      std::optional<std::vector<tier::crypto::Byte>> stale;
+      if (const auto c = client_record_cache_.find(it->first);
+          c != client_record_cache_.end()) {
+        stale = c->second.record;
+      }
       for (auto& cb : it->second.done) {
-        expired.push_back(std::move(cb));
+        expired.emplace_back(std::move(cb), stale);
       }
       it = client_record_waits_.erase(it);
     } else {
       ++it;
     }
   }
-  for (auto& cb : expired) {
-    cb(std::nullopt);
+  for (auto& [cb, rec] : expired) {
+    cb(std::move(rec));
   }
 }
 

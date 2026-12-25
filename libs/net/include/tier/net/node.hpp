@@ -318,7 +318,9 @@ class Node {
   // enc_keys announce), so one of our clients can seal to it: resolve the
   // client's home node through the directory and ask it. `done` runs exactly
   // once, from poll(): with a record that verifies under `client_pub`, or
-  // nullopt when none arrived in time. Answers are cached for a while.
+  // nullopt when none arrived in time. Answers are cached for a while; past
+  // that the network is asked again, and if nobody answers in time the
+  // record fetched earlier is given (its client's node may be down).
   using ClientRecordDone =
       std::function<void(std::optional<std::vector<tier::crypto::Byte>>)>;
   void lookup_client_record(const tier::crypto::Ed25519PublicKey& client_pub,
