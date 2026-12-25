@@ -122,7 +122,7 @@ class ModuleAuthority {
                                         const Digest256& tx_hash,
                                         tier::crypto::ByteSpan auth) const = 0;
 
-  // Asset rules (the instrument registry, stateful-modules-shards-design.md
+  // Asset rules (the asset registry, stateful-modules-shards-design.md
   // 7.1). The defaults are a network without them: markers carry no value, no
   // coin can be seized, no asset is frozen or paused.
 

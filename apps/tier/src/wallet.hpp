@@ -13,7 +13,7 @@
 #include "tier/ledger/payment_client.hpp"  // SpendCoin
 #include "tier/ledger/payment_wire.hpp"
 #include "tier/ledger/spend.hpp"
-#include "tier/modules/instruments/instruments.hpp"
+#include "tier/modules/assets/assets.hpp"
 #include "tier/modules/multisig/multisig.hpp"
 #include "wallet_store.hpp"
 
@@ -241,9 +241,9 @@ struct FullProposal {
                                                         const std::string& mda_hex,
                                                         const std::string& subject_hex);
 
-// ---- Instruments (tokens) ----
+// ---- Assets (tokens) ----
 //
-// An instrument lives in the registry shard (libs/modules/instruments): its
+// An asset lives in the registry shard (libs/modules/assets): its
 // record, authorities and mint records. The wallet builds the transfers that
 // move its coins: a recorded mint delivered, a seizure of frozen coins, a
 // payment or burn of the asset.
@@ -259,7 +259,7 @@ struct FullProposal {
 // authorization. Anyone may send it; it commits once.
 [[nodiscard]] tier::ledger::Transfer mint_transfer(const tier::ledger::GenesisFile& genesis,
                                                    std::uint64_t nonce,
-                                                   const tier::modules::instruments::MintRecord& r);
+                                                   const tier::modules::assets::MintRecord& r);
 
 // The coin `coin_id` as `commit` (a payment parcel) created it, ready to be
 // spent; nullopt if the commit has no such output.
@@ -282,11 +282,11 @@ struct FullProposal {
 
 // Attach the registry's seizure authorization to `t`.
 void add_seize_auth(tier::ledger::Transfer& t, std::uint32_t asset_id,
-                    const tier::modules::instruments::Authority& authority,
-                    const tier::modules::instruments::AuthProof& proof);
+                    const tier::modules::assets::Authority& authority,
+                    const tier::modules::assets::AuthProof& proof);
 
-// A multisig acting as an instrument authority proposes, as payload:
-//  - instrument: an authority op's signed bytes (instruments::*_signed), approvals
+// A multisig acting as an asset authority proposes, as payload:
+//  - asset: an authority op's signed bytes (assets::*_signed), approvals
 //    over approve_digest(mda, epoch, op_digest(payload));
 //  - seize: [asset:4][the seizure transfer, submit form, no authorization],
 //    approvals over approve_digest(mda, epoch, seize_digest(asset, tx_hash)).
@@ -297,9 +297,9 @@ struct SeizePayload {
 [[nodiscard]] std::vector<std::uint8_t> encode_seize_payload(std::uint32_t asset_id,
                                                              const tier::ledger::Transfer& t);
 [[nodiscard]] std::optional<SeizePayload> decode_seize_payload(tier::crypto::ByteSpan b);
-// The digest a instrument / seize proposal's approvals are for (its `inner`), from
+// The digest an asset / seize proposal's approvals are for (its `inner`), from
 // its payload; nullopt if the payload is not a valid one of its kind.
-[[nodiscard]] std::optional<tier::crypto::Digest256> instrument_proposal_inner(
+[[nodiscard]] std::optional<tier::crypto::Digest256> asset_proposal_inner(
     std::uint8_t kind, const std::vector<std::uint8_t>& payload);
 
 }  // namespace tier::client

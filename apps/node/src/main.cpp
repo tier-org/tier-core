@@ -1187,7 +1187,7 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
           std::string_view path,
           std::string_view query) -> tier::net::HttpListener::Response {
     if (path.starts_with("/assets/")) {
-      // One instrument, from this node's registry shard replica.
+      // One asset, from this node's registry shard replica.
       if (!shard.service) {
         return {404, "application/json",
                 "{\"error\":\"this node does not run the registry shard\"}\n"};
@@ -1198,7 +1198,7 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
         if (!id) {
           return {400, "application/json", "{\"error\":\"asset id must be a number\"}\n"};
         }
-        const auto inst = tier::modules::instruments::read_instrument(shard.service->state(), *id);
+        const auto inst = tier::modules::assets::read_asset(shard.service->state(), *id);
         if (!inst) {
           return {404, "application/json", "{\"error\":\"no such asset\"}\n"};
         }

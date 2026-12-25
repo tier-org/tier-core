@@ -162,7 +162,7 @@ void ShardService::handle(Clock::time_point now, const PeerId& from,
       return;
     }
     case Kind::kSubmit:
-      // A client-submitted registry request (multisig or instrument). The
+      // A client-submitted registry request (multisig or asset). The
       // module validates it inside apply(); an invalid one is a clean reject.
       shard_->submit(now, payload);
       return;

@@ -15,7 +15,7 @@
 #include "tier/core/witness.hpp"
 #include "tier/core/address.hpp"
 #include "tier/ledger/coin_store.hpp"
-#include "tier/modules/instruments/instruments.hpp"
+#include "tier/modules/assets/assets.hpp"
 #include "tier/net/witness_prober.hpp"
 #include "unspent_coins.hpp"
 
@@ -527,11 +527,11 @@ inline std::string render_unspent_page(const WitnessInfo& info, std::uint64_t no
   return out;
 }
 
-// ---- Instruments (GET /assets/<id>) ----
+// ---- Assets (GET /assets/<id>) ----
 //
-// One instrument as this node's registry shard replica has it
+// One asset as this node's registry shard replica has it
 // (docs-internal/stateful-modules-shards-design.md 7.1), by id. There is no
-// list of all instruments on purpose.
+// list of all assets on purpose.
 //
 //   GET /assets/<asset id>
 //
@@ -592,12 +592,12 @@ inline void append_escaped_utf8(std::string& out, std::string_view s) {
 }
 
 inline void append_authority(std::string& out,
-                             const std::optional<tier::modules::instruments::Authority>& a) {
+                             const std::optional<tier::modules::assets::Authority>& a) {
   if (!a) {
     out += "null";
     return;
   }
-  if (a->kind == tier::modules::instruments::kAuthorityKey) {
+  if (a->kind == tier::modules::assets::kAuthorityKey) {
     out += "{\"kind\":\"key\",\"key\":\"";
     out += hex_id(a->id);
   } else {
@@ -607,13 +607,13 @@ inline void append_authority(std::string& out,
   out += "\"}";
 }
 
-inline void append_instrument(std::string& out,
-                              const tier::modules::instruments::Instrument& i) {
-  namespace ins = tier::modules::instruments;
+inline void append_asset(std::string& out,
+                              const tier::modules::assets::Asset& i) {
+  namespace assets = tier::modules::assets;
   out += "{\"id\":";
   append_uint(out, i.asset_id);
   out += ",\"address\":\"";
-  out += hex_id(ins::instrument_address(i));
+  out += hex_id(assets::asset_address(i));
   out += "\",\"ticker\":";
   append_escaped(out, i.meta.ticker);
   out += ",\"name\":";
@@ -640,9 +640,9 @@ inline void append_instrument(std::string& out,
       first = false;
     }
   };
-  cap(ins::kCapFreezable, "freezable");
-  cap(ins::kCapSeizable, "seizable");
-  cap(ins::kCapPausable, "pausable");
+  cap(assets::kCapFreezable, "freezable");
+  cap(assets::kCapSeizable, "seizable");
+  cap(assets::kCapPausable, "pausable");
   out += "],\"max_supply\":";
   if (i.max_supply) {
     out += '"';
@@ -686,13 +686,13 @@ inline std::optional<std::uint32_t> parse_asset_id(std::string_view tail) {
 }
 
 inline std::string render_asset(const WitnessInfo& info, std::uint64_t now_unix,
-                                const tier::modules::instruments::Instrument& i) {
+                                const tier::modules::assets::Asset& i) {
   using namespace witness_json_detail;  // NOLINT(google-build-using-namespace)
   std::string out;
   out.reserve(760);
   append_head(out, info, now_unix);
   out += ",\"asset\":";
-  append_instrument(out, i);
+  append_asset(out, i);
   out += "}\n";
   return out;
 }

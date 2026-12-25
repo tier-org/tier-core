@@ -39,7 +39,7 @@ export JOBS MEM_MAX
 # The e2e gates: every test/net/e2e*.sh, each also a step of the GitHub e2e
 # job (test/ci/check-e2e-gates.sh fails the run otherwise). Override to run a
 # subset, e.g. E2E_SCRIPTS=e2e-wallet.sh.
-E2E_SCRIPTS ?= e2e.sh e2e-roles.sh e2e-multi.sh e2e-mesh.sh e2e-agent.sh e2e-payments.sh e2e-clients.sh e2e-wallet.sh e2e-multisig.sh e2e-instruments.sh
+E2E_SCRIPTS ?= e2e.sh e2e-roles.sh e2e-multi.sh e2e-mesh.sh e2e-agent.sh e2e-payments.sh e2e-clients.sh e2e-wallet.sh e2e-multisig.sh e2e-assets.sh
 
 # --init: a real PID 1 in the container, so Ctrl+C stops the gate. Runs as the
 # calling user so build-ci/ and the artifacts stay owned by them.

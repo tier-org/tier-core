@@ -15,12 +15,12 @@
 #include "tier/state/module.hpp"
 
 // The system registry shard (docs-internal/stateful-modules-shards-design.md
-// 7.1): the multisig registry and the instrument registry as one module under
+// 7.1): the multisig registry and the asset registry as one module under
 // one log and one ordering. Its type tag stays the multisig registry's
 // (kRegistryType) and its init config stays the multisig registry's, so a log
-// written before the instrument registry existed replays unchanged. Requests
-// and queries route by their first byte: the instrument registry's ops and
-// queries are 0x41.. (instruments::is_instrument_op / is_instrument_query),
+// written before the asset registry existed replays unchanged. Requests
+// and queries route by their first byte: the asset registry's ops and
+// queries are 0x41.. (assets::is_asset_op / is_asset_query),
 // everything else is the multisig registry's.
 namespace tier::modules::system {
 
@@ -48,7 +48,7 @@ class SystemModule final : public tier::state::Module {
                                                 ByteSpan query);
 
 // The transfer authority of the system shard: multisig spends
-// (multisig::verify_spend) and the asset rules of the instrument registry
+// (multisig::verify_spend) and the asset rules of the asset registry
 // (mints, seizures, freezes, pauses). Reads the state each call, so it tracks
 // the shard as it advances.
 class SystemAuthority final : public tier::ledger::ModuleAuthority {

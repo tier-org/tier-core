@@ -136,7 +136,7 @@ jobs:
           - e2e-clients.sh
           - e2e-wallet.sh
           - e2e-multisig.sh
-          - e2e-instruments.sh
+          - e2e-assets.sh
     name: e2e (${{ matrix.script }})
     steps:
       - uses: actions/checkout@v5

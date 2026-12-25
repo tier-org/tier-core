@@ -17,7 +17,7 @@
 #include "tier/state/kv.hpp"
 #include "tier/state/module.hpp"
 
-// The instrument registry (docs-internal/stateful-modules-shards-design.md 7,
+// The asset registry (docs-internal/stateful-modules-shards-design.md 7,
 // 7.1): every asset of the network - TIER and any token anyone creates - as one
 // record of the same shape. It lives in the system registry shard next to the
 // multisig registry (libs/modules/system folds both), with its own ops
@@ -32,7 +32,7 @@
 // The ledger side: a mint issues value through a one-time registry marker
 // (issued), freezes and pauses refuse votes (check_assets), and a freeze
 // authority may seize a frozen coin of a SEIZABLE asset (verify_spend).
-namespace tier::modules::instruments {
+namespace tier::modules::assets {
 
 using tier::codec::Byte;
 using tier::codec::ByteSpan;
@@ -70,7 +70,7 @@ inline constexpr std::uint8_t kCapsKnown =
 
 // The registry's id: mint markers are its markers, a seizure carries its
 // ModuleAuth.
-[[nodiscard]] const Digest256& instruments_id();
+[[nodiscard]] const Digest256& assets_id();
 // The burn address (owner kind module): coins sent here can never be spent.
 [[nodiscard]] const Digest256& burn_address();
 [[nodiscard]] Owner burn_owner();
@@ -97,7 +97,7 @@ struct Metadata {
   bool operator==(const Metadata&) const = default;
 };
 
-struct Instrument {
+struct Asset {
   // never change
   std::uint32_t asset_id = 0;
   Ed25519PublicKey creator{};
@@ -114,22 +114,22 @@ struct Instrument {
   std::uint64_t minted = 0;
   bool paused = false;
   std::uint64_t nonce = 0;  // +1 on every authority op
-  bool operator==(const Instrument&) const = default;
+  bool operator==(const Asset&) const = default;
 };
 
-// asset_id (4 bytes BE) || tagged_hash("tier-instrument-v1", asset_id ||
+// asset_id (4 bytes BE) || tagged_hash("tier-asset-v1", asset_id ||
 // creator || seed)[0:28]: the id reads from the address with no lookup.
-[[nodiscard]] Digest256 instrument_address(std::uint32_t asset_id,
+[[nodiscard]] Digest256 asset_address(std::uint32_t asset_id,
                                            const Ed25519PublicKey& creator,
                                            const Digest256& seed);
-[[nodiscard]] Digest256 instrument_address(const Instrument& i);
+[[nodiscard]] Digest256 asset_address(const Asset& i);
 
 // TIER's record (built in, never stored).
-[[nodiscard]] const Instrument& tier_instrument();
+[[nodiscard]] const Asset& tier_asset();
 
-// An instrument by id (TIER included), or nullopt. The read functions below
+// An asset by id (TIER included), or nullopt. The read functions below
 // throw tier::codec::CodecError on a corrupt stored record.
-[[nodiscard]] std::optional<Instrument> read_instrument(const tier::state::StateView& s,
+[[nodiscard]] std::optional<Asset> read_asset(const tier::state::StateView& s,
                                                         std::uint32_t asset_id);
 // Is `owner` frozen for `asset_id`?
 [[nodiscard]] bool is_frozen(const tier::state::StateView& s, std::uint32_t asset_id,
@@ -155,7 +155,7 @@ inline constexpr std::uint8_t kOpThaw = 0x46;
 inline constexpr std::uint8_t kOpPause = 0x47;
 inline constexpr std::uint8_t kOpUnpause = 0x48;
 // Is `op` one of the registry's (the system shard routes by it)?
-[[nodiscard]] constexpr bool is_instrument_op(std::uint8_t op) {
+[[nodiscard]] constexpr bool is_asset_op(std::uint8_t op) {
   return op >= kOpCreate && op <= kOpUnpause;
 }
 
@@ -167,7 +167,7 @@ inline constexpr std::uint8_t kWhichUpdate = 3;
 // What Create carries; the shard assigns asset_id.
 struct CreateParams {
   Ed25519PublicKey creator{};
-  Digest256 seed{};  // the creator's pick; one instrument per (creator, seed)
+  Digest256 seed{};  // the creator's pick; one asset per (creator, seed)
   std::uint8_t decimals = 0;
   std::uint8_t caps = 0;
   std::optional<std::uint64_t> max_supply;
@@ -236,16 +236,16 @@ struct OpView {
 
 // ---- Queries ------------------------------------------------------------
 
-// By id or (creator, seed) only: the network gives no list of instruments.
-inline constexpr std::uint8_t kQueryInstrument = 0x41;  // [asset:4] -> [found][view]
+// By id or (creator, seed) only: the network gives no list of assets.
+inline constexpr std::uint8_t kQueryAsset = 0x41;  // [asset:4] -> [found][view]
 inline constexpr std::uint8_t kQueryLookup = 0x42;      // [creator:32][seed:32] -> [found][asset:4]
 inline constexpr std::uint8_t kQueryFrozen = 0x43;      // [asset:4][owner:33] -> [frozen]
 inline constexpr std::uint8_t kQueryMint = 0x44;        // [marker:32] -> [found][record]
-[[nodiscard]] constexpr bool is_instrument_query(std::uint8_t kind) {
-  return kind >= kQueryInstrument && kind <= kQueryMint;
+[[nodiscard]] constexpr bool is_asset_query(std::uint8_t kind) {
+  return kind >= kQueryAsset && kind <= kQueryMint;
 }
 
-[[nodiscard]] Bytes query_instrument(std::uint32_t asset_id);
+[[nodiscard]] Bytes query_asset(std::uint32_t asset_id);
 [[nodiscard]] Bytes query_lookup(const Ed25519PublicKey& creator, const Digest256& seed);
 [[nodiscard]] Bytes query_frozen(std::uint32_t asset_id, const Owner& owner);
 [[nodiscard]] Bytes query_mint(const Digest256& marker);
@@ -254,9 +254,9 @@ inline constexpr std::uint8_t kQueryMint = 0x44;        // [marker:32] -> [found
                                                 ByteSpan query);
 
 // Answers. Outer nullopt: malformed; inner nullopt: not found.
-[[nodiscard]] Bytes encode_instrument(const Instrument& i);
-[[nodiscard]] std::optional<Instrument> decode_instrument(ByteSpan b);
-[[nodiscard]] std::optional<std::optional<Instrument>> decode_instrument_answer(ByteSpan b);
+[[nodiscard]] Bytes encode_asset(const Asset& i);
+[[nodiscard]] std::optional<Asset> decode_asset(ByteSpan b);
+[[nodiscard]] std::optional<std::optional<Asset>> decode_asset_answer(ByteSpan b);
 [[nodiscard]] std::optional<std::optional<std::uint32_t>> decode_lookup_answer(ByteSpan b);
 [[nodiscard]] std::optional<bool> decode_frozen_answer(ByteSpan b);
 [[nodiscard]] std::optional<std::optional<MintRecord>> decode_mint_answer(ByteSpan b);
@@ -278,7 +278,7 @@ inline constexpr std::uint8_t kSpendSeize = 2;  // seize frozen coins of one ass
 [[nodiscard]] Bytes encode_seize_auth(std::uint32_t asset_id, const Authority& authority,
                                       const AuthProof& proof);
 
-// Does the registry authorize `body` (ModuleAuth for instruments_id())?
+// Does the registry authorize `body` (ModuleAuth for assets_id())?
 //  - mint: the only input is a registry marker with a recorded mint, the
 //    outputs are exactly the mint's, fee 0;
 //  - seize: no registry marker is spent, the asset is SEIZABLE and its
@@ -299,4 +299,4 @@ inline constexpr std::uint8_t kSpendSeize = 2;  // seize frozen coins of one ass
                                        const tier::ledger::Transfer& transfer,
                                        const std::vector<tier::ledger::SpentInput>& inputs);
 
-}  // namespace tier::modules::instruments
+}  // namespace tier::modules::assets

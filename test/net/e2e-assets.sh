@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Instruments gate: a token's full life through the live committee with the
-# `tier` client, as on mainnet. The instrument lives in the registry shard;
+# Assets gate: a token's full life through the live committee with the
+# `tier` client, as on mainnet. The asset lives in the registry shard;
 # its coins move by ordinary transfers the validators check against it.
 #
-#   1. an issuer creates an instrument (freezable, seizable, pausable, capped);
+#   1. an issuer creates an asset (freezable, seizable, pausable, capped);
 #      `show` reads it back from the registry.
 #   2. the first mint to bob: recorded in the registry, delivered by a transfer.
 #   3. bob pays part of it on (--asset; a fee is refused: fees are TIER).
@@ -21,7 +21,7 @@
 #      proposed by one signer and applied by another's approval.
 #  12. the update authority renounced (only with --yes): no update after it.
 #
-# Topology (docker-compose.instruments.yml): four validators (validator roles
+# Topology (docker-compose.assets.yml): four validators (validator roles
 # plus keeper) and one client node, bob. Keys and genesis are the playground's
 # committed test fixtures (playground/keys, playground/genesis).
 #
@@ -42,12 +42,12 @@ step() { step_n=$((step_n + 1)); echo "== $step_n/$step_total. $* =="; }
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$here"
 
-project="tier-instruments-e2e"
-compose_file="docker-compose.instruments.yml"
+project="tier-assets-e2e"
+compose_file="docker-compose.assets.yml"
 ready_timeout="${READY_TIMEOUT:-60}"
 settle_seconds="${SETTLE_SECONDS:-10}"
 delivery_timeout="${DELIVERY_TIMEOUT:-90}"
-work="$here/.work-instruments"
+work="$here/.work-assets"
 pass="e2e-pass"
 signers="val1 val2 val3 val4"
 ms=foundation
@@ -154,7 +154,7 @@ connected_count() {  # $1 = service -> its connected peer count
     | sed -n 's/.*connected=\([0-9]*\).*/\1/p' | head -n1
 }
 
-# Spendable amount of the instrument of a wallet identity (0 if none).
+# Spendable amount of the asset of a wallet identity (0 if none).
 held() {  # $1 = service, $2 = label
   local v
   v="$(t "$1" wallet balance "$2" 2>/dev/null \
@@ -173,7 +173,7 @@ receive_until() {  # $1 svc, $2 label, $3 want
   done
 }
 
-# A spendable coin of the instrument bob holds with this amount.
+# A spendable coin of the asset bob holds with this amount.
 bob_coin() {  # $1 = amount
   t bob wallet list bob 2>/dev/null \
     | awk -v a="asset=$asset" -v m="amount=$1" '$2 == a && $3 == m && /spendable/ {print $1; exit}'
@@ -223,17 +223,17 @@ sleep "$settle_seconds"
 echo
 step "create and show"
 asset=""
-if run t val1 wallet instrument create issuer USDX --decimals 6 --name "X Dollar" \
+if run t val1 wallet asset create issuer USDX --decimals 6 --name "X Dollar" \
      --uri https://example.org/usdx.json --max-supply "$cap" --freezable --seizable --pausable; then
-  asset="$(sed -n 's/^instrument USDX created: asset \([0-9]*\)$/\1/p' <<<"$out")"
+  asset="$(sed -n 's/^asset USDX created: asset \([0-9]*\)$/\1/p' <<<"$out")"
 fi
 if [ -n "$asset" ] && [ "$asset" -ge 1 ]; then
   ok "the issuer created USDX: asset $asset"
 else
-  bad "the instrument was not created"
-  echo "FAIL: cannot go on without the instrument"; exit 1
+  bad "the asset was not created"
+  echo "FAIL: cannot go on without the asset"; exit 1
 fi
-run t bob wallet instrument show "$asset" || true
+run t bob wallet asset show "$asset" || true
 if has "^asset $asset: USDX$" && has "^  name: X Dollar$" && has "^  decimals: 6 " \
    && has "^  capabilities: freezable, seizable, pausable$" && has "^  max supply: $cap$" \
    && has "^  minted: 0$" && has "^  mint authority: $issuer_addr$" \
@@ -245,7 +245,7 @@ fi
 
 echo
 step "the first mint: 1000 to bob"
-if run t val1 wallet instrument mint issuer "$asset" "$bob_addr" 1000 \
+if run t val1 wallet asset mint issuer "$asset" "$bob_addr" 1000 \
    && has "^asset $asset: mint of 1000 recorded" && has "^committed tx"; then
   ok "the mint was recorded and delivered"
 else
@@ -260,16 +260,16 @@ fi
 echo
 step "bob pays 100 of it to the issuer"
 if run t bob wallet pay bob "$issuer_addr" 1 --asset "$asset" --fee 1; then
-  bad "a payment of the instrument with a TIER fee was accepted"
+  bad "a payment of the asset with a TIER fee was accepted"
 elif has "fee 0"; then
-  ok "a fee on an instrument payment is refused"
+  ok "a fee on an asset payment is refused"
 else
   bad "the fee refusal did not say why"
 fi
 if run t bob wallet pay bob "$issuer_addr" 100 --asset "$asset" && has "^committed tx"; then
   ok "bob paid 100"
 else
-  bad "bob's payment of the instrument failed"
+  bad "bob's payment of the asset failed"
 fi
 if receive_until val1 issuer 100 && [ "$(held bob bob)" = 900 ]; then
   ok "the issuer holds 100, bob 900"
@@ -281,7 +281,7 @@ echo
 step "an additional mint from a list; over the cap refused"
 printf '%s,500\n%s,7\n' "$bob_addr" "$issuer_addr" >"$work/mint.csv"
 compose cp "$work/mint.csv" val1:/tmp/mint.csv
-if run t val1 wallet instrument mint issuer "$asset" --csv /tmp/mint.csv \
+if run t val1 wallet asset mint issuer "$asset" --csv /tmp/mint.csv \
    && has "mint of 507 recorded (minted in all: 1507)"; then
   ok "the additional mint of 507 was recorded"
 else
@@ -292,7 +292,7 @@ if receive_until bob bob 1400 && receive_until val1 issuer 107; then
 else
   bad "the additional mint did not arrive"
 fi
-if run t val1 wallet instrument mint issuer "$asset" "$bob_addr" "$cap"; then
+if run t val1 wallet asset mint issuer "$asset" "$bob_addr" "$cap"; then
   bad "a mint over the cap was accepted"
 elif has "over the max supply"; then
   ok "a mint over the cap is refused"
@@ -302,7 +302,7 @@ fi
 
 echo
 step "freeze and thaw bob"
-if run t val1 wallet instrument freeze issuer "$asset" "$bob_addr" && has " frozen$"; then
+if run t val1 wallet asset freeze issuer "$asset" "$bob_addr" && has " frozen$"; then
   ok "bob is frozen"
 else
   bad "freeze failed"
@@ -312,7 +312,7 @@ if run t bob wallet pay bob "$issuer_addr" 10 --asset "$asset"; then
 else
   ok "a frozen owner's payment is refused (held as unconfirmed)"
 fi
-if run t val1 wallet instrument thaw issuer "$asset" "$bob_addr" && has " thawed$"; then
+if run t val1 wallet asset thaw issuer "$asset" "$bob_addr" && has " thawed$"; then
   ok "bob is thawed"
 else
   bad "thaw failed"
@@ -326,24 +326,24 @@ fi
 
 echo
 step "pause and unpause"
-if run t val2 wallet instrument pause signer "$asset"; then
-  bad "someone else paused the instrument"
+if run t val2 wallet asset pause signer "$asset"; then
+  bad "someone else paused the asset"
 elif has "not the freeze authority"; then
   ok "only the freeze authority may pause"
 else
   bad "the pause refusal did not say why"
 fi
-if run t val1 wallet instrument pause issuer "$asset" && has "^asset $asset: paused$"; then
+if run t val1 wallet asset pause issuer "$asset" && has "^asset $asset: paused$"; then
   ok "paused"
 else
   bad "pause failed"
 fi
 if run t bob wallet pay bob "$issuer_addr" 10 --asset "$asset"; then
-  bad "a payment of a paused instrument committed"
+  bad "a payment of a paused asset committed"
 else
-  ok "a payment of a paused instrument is refused (held as unconfirmed)"
+  ok "a payment of a paused asset is refused (held as unconfirmed)"
 fi
-if run t val1 wallet instrument unpause issuer "$asset" && has "^asset $asset: unpaused$"; then
+if run t val1 wallet asset unpause issuer "$asset" && has "^asset $asset: unpaused$"; then
   ok "unpaused"
 else
   bad "unpause failed"
@@ -357,13 +357,13 @@ fi
 
 echo
 step "the metadata changes"
-if run t val1 wallet instrument update issuer "$asset" --name "X Dollar v2" \
+if run t val1 wallet asset update issuer "$asset" --name "X Dollar v2" \
      --uri https://example.org/v2.json && has "^asset $asset: metadata updated$"; then
   ok "the update authority changed the metadata"
 else
   bad "update failed"
 fi
-if run t bob wallet instrument show "$asset" && has "^  name: X Dollar v2$" \
+if run t bob wallet asset show "$asset" && has "^  name: X Dollar v2$" \
    && has "^  uri: https://example.org/v2.json$" && has "^asset $asset: USDX$"; then
   ok "show has the new name and uri, the ticker unchanged"
 else
@@ -372,7 +372,7 @@ fi
 
 echo
 step "bob burns 10"
-if run t bob wallet instrument burn bob "$asset" 10 && has "burned 10 of asset $asset" \
+if run t bob wallet asset burn bob "$asset" 10 && has "burned 10 of asset $asset" \
    && [ "$(held bob bob)" = 1370 ]; then
   ok "bob burned 10: holds 1370"
 else
@@ -381,15 +381,15 @@ fi
 
 echo
 step "the mint authority to the multisig: propose, approve, delivered"
-if run t val1 wallet instrument authority issuer "$asset" mint "$ms" \
+if run t val1 wallet asset authority issuer "$asset" mint "$ms" \
    && has "mint authority is now multisig"; then
   ok "the mint authority is the multisig"
 else
   bad "handing the mint authority to the multisig failed"
 fi
 id=""
-if run t val2 wallet instrument mint signer "$asset" "$bob_addr" 50 \
-   && has "(instrument), with your approval"; then
+if run t val2 wallet asset mint signer "$asset" "$bob_addr" 50 \
+   && has "(asset), with your approval"; then
   id="$(proposal_id)"
   ok "signer 2 proposed the mint ($id)"
 else
@@ -415,7 +415,7 @@ if receive_until bob bob 1420; then
 else
   bad "the multisig's mint did not reach bob"
 fi
-if run t val1 wallet instrument mint issuer "$asset" "$bob_addr" 1; then
+if run t val1 wallet asset mint issuer "$asset" "$bob_addr" 1; then
   bad "the old mint authority still mints"
 elif has "is multisig"; then
   ok "the issuer's own key no longer mints (its mint is a proposal it cannot make)"
@@ -433,7 +433,7 @@ else
   bad "bob could not export his coin of 900 (coin=$coin900)"
 fi
 compose cp "$work/c900.hex" val1:/tmp/c900.hex
-if run t val1 wallet instrument seize issuer "$asset" "$coin900" --to "$issuer_addr" \
+if run t val1 wallet asset seize issuer "$asset" "$coin900" --to "$issuer_addr" \
      --commit /tmp/c900.hex; then
   bad "a coin of an owner not frozen was seized"
 elif has "not frozen"; then
@@ -441,8 +441,8 @@ elif has "not frozen"; then
 else
   bad "the seizure refusal did not say why"
 fi
-run t val1 wallet instrument freeze issuer "$asset" "$bob_addr" >/dev/null || true
-if run t val1 wallet instrument seize issuer "$asset" "$coin900" --to "$issuer_addr" \
+run t val1 wallet asset freeze issuer "$asset" "$bob_addr" >/dev/null || true
+if run t val1 wallet asset seize issuer "$asset" "$coin900" --to "$issuer_addr" \
      --commit /tmp/c900.hex && has "^asset $asset: seized 900 from 1 coin(s)$" \
    && [ "$(held val1 issuer)" = 1027 ]; then
   ok "the issuer seized 900 of frozen bob: holds 1027"
@@ -452,7 +452,7 @@ fi
 
 echo
 step "the freeze authority to the multisig: seize and thaw by proposal"
-if run t val1 wallet instrument authority issuer "$asset" freeze "$ms" \
+if run t val1 wallet asset authority issuer "$asset" freeze "$ms" \
    && has "freeze authority is now multisig"; then
   ok "the freeze authority is the multisig"
 else
@@ -463,7 +463,7 @@ if [ -n "$coin470" ] && t bob wallet coin export bob "$coin470" >"$work/c470.hex
   compose cp "$work/c470.hex" val2:/tmp/c470.hex
 fi
 id=""
-if run t val2 wallet instrument seize signer "$asset" "$coin470" --to "$issuer_addr" \
+if run t val2 wallet asset seize signer "$asset" "$coin470" --to "$issuer_addr" \
      --commit /tmp/c470.hex && has "(seize), with your approval"; then
   id="$(proposal_id)"
   ok "signer 2 proposed the seizure ($id)"
@@ -485,8 +485,8 @@ else
   bad "the multisig's seizure did not reach the issuer"
 fi
 id=""
-if run t val2 wallet instrument thaw signer "$asset" "$bob_addr" \
-   && has "(instrument), with your approval"; then
+if run t val2 wallet asset thaw signer "$asset" "$bob_addr" \
+   && has "(asset), with your approval"; then
   id="$(proposal_id)"
 fi
 if [ -n "$id" ]; then
@@ -502,20 +502,20 @@ fi
 
 echo
 step "the update authority renounced"
-if run t val1 wallet instrument authority issuer "$asset" update none; then
+if run t val1 wallet asset authority issuer "$asset" update none; then
   bad "renouncing without --yes was accepted"
 elif has "is final"; then
   ok "renouncing needs --yes"
 else
   bad "the renounce refusal did not say why"
 fi
-if run t val1 wallet instrument authority issuer "$asset" update none --yes \
+if run t val1 wallet asset authority issuer "$asset" update none --yes \
    && has "update authority is now none (renounced)"; then
   ok "the update authority is renounced"
 else
   bad "renouncing failed"
 fi
-if run t val1 wallet instrument update issuer "$asset" --name "again"; then
+if run t val1 wallet asset update issuer "$asset" --name "again"; then
   bad "the metadata changed after the renounce"
 elif has "no update authority"; then
   ok "no update after the renounce"
@@ -525,8 +525,8 @@ fi
 
 echo
 if [ "$failures" -eq 0 ]; then
-  echo "== instruments gate: all checks passed =="
+  echo "== assets gate: all checks passed =="
   exit 0
 fi
-echo "== instruments gate: $failures check(s) FAILED =="
+echo "== assets gate: $failures check(s) FAILED =="
 exit 1

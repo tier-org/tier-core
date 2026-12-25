@@ -1,19 +1,19 @@
-# Instruments gate (e2e-instruments.sh): the playground's mainnet-shaped
+# Assets gate (e2e-assets.sh): the playground's mainnet-shaped
 # network with nothing kept between runs, as the multisig gate has it. Four
 # validators run the "validator" preset (committee, the system registry shard
-# with the multisig and instrument registries, keepers, communicator) from
-# /etc/tier/tierd.toml, and one plain client node, bob, holds the instrument.
+# with the multisig and asset registries, keepers, communicator) from
+# /etc/tier/tierd.toml, and one plain client node, bob, holds the asset.
 #
 # Keys and genesis are the playground's committed test fixtures
 # (playground/keys, playground/genesis/localnet.json); the genesis 2-of-4
 # multisig of the four signer keys (wallet identity `signer` on val1..val4)
-# becomes an instrument authority. An internal bridge and a private network
+# becomes an asset authority. An internal bridge and a private network
 # name, so the gate cannot reach a real network.
 
-name: tier-instruments-e2e
+name: tier-assets-e2e
 
 networks:
-  insnet:
+  assetnet:
     driver: bridge
     internal: true
     ipam:
@@ -32,39 +32,39 @@ services:
   val1:
     <<: *node
     volumes:
-      - ./.work-instruments/validator.toml:/etc/tier/tierd.toml:ro
+      - ./.work-assets/validator.toml:/etc/tier/tierd.toml:ro
       - ./playground/genesis:/usr/share/tier/genesis:ro
       - ./playground/keys/val1.node.seed:/var/lib/tier/node_key:ro
       - ./playground/keys/val1.signer.seed:/etc/tier/keys/signer.seed:ro
-    networks: { insnet: { ipv4_address: 10.79.7.11 } }
+    networks: { assetnet: { ipv4_address: 10.79.7.11 } }
   val2:
     <<: *node
     volumes:
-      - ./.work-instruments/validator.toml:/etc/tier/tierd.toml:ro
+      - ./.work-assets/validator.toml:/etc/tier/tierd.toml:ro
       - ./playground/genesis:/usr/share/tier/genesis:ro
       - ./playground/keys/val2.node.seed:/var/lib/tier/node_key:ro
       - ./playground/keys/val2.signer.seed:/etc/tier/keys/signer.seed:ro
-    networks: { insnet: { ipv4_address: 10.79.7.12 } }
+    networks: { assetnet: { ipv4_address: 10.79.7.12 } }
   val3:
     <<: *node
     volumes:
-      - ./.work-instruments/validator.toml:/etc/tier/tierd.toml:ro
+      - ./.work-assets/validator.toml:/etc/tier/tierd.toml:ro
       - ./playground/genesis:/usr/share/tier/genesis:ro
       - ./playground/keys/val3.node.seed:/var/lib/tier/node_key:ro
       - ./playground/keys/val3.signer.seed:/etc/tier/keys/signer.seed:ro
-    networks: { insnet: { ipv4_address: 10.79.7.13 } }
+    networks: { assetnet: { ipv4_address: 10.79.7.13 } }
   val4:
     <<: *node
     volumes:
-      - ./.work-instruments/validator.toml:/etc/tier/tierd.toml:ro
+      - ./.work-assets/validator.toml:/etc/tier/tierd.toml:ro
       - ./playground/genesis:/usr/share/tier/genesis:ro
       - ./playground/keys/val4.node.seed:/var/lib/tier/node_key:ro
       - ./playground/keys/val4.signer.seed:/etc/tier/keys/signer.seed:ro
-    networks: { insnet: { ipv4_address: 10.79.7.14 } }
+    networks: { assetnet: { ipv4_address: 10.79.7.14 } }
   bob:
     <<: *node
     volumes:
-      - ./.work-instruments/client.toml:/etc/tier/tierd.toml:ro
+      - ./.work-assets/client.toml:/etc/tier/tierd.toml:ro
       - ./playground/genesis:/usr/share/tier/genesis:ro
       - ./playground/keys/bob.seed:/etc/tier/keys/bob.seed:ro
-    networks: { insnet: { ipv4_address: 10.79.7.32 } }
+    networks: { assetnet: { ipv4_address: 10.79.7.32 } }

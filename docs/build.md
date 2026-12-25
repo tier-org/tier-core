@@ -240,7 +240,7 @@ JOBS=2 MEM_MAX=4G make run-tests
 
 The end-to-end tests in `test/net/` start small Tier networks in Docker
 containers and drive them with `tierctl` (and `tier`, in `e2e-clients.sh`,
-`e2e-multisig.sh` and `e2e-instruments.sh`). Each network runs on its own internal Docker bridge and
+`e2e-multisig.sh` and `e2e-assets.sh`). Each network runs on its own internal Docker bridge and
 subnet with no route to the internet, uses a private network name
 (`localnet`) and replaces the baked-in production seeds with `TIER_SEEDS` or
 the seeds of a mounted config. The tests cannot reach the public Tier network.
@@ -256,7 +256,7 @@ the seeds of a mounted config. The tests cannot reach the public Tier network.
 | `e2e-clients.sh`  | `tier messenger` and `tier wallet` between clients on different nodes: offline and live messages, receipts, payments (genesis, multi-hop, two-input, merge) |
 | `e2e-wallet.sh`   | `tierctl wallet`: delivery, a stale copy's double spend rejected, multi-hop spend, offline recipient and resend |
 | `e2e-multisig.sh` | The genesis 2-of-4 multisig through the live committee, registry shard and keepers: the executor lease, the multisig's coins from keepers, a payout paid by the executor's approval, a deposit kept by keepers, a 1000-payment payout list found with keepers (`--keep`), withdraw, an executor handover, a signer change (same address, old proposals stale, threshold 3), a cancel that takes the slot, the background executor (`multisig run --once`) and a message kept by keepers while the recipient's node is down |
-| `e2e-instruments.sh` | An instrument (token) through the registry shard: create and show, a mint delivered, a payment of it (no TIER fee), an additional mint from a list and the supply cap, freeze and thaw, pause and unpause, a metadata update, a burn, the mint and freeze authorities handed to the genesis multisig (a mint, a seizure and a thaw by proposal and approval), a seizure by key with a coin commit the holder exported, and the update authority renounced |
+| `e2e-assets.sh` | An asset (token) through the registry shard: create and show, a mint delivered, a payment of it (no TIER fee), an additional mint from a list and the supply cap, freeze and thaw, pause and unpause, a metadata update, a burn, the mint and freeze authorities handed to the genesis multisig (a mint, a seizure and a thaw by proposal and approval), a seizure by key with a coin commit the holder exported, and the update authority renounced |
 
 Every script runs in CI and in `make run-e2e` (binaries from
 `build-ci/e2e/`), all at the same time, so the e2e gate takes about as long as
@@ -308,7 +308,7 @@ TIERCTL_BIN=$PWD/build-release/apps/cli/tierctl \
 ```
 
 `e2e-agent.sh` also takes `TIER_AGENT_BIN`; `e2e-clients.sh`,
-`e2e-multisig.sh`, `e2e-instruments.sh` and the playground need `TIER_BIN` (the `tier` client) with
+`e2e-multisig.sh`, `e2e-assets.sh` and the playground need `TIER_BIN` (the `tier` client) with
 them. The binaries must be a static
 Release build (sanitizer builds do not start in the thin runtime image) made
 against glibc 2.35 or older. A host build on a newer distribution links a newer

@@ -134,12 +134,12 @@ add_executable(test_multisig_module test_multisig_module.cpp)
 target_link_libraries(test_multisig_module PRIVATE tier::module_multisig tier::state tier::ledger tier::codec tier::crypto tier::options)
 add_test(NAME multisig_module COMMAND test_multisig_module)
 
-# Instrument registry (libs/modules/instruments) under the system registry
+# Asset registry (libs/modules/assets) under the system registry
 # module, and its asset rules in validate_transfer: mints, freezes, pauses,
 # seizures, the burn address.
-add_executable(test_instruments test_instruments.cpp)
-target_link_libraries(test_instruments PRIVATE tier::module_system tier::module_instruments tier::module_multisig tier::state tier::ledger tier::codec tier::crypto tier::options)
-add_test(NAME instruments COMMAND test_instruments)
+add_executable(test_assets test_assets.cpp)
+target_link_libraries(test_assets PRIVATE tier::module_system tier::module_assets tier::module_multisig tier::state tier::ledger tier::codec tier::crypto tier::options)
+add_test(NAME assets COMMAND test_assets)
 
 # Keepers: records, placement, signed access, frames, the SQLite store.
 add_executable(test_keeper test_keeper.cpp)
@@ -406,7 +406,7 @@ endforeach()
 # transport, the [witness] config table and JSON document (apps/node/src
 # headers) and HTTP framing; then the same over live nodes and a real socket.
 add_executable(test_witness test_witness.cpp)
-target_link_libraries(test_witness PRIVATE tier::net tier::core tier::codec tier::ledger tier::keeper tier::module_instruments tier::state tier::options)
+target_link_libraries(test_witness PRIVATE tier::net tier::core tier::codec tier::ledger tier::keeper tier::module_assets tier::state tier::options)
 target_include_directories(test_witness PRIVATE
   "${CMAKE_SOURCE_DIR}/apps/node/src")
 add_test(NAME witness COMMAND test_witness)

@@ -1,4 +1,4 @@
-#include "tier/modules/instruments/instruments.hpp"
+#include "tier/modules/assets/assets.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -9,7 +9,7 @@
 #include "tier/codec/encoder.hpp"
 #include "tier/codec/hash.hpp"
 
-namespace tier::modules::instruments {
+namespace tier::modules::assets {
 namespace {
 
 namespace ms = tier::modules::multisig;
@@ -23,15 +23,15 @@ constexpr std::size_t kKeyLen = 32;
 constexpr std::size_t kSigLen = tier::crypto::kEd25519SignatureSize;
 constexpr std::size_t kMaxApprovals = ms::kMaxMembers;
 
-constexpr std::string_view kAddressDomain = "tier-instrument-v1";
-constexpr std::string_view kCreateDomain = "tier-instrument-create-v1";
-constexpr std::string_view kOpDomain = "tier-instrument-op-v1";
+constexpr std::string_view kAddressDomain = "tier-asset-v1";
+constexpr std::string_view kCreateDomain = "tier-asset-create-v1";
+constexpr std::string_view kOpDomain = "tier-asset-op-v1";
 constexpr std::string_view kMintDomain = "tier-mint-v1";
 constexpr std::string_view kSeizeDomain = "tier-seize-v1";
 
 // State keys.
 constexpr Byte kKeyNext = 'S';        // 'S' -> the next asset_id (u32)
-constexpr Byte kKeyInstrument = 'I';  // 'I' asset:4 -> record
+constexpr Byte kKeyAsset = 'I';  // 'I' asset:4 -> record
 constexpr Byte kKeyLookup = 'A';      // 'A' creator:32 seed:32 -> asset:4
 constexpr Byte kKeyMint = 'N';        // 'N' marker:32 -> mint record
 constexpr Byte kKeyFrozen = 'F';      // 'F' asset:4 kind:1 id:32 -> [1]
@@ -44,8 +44,8 @@ void put_u32(Bytes& k, std::uint32_t v) {
   }
 }
 
-Bytes instrument_key(std::uint32_t asset_id) {
-  Bytes k{kKeyInstrument};
+Bytes asset_key(std::uint32_t asset_id) {
+  Bytes k{kKeyAsset};
   put_u32(k, asset_id);
   return k;
 }
@@ -163,7 +163,7 @@ Metadata get_meta(Decoder& d) {
   m.uri = get_str_u16(d, kMaxUri);
   m.metadata_hash = d.fixed<kKeyLen>();
   if (!valid_meta(m)) {
-    throw CodecError("instruments: invalid metadata");
+    throw CodecError("assets: invalid metadata");
   }
   return m;
 }
@@ -183,7 +183,7 @@ std::optional<Authority> get_authority(Decoder& d) {
   Authority a;
   a.kind = d.u8();
   if (a.kind != kAuthorityKey && a.kind != kAuthorityMultisig) {
-    throw CodecError("instruments: unknown authority kind");
+    throw CodecError("assets: unknown authority kind");
   }
   a.id = d.fixed<kKeyLen>();
   return a;
@@ -220,7 +220,7 @@ void put_mint_outputs(Encoder& e, const std::vector<Output>& outs) {
 std::vector<Output> get_mint_outputs(Decoder& d, std::uint32_t asset_id) {
   const std::size_t n = d.count_u8(kMaxMintOutputs);
   if (n == 0) {
-    throw CodecError("instruments: empty mint");
+    throw CodecError("assets: empty mint");
   }
   std::vector<Output> outs(n);
   for (auto& o : outs) {
@@ -228,7 +228,7 @@ std::vector<Output> get_mint_outputs(Decoder& d, std::uint32_t asset_id) {
     o.asset_id = asset_id;
     o.amount = d.u64();
     if (o.amount == 0 || !valid_mint_owner(o.owner)) {
-      throw CodecError("instruments: invalid mint output");
+      throw CodecError("assets: invalid mint output");
     }
   }
   return outs;
@@ -274,12 +274,12 @@ CreateParams get_params(Decoder& d) {
 
 // ---- Records ----
 
-bool valid_record(const Instrument& i) {
+bool valid_record(const Asset& i) {
   return i.decimals <= kMaxDecimals && (i.caps & ~kCapsKnown) == 0 &&
          (!i.max_supply || i.minted <= *i.max_supply) && valid_meta(i.meta);
 }
 
-void put_instrument(Encoder& e, const Instrument& i) {
+void put_asset(Encoder& e, const Asset& i) {
   e.u32(i.asset_id);
   e.fixed(i.creator);
   e.fixed(i.seed);
@@ -295,8 +295,8 @@ void put_instrument(Encoder& e, const Instrument& i) {
   e.u64(i.nonce);
 }
 
-Instrument get_instrument(Decoder& d) {
-  Instrument i;
+Asset get_asset(Decoder& d) {
+  Asset i;
   i.asset_id = d.u32();
   i.creator = d.fixed<kKeyLen>();
   i.seed = d.fixed<kKeyLen>();
@@ -311,15 +311,15 @@ Instrument get_instrument(Decoder& d) {
   i.paused = d.boolean();
   i.nonce = d.u64();
   if (!valid_record(i)) {
-    throw CodecError("instruments: invalid record");
+    throw CodecError("assets: invalid record");
   }
   return i;
 }
 
-void put_record(Overlay& o, const Instrument& i) {
+void put_record(Overlay& o, const Asset& i) {
   Encoder e;
-  put_instrument(e, i);
-  o.put(span(instrument_key(i.asset_id)), e.bytes());
+  put_asset(e, i);
+  o.put(span(asset_key(i.asset_id)), e.bytes());
 }
 
 // ---- Authorities ----
@@ -390,7 +390,7 @@ bool op_create(Overlay& o, Decoder& d, ByteSpan request) {
   }
   const Bytes lk = lookup_key(p.creator, p.seed);
   if (o.get(span(lk))) {
-    return false;  // one instrument per (creator, seed)
+    return false;  // one asset per (creator, seed)
   }
   std::uint32_t id = 1;  // 0 is TIER
   const Bytes nk{kKeyNext};
@@ -402,7 +402,7 @@ bool op_create(Overlay& o, Decoder& d, ByteSpan request) {
   if (id == std::numeric_limits<std::uint32_t>::max()) {
     return false;
   }
-  Instrument i;
+  Asset i;
   i.asset_id = id;
   i.creator = p.creator;
   i.seed = p.seed;
@@ -423,12 +423,12 @@ bool op_create(Overlay& o, Decoder& d, ByteSpan request) {
   return true;
 }
 
-// The common head of an authority op: [asset:4][nonce:8]; the instrument when
+// The common head of an authority op: [asset:4][nonce:8]; the asset when
 // it exists, is not TIER and the nonce is its current one.
-std::optional<Instrument> head(const StateView& s, Decoder& d) {
+std::optional<Asset> head(const StateView& s, Decoder& d) {
   const std::uint32_t asset_id = d.u32();
   const std::uint64_t nonce = d.u64();
-  auto inst = read_instrument(s, asset_id);
+  auto inst = read_asset(s, asset_id);
   if (!inst || asset_id == kTierAsset || inst->nonce != nonce) {
     return std::nullopt;
   }
@@ -448,7 +448,7 @@ bool authorized(const StateView& s, Decoder& d, ByteSpan request,
   return signed_by(s, *a, digest, p);
 }
 
-void bump(Overlay& o, Instrument& inst) {
+void bump(Overlay& o, Asset& inst) {
   ++inst.nonce;
   put_record(o, inst);
 }
@@ -573,7 +573,7 @@ bool op_pause(Overlay& o, Decoder& d, ByteSpan request, bool pause) {
 // The asset a seizure in `transfer` names, if it carries one.
 std::optional<std::uint32_t> seize_asset(const tier::ledger::Transfer& transfer) {
   for (const auto& a : transfer.module_auths) {
-    if (a.module_id != instruments_id()) {
+    if (a.module_id != assets_id()) {
       continue;
     }
     try {
@@ -593,7 +593,7 @@ std::optional<std::uint32_t> seize_asset(const tier::ledger::Transfer& transfer)
 
 // ---- Ids ----
 
-const Digest256& instruments_id() {
+const Digest256& assets_id() {
   static const Digest256 id = [] {
     const Digest256 seed{};
     return tier::codec::compute_module_address(kType, ByteSpan(seed.data(), seed.size()));
@@ -614,7 +614,7 @@ Owner burn_owner() { return Owner{tier::codec::kOwnerKindModule, burn_address()}
 
 // ---- Records ----
 
-Digest256 instrument_address(std::uint32_t asset_id, const Ed25519PublicKey& creator,
+Digest256 asset_address(std::uint32_t asset_id, const Ed25519PublicKey& creator,
                              const Digest256& seed) {
   Encoder e;
   e.u32(asset_id);
@@ -629,13 +629,13 @@ Digest256 instrument_address(std::uint32_t asset_id, const Ed25519PublicKey& cre
   return a;
 }
 
-Digest256 instrument_address(const Instrument& i) {
-  return instrument_address(i.asset_id, i.creator, i.seed);
+Digest256 asset_address(const Asset& i) {
+  return asset_address(i.asset_id, i.creator, i.seed);
 }
 
-const Instrument& tier_instrument() {
-  static const Instrument t = [] {
-    Instrument i;
+const Asset& tier_asset() {
+  static const Asset t = [] {
+    Asset i;
     i.asset_id = kTierAsset;
     i.decimals = kTierDecimals;
     i.max_supply = kTierSupply;
@@ -647,16 +647,16 @@ const Instrument& tier_instrument() {
   return t;
 }
 
-std::optional<Instrument> read_instrument(const StateView& s, std::uint32_t asset_id) {
+std::optional<Asset> read_asset(const StateView& s, std::uint32_t asset_id) {
   if (asset_id == kTierAsset) {
-    return tier_instrument();
+    return tier_asset();
   }
-  const auto v = s.get(span(instrument_key(asset_id)));
+  const auto v = s.get(span(asset_key(asset_id)));
   if (!v) {
     return std::nullopt;
   }
   Decoder d(span(*v));
-  Instrument i = get_instrument(d);
+  Asset i = get_asset(d);
   d.expect_end();
   return i;
 }
@@ -776,7 +776,7 @@ std::optional<OpView> decode_op_signed(ByteSpan signed_bytes) {
     Decoder d(signed_bytes);
     OpView v;
     v.op = d.u8();
-    if (!is_instrument_op(v.op) || v.op == kOpCreate) {
+    if (!is_asset_op(v.op) || v.op == kOpCreate) {
       return std::nullopt;
     }
     v.asset_id = d.u32();
@@ -855,9 +855,9 @@ tier::state::ApplyResult apply(const StateView& state, ByteSpan request) {
 
 // ---- Queries ----
 
-Bytes query_instrument(std::uint32_t asset_id) {
+Bytes query_asset(std::uint32_t asset_id) {
   Encoder e;
-  e.u8(kQueryInstrument);
+  e.u8(kQueryAsset);
   e.u32(asset_id);
   return e.take();
 }
@@ -890,13 +890,13 @@ std::optional<Bytes> answer_query(const StateView& s, ByteSpan query) {
     Decoder d(query);
     Encoder e;
     switch (d.u8()) {
-      case kQueryInstrument: {
+      case kQueryAsset: {
         const std::uint32_t id = d.u32();
         d.expect_end();
-        const auto i = read_instrument(s, id);
+        const auto i = read_asset(s, id);
         e.boolean(i.has_value());
         if (i) {
-          put_instrument(e, *i);
+          put_asset(e, *i);
         }
         break;
       }
@@ -938,16 +938,16 @@ std::optional<Bytes> answer_query(const StateView& s, ByteSpan query) {
   }
 }
 
-Bytes encode_instrument(const Instrument& i) {
+Bytes encode_asset(const Asset& i) {
   Encoder e;
-  put_instrument(e, i);
+  put_asset(e, i);
   return e.take();
 }
 
-std::optional<Instrument> decode_instrument(ByteSpan b) {
+std::optional<Asset> decode_asset(ByteSpan b) {
   try {
     Decoder d(b);
-    Instrument i = get_instrument(d);
+    Asset i = get_asset(d);
     d.expect_end();
     return i;
   } catch (const CodecError&) {
@@ -955,16 +955,16 @@ std::optional<Instrument> decode_instrument(ByteSpan b) {
   }
 }
 
-std::optional<std::optional<Instrument>> decode_instrument_answer(ByteSpan b) {
+std::optional<std::optional<Asset>> decode_asset_answer(ByteSpan b) {
   try {
     Decoder d(b);
     if (!d.boolean()) {
       d.expect_end();
-      return std::optional<Instrument>{};
+      return std::optional<Asset>{};
     }
-    Instrument i = get_instrument(d);
+    Asset i = get_asset(d);
     d.expect_end();
-    return std::optional<Instrument>{std::move(i)};
+    return std::optional<Asset>{std::move(i)};
   } catch (const CodecError&) {
     return std::nullopt;
   }
@@ -1017,7 +1017,7 @@ std::optional<std::optional<MintRecord>> decode_mint_answer(ByteSpan b) {
 
 std::optional<tier::ledger::IssuedValue> issued(const StateView& s, const Digest256& module_id,
                                                 const Digest256& marker) {
-  if (module_id != instruments_id()) {
+  if (module_id != assets_id()) {
     return std::nullopt;
   }
   try {
@@ -1064,7 +1064,7 @@ bool verify_spend(const StateView& s, const tier::codec::TransferBody& body,
         return false;
       }
       const auto& in = body.inputs[0];
-      if (in.source != tier::codec::InputSource::marker || in.module_id != instruments_id()) {
+      if (in.source != tier::codec::InputSource::marker || in.module_id != assets_id()) {
         return false;
       }
       const auto r = read_mint(s, in.marker);
@@ -1087,13 +1087,13 @@ bool verify_spend(const StateView& s, const tier::codec::TransferBody& body,
       const bool spends_marker =
           std::any_of(body.inputs.begin(), body.inputs.end(), [](const tier::codec::InputRef& in) {
             return in.source == tier::codec::InputSource::marker &&
-                   in.module_id == instruments_id();
+                   in.module_id == assets_id();
           });
       if (spends_marker) {
         return false;
       }
       const std::uint32_t asset_id = d.u32();
-      const auto inst = read_instrument(s, asset_id);
+      const auto inst = read_asset(s, asset_id);
       if (!inst || (inst->caps & kCapSeizable) == 0 || !inst->freeze_authority) {
         return false;
       }
@@ -1112,7 +1112,7 @@ const char* check_assets(const StateView& s, const tier::ledger::Transfer& trans
   try {
     const auto seizing = seize_asset(transfer);
     for (const auto& in : inputs) {
-      const auto inst = read_instrument(s, in.coin.asset_id);
+      const auto inst = read_asset(s, in.coin.asset_id);
       if (!inst) {
         return "unknown asset";
       }
@@ -1132,7 +1132,7 @@ const char* check_assets(const StateView& s, const tier::ledger::Transfer& trans
       }
     }
     for (const auto& out : transfer.body.outputs) {
-      const auto inst = read_instrument(s, out.asset_id);
+      const auto inst = read_asset(s, out.asset_id);
       if (!inst) {
         return "unknown asset";
       }
@@ -1142,8 +1142,8 @@ const char* check_assets(const StateView& s, const tier::ledger::Transfer& trans
     }
     return nullptr;
   } catch (const CodecError&) {
-    return "bad instrument record";
+    return "bad asset record";
   }
 }
 
-}  // namespace tier::modules::instruments
+}  // namespace tier::modules::assets

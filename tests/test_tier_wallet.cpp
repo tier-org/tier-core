@@ -22,7 +22,7 @@
 #include "tier/ledger/quorum.hpp"
 #include "tier/ledger/spend.hpp"
 #include "tier/keeper/keeper.hpp"
-#include "tier/modules/instruments/instruments.hpp"
+#include "tier/modules/assets/assets.hpp"
 #include "tier/modules/multisig/multisig.hpp"
 #include "tier/state/instance.hpp"
 #include "session.hpp"  // to_hex
@@ -679,11 +679,11 @@ void run_multi_input(const fs::path& dir) {
 }
 
 
-// Instruments: a mint list, the mint delivery transfer, a payment of the
-// asset, the seizure transfer, and the payloads of a multisig's instrument /
+// Assets: a mint list, the mint delivery transfer, a payment of the
+// asset, the seizure transfer, and the payloads of a multisig's asset /
 // seize proposals.
-void run_instruments(const fs::path& dir) {
-  namespace ins = tier::modules::instruments;
+void run_assets(const fs::path& dir) {
+  namespace assets = tier::modules::assets;
   namespace ms = tier::modules::multisig;
   const auto c = make_committee(0x35);
   const auto alice = NodeIdentity::generate();  // the issuer
@@ -697,7 +697,7 @@ void run_instruments(const fs::path& dir) {
                                       alice.public_key(), err);
   auto bw = tier::client::open_wallet((dir / "ins_bob.db").string(), kNetwork, gen,
                                       bob.public_key(), err);
-  check(aw && bw, "instruments: wallets open");
+  check(aw && bw, "assets: wallets open");
   if (!aw || !bw) {
     return;
   }
@@ -731,21 +731,21 @@ void run_instruments(const fs::path& dir) {
         "mint list: 17 recipients refused");
 
   // The mint delivery: the registry marker in, the record's outputs out.
-  ins::MintRecord rec;
+  assets::MintRecord rec;
   rec.asset_id = 7;
   rec.outputs = {tier::codec::Output{bob_owner, 7, 100}, tier::codec::Output{alice_owner, 7, 5}};
   const auto mt = tier::client::mint_transfer(gen, 3, rec);
   check(mt.body.inputs.size() == 1 &&
             mt.body.inputs[0].source == tier::codec::InputSource::marker &&
-            mt.body.inputs[0].module_id == ins::instruments_id() &&
-            mt.body.inputs[0].marker == ins::mint_marker(7, 3) &&
+            mt.body.inputs[0].module_id == assets::assets_id() &&
+            mt.body.inputs[0].marker == assets::mint_marker(7, 3) &&
             mt.body.inputs[0].coin_id ==
-                tier::codec::compute_marker_coin_id(ins::instruments_id(), ins::mint_marker(7, 3)),
+                tier::codec::compute_marker_coin_id(assets::assets_id(), assets::mint_marker(7, 3)),
         "mint transfer: spends the mint marker");
   check(mt.body.outputs.size() == 2 && mt.body.outputs[0].amount == 100 && mt.body.fee == 0 &&
             mt.witnesses.size() == 1 && mt.module_auths.size() == 1 &&
-            mt.module_auths[0].module_id == ins::instruments_id() &&
-            mt.module_auths[0].auth == ins::encode_mint_auth(),
+            mt.module_auths[0].module_id == assets::assets_id() &&
+            mt.module_auths[0].auth == assets::encode_mint_auth(),
         "mint transfer: the record's outputs, fee 0, the mint authorization");
   const auto parcel = certify(c, mt);
   (void)tier::client::ingest_parcel(*bw, parcel);
@@ -815,53 +815,53 @@ void run_instruments(const fs::path& dir) {
   check(back && back->asset_id == 7 &&
             tier::ledger::transfer_hash(back->transfer) == tier::ledger::transfer_hash(*st),
         "seize payload: round trip");
-  check(tier::client::instrument_proposal_inner(ms::kKindSeize, sp) ==
-            ins::seize_digest(7, tier::ledger::transfer_hash(*st)),
+  check(tier::client::asset_proposal_inner(ms::kKindSeize, sp) ==
+            assets::seize_digest(7, tier::ledger::transfer_hash(*st)),
         "seize payload: approvals are for seize_digest(asset, tx_hash)");
   auto authorized = *st;
-  tier::client::add_seize_auth(authorized, 7, ins::Authority{ins::kAuthorityKey, alice.public_key()},
-                               ins::AuthProof{});
+  tier::client::add_seize_auth(authorized, 7, assets::Authority{assets::kAuthorityKey, alice.public_key()},
+                               assets::AuthProof{});
   check(authorized.module_auths.size() == 1 &&
-            authorized.module_auths[0].module_id == ins::instruments_id(),
+            authorized.module_auths[0].module_id == assets::assets_id(),
         "seizure: the registry's authorization attached");
   const auto with_auth = tier::client::encode_seize_payload(7, authorized);
   check(!tier::client::decode_seize_payload(
             tier::crypto::ByteSpan(with_auth.data(), with_auth.size())),
         "seize payload: one already authorized refused");
-  const auto op = ins::pause_signed(ins::kOpPause, 7, 2);
-  check(tier::client::instrument_proposal_inner(ms::kKindInstrument, op) ==
-            ins::op_digest(tier::crypto::ByteSpan(op.data(), op.size())),
-        "instrument payload: approvals are for op_digest(op)");
-  check(!tier::client::instrument_proposal_inner(ms::kKindInstrument, {0x41, 1, 2}),
-        "instrument payload: not an authority op");
-  check(!tier::client::instrument_proposal_inner(ms::kKindPay, op), "payload: wrong kind");
+  const auto op = assets::pause_signed(assets::kOpPause, 7, 2);
+  check(tier::client::asset_proposal_inner(ms::kKindAsset, op) ==
+            assets::op_digest(tier::crypto::ByteSpan(op.data(), op.size())),
+        "asset payload: approvals are for op_digest(op)");
+  check(!tier::client::asset_proposal_inner(ms::kKindAsset, {0x41, 1, 2}),
+        "asset payload: not an authority op");
+  check(!tier::client::asset_proposal_inner(ms::kKindPay, op), "payload: wrong kind");
 
-  // A wallet keeps an instrument proposal only when its inner digest is its
+  // A wallet keeps an asset proposal only when its inner digest is its
   // payload's.
   ms::Proposal p;
-  p.kind = ms::kKindInstrument;
+  p.kind = ms::kKindAsset;
   p.mda.fill(0x5A);
   p.epoch = 1;
   p.creator = alice.public_key();
   p.payload = op;
-  p.inner = ins::op_digest(tier::crypto::ByteSpan(op.data(), op.size()));
+  p.inner = assets::op_digest(tier::crypto::ByteSpan(op.data(), op.size()));
   p.sig = sign_ms(alice, ms::proposal_digest(p));
   const auto good = ms::encode_proposal(p);
   const auto decoded = ms::decode_proposal(tier::crypto::ByteSpan(good.data(), good.size()));
   check(decoded && decoded->payload == op && decoded->inner == p.inner &&
             ms::proposal_subject(*decoded) == ms::approve_digest(p.mda, 1, p.inner),
-        "instrument proposal: round trip, subject over inner");
-  check(tier::client::store_coordination(*aw, good), "instrument proposal: kept");
+        "asset proposal: round trip, subject over inner");
+  check(tier::client::store_coordination(*aw, good), "asset proposal: kept");
   ms::Proposal forged = p;
-  forged.inner = ins::op_digest(tier::crypto::ByteSpan(sp.data(), sp.size()));
+  forged.inner = assets::op_digest(tier::crypto::ByteSpan(sp.data(), sp.size()));
   forged.sig = sign_ms(alice, ms::proposal_digest(forged));
   check(!tier::client::store_coordination(*aw, ms::encode_proposal(forged)),
-        "instrument proposal: inner not the payload's refused");
+        "asset proposal: inner not the payload's refused");
   ms::Proposal swapped = p;
-  swapped.payload = ins::pause_signed(ins::kOpUnpause, 7, 2);
+  swapped.payload = assets::pause_signed(assets::kOpUnpause, 7, 2);
   const auto swapped_bytes = ms::encode_proposal(swapped);  // the old signature
   check(!ms::decode_proposal(tier::crypto::ByteSpan(swapped_bytes.data(), swapped_bytes.size())),
-        "instrument proposal: the creator signs the payload");
+        "asset proposal: the creator signs the payload");
 }
 
 int main() {
@@ -872,7 +872,7 @@ int main() {
   const std::vector<std::pair<const char*, void (*)(const fs::path&)>> parts = {
       {"payments", run},         {"multisig", run_multisig},
       {"pending", run_pending},  {"multi-input", run_multi_input},
-      {"instruments", run_instruments}};
+      {"assets", run_assets}};
   for (std::size_t i = 0; i < parts.size(); ++i) {
     const int before = g_failures;
     parts[i].second(dir);

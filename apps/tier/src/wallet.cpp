@@ -25,7 +25,7 @@
 #include "tier/ledger/genesis_json.hpp"
 #include "tier/ledger/payment_client.hpp"
 #include "tier/ledger/quorum.hpp"
-#include "tier/modules/instruments/instruments.hpp"
+#include "tier/modules/assets/assets.hpp"
 #include "tier/modules/multisig/multisig.hpp"
 
 namespace tier::client {
@@ -975,10 +975,10 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
       if (!p) {
         return false;
       }
-      // A instrument / seize proposal's approvals are for `inner`: keep it only when
+      // An asset / seize proposal's approvals are for `inner`: keep it only when
       // that is its payload's digest (what the members are shown).
-      if ((p->kind == ms::kKindInstrument || p->kind == ms::kKindSeize) &&
-          instrument_proposal_inner(p->kind, p->payload) != p->inner) {
+      if ((p->kind == ms::kKindAsset || p->kind == ms::kKindSeize) &&
+          asset_proposal_inner(p->kind, p->payload) != p->inner) {
         return false;
       }
       item.mda = hex_of(p->mda);
@@ -1109,9 +1109,9 @@ std::optional<FullProposal> load_proposal(const tier::cli::WalletStore& store,
   }
 }
 
-// ---- Instruments (tokens) ----
+// ---- Assets (tokens) ----
 
-namespace ins = tier::modules::instruments;
+namespace assets = tier::modules::assets;
 
 std::optional<std::vector<ms::Payment>> parse_mint_list(const std::string& text,
                                                         std::uint32_t asset_id,
@@ -1120,8 +1120,8 @@ std::optional<std::vector<ms::Payment>> parse_mint_list(const std::string& text,
   if (!list) {
     return std::nullopt;
   }
-  if (list->size() > ins::kMaxMintOutputs) {
-    err = "a mint takes at most " + std::to_string(ins::kMaxMintOutputs) + " recipients, not " +
+  if (list->size() > assets::kMaxMintOutputs) {
+    err = "a mint takes at most " + std::to_string(assets::kMaxMintOutputs) + " recipients, not " +
           std::to_string(list->size());
     return std::nullopt;
   }
@@ -1136,20 +1136,20 @@ std::optional<std::vector<ms::Payment>> parse_mint_list(const std::string& text,
 }
 
 tier::ledger::Transfer mint_transfer(const tier::ledger::GenesisFile& genesis,
-                                     std::uint64_t nonce, const ins::MintRecord& r) {
+                                     std::uint64_t nonce, const assets::MintRecord& r) {
   tier::ledger::Transfer t;
   t.body.network_id = genesis.committee.network_id;
   t.body.committee_hash = tier::codec::committee_version_hash(genesis.committee);
   tier::codec::InputRef marker;
   marker.source = tier::codec::InputSource::marker;
-  marker.module_id = ins::instruments_id();
-  marker.marker = ins::mint_marker(r.asset_id, nonce);
+  marker.module_id = assets::assets_id();
+  marker.marker = assets::mint_marker(r.asset_id, nonce);
   marker.coin_id = tier::codec::compute_marker_coin_id(marker.module_id, marker.marker);
   t.body.inputs.push_back(marker);
   t.body.outputs = r.outputs;
   t.body.fee = 0;
   t.witnesses.assign(t.body.inputs.size(), tier::ledger::Signature{});
-  t.module_auths.push_back(tier::ledger::ModuleAuth{ins::instruments_id(), ins::encode_mint_auth()});
+  t.module_auths.push_back(tier::ledger::ModuleAuth{assets::assets_id(), assets::encode_mint_auth()});
   return t;
 }
 
@@ -1237,9 +1237,9 @@ std::optional<tier::ledger::Transfer> seize_transfer(
 }
 
 void add_seize_auth(tier::ledger::Transfer& t, std::uint32_t asset_id,
-                    const ins::Authority& authority, const ins::AuthProof& proof) {
+                    const assets::Authority& authority, const assets::AuthProof& proof) {
   t.module_auths.push_back(tier::ledger::ModuleAuth{
-      ins::instruments_id(), ins::encode_seize_auth(asset_id, authority, proof)});
+      assets::assets_id(), assets::encode_seize_auth(asset_id, authority, proof)});
 }
 
 std::vector<std::uint8_t> encode_seize_payload(std::uint32_t asset_id,
@@ -1266,21 +1266,21 @@ std::optional<SeizePayload> decode_seize_payload(tier::crypto::ByteSpan b) {
   return p;
 }
 
-std::optional<tier::crypto::Digest256> instrument_proposal_inner(
+std::optional<tier::crypto::Digest256> asset_proposal_inner(
     std::uint8_t kind, const std::vector<std::uint8_t>& payload) {
   const tier::crypto::ByteSpan b(payload.data(), payload.size());
-  if (kind == ms::kKindInstrument) {
-    if (!ins::decode_op_signed(b)) {
+  if (kind == ms::kKindAsset) {
+    if (!assets::decode_op_signed(b)) {
       return std::nullopt;
     }
-    return ins::op_digest(b);
+    return assets::op_digest(b);
   }
   if (kind == ms::kKindSeize) {
     const auto p = decode_seize_payload(b);
     if (!p) {
       return std::nullopt;
     }
-    return ins::seize_digest(p->asset_id, tier::ledger::transfer_hash(p->transfer));
+    return assets::seize_digest(p->asset_id, tier::ledger::transfer_hash(p->transfer));
   }
   return std::nullopt;
 }

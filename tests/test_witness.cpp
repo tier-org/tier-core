@@ -694,15 +694,15 @@ void test_unspent() {
 
 // GET /assets/<id>: the id and the asset JSON.
 void test_assets() {
-  namespace ins = tier::modules::instruments;
-  check(tier::node::parse_asset_id("12") == 12U, "assets id: 12");
-  check(!tier::node::parse_asset_id("").has_value(), "assets id: empty refused");
-  check(!tier::node::parse_asset_id("1a").has_value(), "assets id: junk refused");
+  namespace assets = tier::modules::assets;
+  check(tier::node::parse_asset_id("12") == 12U, "asset id: 12");
+  check(!tier::node::parse_asset_id("").has_value(), "asset id: empty refused");
+  check(!tier::node::parse_asset_id("1a").has_value(), "asset id: junk refused");
 
   tier::node::WitnessInfo info;
   info.network = "mainnet";
   info.self = id_of(0x01);
-  const std::string tier_json = tier::node::render_asset(info, 1700000000, ins::tier_instrument());
+  const std::string tier_json = tier::node::render_asset(info, 1700000000, assets::tier_asset());
   check(tier_json.rfind("{\"schema\":1,\"network\":\"mainnet\",\"generated_unix\":1700000000,", 0) == 0,
         "asset json: header");
   check(tier_json.find("\"asset\":{\"id\":0,\"address\":\"0000") != std::string::npos,
@@ -714,15 +714,15 @@ void test_assets() {
                            "\"update_authority\":null,\"nonce\":0}}") != std::string::npos,
         "asset json: TIER fields");
 
-  ins::Instrument i;
+  assets::Asset i;
   i.asset_id = 5;
   i.decimals = 6;
-  i.caps = ins::kCapFreezable | ins::kCapPausable;
+  i.caps = assets::kCapFreezable | assets::kCapPausable;
   i.meta.ticker = "USDX";
   i.meta.name = "Euro \xE2\x82\xAC \"x\"";
   i.meta.metadata_hash.fill(0xAB);
-  i.mint_authority = ins::Authority{ins::kAuthorityKey, id_of(0x02)};
-  i.freeze_authority = ins::Authority{ins::kAuthorityMultisig, id_of(0x03)};
+  i.mint_authority = assets::Authority{assets::kAuthorityKey, id_of(0x02)};
+  i.freeze_authority = assets::Authority{assets::kAuthorityMultisig, id_of(0x03)};
   i.minted = 42;
   i.paused = true;
   i.nonce = 3;

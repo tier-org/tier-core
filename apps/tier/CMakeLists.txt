@@ -12,7 +12,7 @@ add_library(tier::client_core ALIAS tier_client_core)
 target_include_directories(tier_client_core PUBLIC src)
 target_link_libraries(tier_client_core
   PUBLIC tier::gateway tier::keystore tier::msg tier::app tier::ledger
-         tier::codec tier::wallet_store tier::module_multisig tier::module_instruments
+         tier::codec tier::wallet_store tier::module_multisig tier::module_assets
          tier::keeper tier::crypto
          tier::core tier::options)
 

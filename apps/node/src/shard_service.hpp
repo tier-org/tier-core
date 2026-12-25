@@ -33,7 +33,7 @@
 //
 // The registry keeps, per multisig, its signer set and its executor
 // (multisig-v2-design.md section 3); the genesis multisigs are its initial
-// state, the rest register at run time. The same shard keeps the instrument
+// state, the rest register at run time. The same shard keeps the asset
 // registry (stateful-modules-shards-design.md 7.1, system::SystemModule). The
 // committee validators order the requests; the multisig members are distinct
 // from them.

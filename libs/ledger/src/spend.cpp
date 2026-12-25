@@ -171,7 +171,7 @@ ValidateResult validate_transfer(const Transfer& transfer,
         return reject("marker input owner_pub and witness must be zero");
       }
       modules.insert(in.module_id);
-      // A mint marker issues value of its asset (the instrument registry).
+      // A mint marker issues value of its asset (the asset registry).
       if (module_authority != nullptr) {
         if (const auto v = module_authority->issued(in.module_id, in.marker)) {
           if (!add_checked(in_sum[v->asset_id], v->amount)) {
