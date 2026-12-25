@@ -30,8 +30,8 @@ networks:
     enable_ipv6: true
     ipam:
       config:
-        - subnet: 10.79.0.0/24
-        - subnet: fd00:7179::/64
+        - subnet: 10.79.6.0/24
+        - subnet: fd00:717c::/64
 
 services:
   val1:
@@ -47,8 +47,8 @@ services:
       - ./.work-payments:/boot:ro
     networks:
       tiernet:
-        ipv4_address: 10.79.0.11
-        ipv6_address: fd00:7179::11
+        ipv4_address: 10.79.6.11
+        ipv6_address: fd00:717c::11
   val2:
     image: tier-localnet:latest
     container_name: tier-pay-val2
@@ -62,8 +62,8 @@ services:
       - ./.work-payments:/boot:ro
     networks:
       tiernet:
-        ipv4_address: 10.79.0.12
-        ipv6_address: fd00:7179::12
+        ipv4_address: 10.79.6.12
+        ipv6_address: fd00:717c::12
   val3:
     image: tier-localnet:latest
     container_name: tier-pay-val3
@@ -77,8 +77,8 @@ services:
       - ./.work-payments:/boot:ro
     networks:
       tiernet:
-        ipv4_address: 10.79.0.13
-        ipv6_address: fd00:7179::13
+        ipv4_address: 10.79.6.13
+        ipv6_address: fd00:717c::13
   val4:
     image: tier-localnet:latest
     container_name: tier-pay-val4
@@ -92,8 +92,8 @@ services:
       - ./.work-payments:/boot:ro
     networks:
       tiernet:
-        ipv4_address: 10.79.0.14
-        ipv6_address: fd00:7179::14
+        ipv4_address: 10.79.6.14
+        ipv6_address: fd00:717c::14
   payer:
     image: tier-localnet:latest
     container_name: tier-pay-payer
@@ -105,5 +105,5 @@ services:
       - ./.work-payments:/boot:ro
     networks:
       tiernet:
-        ipv4_address: 10.79.0.31
-        ipv6_address: fd00:7179::31
+        ipv4_address: 10.79.6.31
+        ipv6_address: fd00:717c::31

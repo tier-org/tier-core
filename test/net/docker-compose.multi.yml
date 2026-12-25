@@ -16,8 +16,8 @@ networks:
     enable_ipv6: true
     ipam:
       config:
-        - subnet: 10.79.0.0/24
-        - subnet: fd00:7179::/64
+        - subnet: 10.79.5.0/24
+        - subnet: fd00:717b::/64
 
 services:
   comm1:
@@ -25,48 +25,48 @@ services:
     container_name: tier-multi-comm1
     environment:
       TIER_ROLES: communicator
-      TIER_SEEDS: "[fd00:7179::21]:7777 10.79.0.21:7777"
+      TIER_SEEDS: "[fd00:717b::21]:7777 10.79.5.21:7777"
     networks:
       tiernet:
-        ipv4_address: 10.79.0.11
-        ipv6_address: fd00:7179::11
+        ipv4_address: 10.79.5.11
+        ipv6_address: fd00:717b::11
   comm2:
     image: tier-localnet:latest
     container_name: tier-multi-comm2
     environment:
       TIER_ROLES: communicator
-      TIER_SEEDS: "[fd00:7179::11]:7777 10.79.0.11:7777"
+      TIER_SEEDS: "[fd00:717b::11]:7777 10.79.5.11:7777"
     networks:
       tiernet:
-        ipv4_address: 10.79.0.21
-        ipv6_address: fd00:7179::21
+        ipv4_address: 10.79.5.21
+        ipv6_address: fd00:717b::21
   devicea:
     image: tier-localnet:latest
     container_name: tier-multi-devicea
     environment:
       TIER_ROLES: client
-      TIER_SEEDS: "[fd00:7179::11]:7777 10.79.0.11:7777 [fd00:7179::21]:7777 10.79.0.21:7777"
+      TIER_SEEDS: "[fd00:717b::11]:7777 10.79.5.11:7777 [fd00:717b::21]:7777 10.79.5.21:7777"
     networks:
       tiernet:
-        ipv4_address: 10.79.0.31
-        ipv6_address: fd00:7179::31
+        ipv4_address: 10.79.5.31
+        ipv6_address: fd00:717b::31
   deviceb:
     image: tier-localnet:latest
     container_name: tier-multi-deviceb
     environment:
       TIER_ROLES: client
-      TIER_SEEDS: "[fd00:7179::11]:7777 10.79.0.11:7777 [fd00:7179::21]:7777 10.79.0.21:7777"
+      TIER_SEEDS: "[fd00:717b::11]:7777 10.79.5.11:7777 [fd00:717b::21]:7777 10.79.5.21:7777"
     networks:
       tiernet:
-        ipv4_address: 10.79.0.41
-        ipv6_address: fd00:7179::41
+        ipv4_address: 10.79.5.41
+        ipv6_address: fd00:717b::41
   sender:
     image: tier-localnet:latest
     container_name: tier-multi-sender
     environment:
       TIER_ROLES: client
-      TIER_SEEDS: "[fd00:7179::11]:7777 10.79.0.11:7777 [fd00:7179::21]:7777 10.79.0.21:7777"
+      TIER_SEEDS: "[fd00:717b::11]:7777 10.79.5.11:7777 [fd00:717b::21]:7777 10.79.5.21:7777"
     networks:
       tiernet:
-        ipv4_address: 10.79.0.51
-        ipv6_address: fd00:7179::51
+        ipv4_address: 10.79.5.51
+        ipv6_address: fd00:717b::51

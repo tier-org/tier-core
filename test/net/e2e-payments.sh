@@ -92,8 +92,8 @@ cat >"$work/tierd.toml" <<'EOF'
 store = "/var/lib/tier/coins"
 EOF
 
-validators=(--validator 10.79.0.11:7777 --validator 10.79.0.12:7777 \
-            --validator 10.79.0.13:7777 --validator 10.79.0.14:7777)
+validators=(--validator 10.79.6.11:7777 --validator 10.79.6.12:7777 \
+            --validator 10.79.6.13:7777 --validator 10.79.6.14:7777)
 all_vals="val1 val2 val3 val4"
 
 # Cumulative count of "validator active" log lines we expect across all
