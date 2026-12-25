@@ -90,12 +90,13 @@ int main() {
   {
     const auto r = resolve_role_set(nullptr, nullptr,
                                     std::optional<std::string>{"validator"},
-                                    roles_list({"keeper"}));
+                                    roles_list({"witness"}));
     check(r.ok && r.preset == "validator" && r.roles == kValidator,
           "file preset+roles: preset wins");
     check(r.roles_ignored, "file preset+roles: roles_ignored flagged");
-    check(!tier::core::has_role(r.roles, Role::keeper),
-          "file preset+roles: keeper NOT merged in");
+    // witness is not in the validator preset, so it shows whether roles leaked in.
+    check(!tier::core::has_role(r.roles, Role::witness),
+          "file preset+roles: witness NOT merged in");
   }
 
   // Env overrides file: env preset beats a file roles list.
