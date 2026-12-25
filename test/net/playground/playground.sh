@@ -28,7 +28,7 @@ vals="val1 val2 val3 val4"
 nodes="$vals alice bob"
 seeds='["10.81.0.11:7777", "10.81.0.12:7777", "10.81.0.13:7777", "10.81.0.14:7777"]'
 # Passphrase of the identities imported from keys/ (keys/README.md).
-pass=playground
+pass=play
 session=tier-pg
 
 compose() { docker compose -p tier-playground -f "$here/docker-compose.yml" "$@"; }

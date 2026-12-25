@@ -19,8 +19,8 @@ and every address is the same on every run:
 - val1..val4 have the wallet identity `signer` (the multisig members);
 - alice and bob have a wallet and a messenger identity named after them, one
   key, one address;
-- the passphrase of all of them is `playground` (`export
-  TIER_PASSPHRASE=playground` in a pane to stop being asked).
+- the passphrase of all of them is `play` (`export
+  TIER_PASSPHRASE=play` in a pane to stop being asked).
 
 State (coins, history) lives on named volumes and survives `down`/`up`;
 `reset` deletes it and the next `up` starts from genesis again.

@@ -13,6 +13,6 @@ committed (`../genesis/localnet.json`).
   as wallet identity and messenger identity `alice` / `bob` (one key, so one
   address for money and messages).
 
-Imported identities are encrypted with the passphrase `playground`.
+Imported identities are encrypted with the passphrase `play`.
 
 These keys are committed on purpose and MUST NOT be used on any real network.
