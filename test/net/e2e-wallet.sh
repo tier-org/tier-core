@@ -36,6 +36,12 @@
 #   TIERD_BIN/TIERCTL_BIN  reuse prebuilt binaries (passed through to build.sh).
 set -euo pipefail
 
+# step <title>: a numbered step header, "N/total" with the total counted from
+# this script's own `step` lines, so it cannot go stale when steps change.
+step_total="$(grep -c '^step ' "${BASH_SOURCE[0]}")"
+step_n=0
+step() { step_n=$((step_n + 1)); echo "== $step_n/$step_total. $* =="; }
+
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$here"
 
@@ -184,7 +190,7 @@ echo "== letting user enrollments settle (${settle_seconds}s) =="
 sleep "$settle_seconds"
 
 echo
-echo "== 1. payer spends a genesis coin -> bob, delivered over the wire =="
+step "payer spends a genesis coin -> bob, delivered over the wire"
 if compose exec -T payer tierctl wallet pay \
      --key /boot/payer.seed --wallet /tmp/payer.db \
      --from-user "$payer_user" --to "$bob_user" \
@@ -218,7 +224,7 @@ else
 fi
 
 echo
-echo "== 2. bob spends the RECEIVED coin -> carol (multi-hop), delivered =="
+step "bob spends the RECEIVED coin -> carol (multi-hop), delivered"
 if compose exec -T bob tierctl wallet pay \
      --key /boot/bob.seed --wallet /tmp/bob.db \
      --from-user "$bob_user" --to "$carol_user" \
@@ -243,7 +249,7 @@ else
 fi
 
 echo
-echo "== 3. stale copy of bob's wallet re-spends the same received coin (expect REJECT) =="
+step "stale copy of bob's wallet re-spends the same received coin (expect REJECT)"
 # A DIFFERENT transfer of the same coin (another amount, so another tx hash):
 # re-sending the identical hop-2 transfer would only replay the already
 # committed tx, which validators re-vote idempotently - no new coins, and not a
@@ -266,7 +272,7 @@ else
 fi
 
 echo
-echo "== 4. bob pays carol while carol is OFFLINE, then resends when she returns =="
+step "bob pays carol while carol is OFFLINE, then resends when she returns"
 # carol's `wallet receive` is already stopped (step 2). In v0 there is no keeper
 # and no offline queue, so a parcel sent now is dropped on the wire; the sender
 # holds it in its outgoing queue and must resend. bob is the sender (his receive

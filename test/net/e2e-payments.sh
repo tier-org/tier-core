@@ -38,6 +38,12 @@
 #   TIERD_BIN/TIERCTL_BIN  reuse prebuilt binaries (passed through to build.sh).
 set -euo pipefail
 
+# step <title>: a numbered step header, "N/total" with the total counted from
+# this script's own `step` lines, so it cannot go stale when steps change.
+step_total="$(grep -c '^step ' "${BASH_SOURCE[0]}")"
+step_n=0
+step() { step_n=$((step_n + 1)); echo "== $step_n/$step_total. $* =="; }
+
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$here"
 
@@ -139,17 +145,17 @@ ok()   { echo "PASS: $1"; }
 bad()  { echo "FAIL: $1"; failures=$((failures + 1)); }
 
 echo
-echo "== 1. spend coin 0 -> payee1 (expect COMMIT) =="
+step "spend coin 0 -> payee1 (expect COMMIT)"
 if pay 0 "$payee1"; then ok "transfer committed"
 else bad "first spend did not commit"; fi
 
 echo
-echo "== 2. spend the SAME coin 0 -> payee2 (expect REJECT: sequential double-spend) =="
+step "spend the SAME coin 0 -> payee2 (expect REJECT: sequential double-spend)"
 if pay 0 "$payee2"; then bad "sequential double-spend was accepted"
 else ok "sequential double-spend rejected"; fi
 
 echo
-echo "== 3. durability: spend coin 1 -> payee1, restart all validators, re-spend (expect REJECT) =="
+step "durability: spend coin 1 -> payee1, restart all validators, re-spend (expect REJECT)"
 if pay 1 "$payee1"; then ok "coin 1 committed before restart"
 else bad "coin 1 spend did not commit before restart"; fi
 echo "-- restarting every validator --"
@@ -161,7 +167,7 @@ if pay 1 "$payee2"; then bad "spent coin was spendable after restart (store not 
 else ok "spent coin still rejected after restart (store durable)"; fi
 
 echo
-echo "== 4. fault tolerance: stop val4, spend coin 2 -> payee1 with 3/4 reachable (expect COMMIT) =="
+step "fault tolerance: stop val4, spend coin 2 -> payee1 with 3/4 reachable (expect COMMIT)"
 compose stop val4
 sleep 1
 if pay 2 "$payee1"; then ok "quorum of 3 of 4 committed with one validator offline"
@@ -173,7 +179,7 @@ wait_active "$active_want" || exit 1
 sleep 2
 
 echo
-echo "== 5. concurrent conflicting double-spend: race coin 3 -> payee1 vs payee2 (expect <=1 commit) =="
+step "concurrent conflicting double-spend: race coin 3 -> payee1 vs payee2 (expect <=1 commit)"
 r1="$work/race1.out"; r2="$work/race2.out"
 pay 3 "$payee1" >"$r1" 2>&1 & p1=$!
 pay 3 "$payee2" >"$r2" 2>&1 & p2=$!

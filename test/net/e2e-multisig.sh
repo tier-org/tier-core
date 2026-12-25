@@ -34,6 +34,12 @@
 #                    TIER_BIN is required with them, the gate drives `tier`.
 set -euo pipefail
 
+# step <title>: a numbered step header, "N/total" with the total counted from
+# this script's own `step` lines, so it cannot go stale when steps change.
+step_total="$(grep -c '^step ' "${BASH_SOURCE[0]}")"
+step_n=0
+step() { step_n=$((step_n + 1)); echo "== $step_n/$step_total. $* =="; }
+
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$here"
 
@@ -257,7 +263,7 @@ echo "== letting directory enrollments settle (${settle_seconds}s) =="
 sleep "$settle_seconds"
 
 echo
-echo "== 1. executor and coins =="
+step "executor and coins"
 out="$(t val1 wallet multisig executor claim signer "$ms" 2>&1 || true)"
 printf '%s
 ' "$out"
@@ -278,7 +284,7 @@ else
 fi
 
 echo
-echo "== 2. signer 2 proposes $pay1 to bob, the executor approves =="
+step "signer 2 proposes $pay1 to bob, the executor approves"
 if propose val2 "$bob_addr" "$pay1"; then
   ok "signer 2 proposed $proposal"
 else
@@ -314,7 +320,7 @@ fi
 want_bob="$pay1"
 
 echo
-echo "== 3. bob pays $deposit into the multisig =="
+step "bob pays $deposit into the multisig"
 out="$(t bob wallet pay bob "$ms_addr" "$deposit" 2>&1 || true)"
 printf '%s
 ' "$out"
@@ -332,7 +338,7 @@ else
 fi
 
 echo
-echo "== 4. a payout list of $payout_n payments, left with keepers =="
+step "a payout list of $payout_n payments, left with keepers"
 csv="$work/payout.csv"
 : >"$csv"
 for i in $(seq 1 "$payout_n"); do
@@ -370,7 +376,7 @@ else
 fi
 
 echo
-echo "== 5. withdraw =="
+step "withdraw"
 propose val2 "$bob_addr" 1 >/dev/null || true
 wd="$proposal"
 t val2 wallet multisig withdraw signer "$ms" "$wd" >/dev/null 2>&1 || true
@@ -401,7 +407,7 @@ else
 fi
 
 echo
-echo "== 6. executor handover =="
+step "executor handover"
 t val1 wallet multisig executor release signer "$ms" >/dev/null 2>&1 || true
 if t val2 wallet multisig executor claim signer "$ms" 2>&1 | grep -q "is the executor"; then
   ok "signer 1 released, signer 2 claimed"
@@ -432,7 +438,7 @@ else
 fi
 
 echo
-echo "== 7. signer change: threshold 3, same address =="
+step "signer change: threshold 3, same address"
 propose val3 "$bob_addr" 1 >/dev/null || true
 old="$proposal"
 members=()
@@ -480,7 +486,7 @@ want_bob=$((want_bob + 2))
 ms_want=$((ms_want - 2))
 
 echo
-echo "== 8. cancel =="
+step "cancel"
 propose val3 "$bob_addr" 4 >/dev/null || true
 orig="$proposal"
 receive_signers
@@ -510,7 +516,7 @@ else
 fi
 
 echo
-echo "== 9. the background executor =="
+step "the background executor"
 propose val3 "$bob_addr" 5 --keep >/dev/null || true
 bg="$proposal"
 receive_signers
@@ -538,7 +544,7 @@ else
 fi
 
 echo
-echo "== 10. a message while the recipient's node is down =="
+step "a message while the recipient's node is down"
 t bob id import bobm /etc/tier/keys/bob.seed >/dev/null 2>&1 || true
 t val1 id import v1 /etc/tier/keys/signer.seed >/dev/null 2>&1 || true
 t bob msg recv bobm --wait 1 >/dev/null 2>&1 || true

@@ -35,6 +35,12 @@
 #                    TIER_BIN is required with them, the gate drives `tier`.
 set -euo pipefail
 
+# step <title>: a numbered step header, "N/total" with the total counted from
+# this script's own `step` lines, so it cannot go stale when steps change.
+step_total="$(grep -c '^step ' "${BASH_SOURCE[0]}")"
+step_n=0
+step() { step_n=$((step_n + 1)); echo "== $step_n/$step_total. $* =="; }
+
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$here"
 
@@ -212,7 +218,7 @@ echo "== letting directory enrollments settle (${settle_seconds}s) =="
 sleep "$settle_seconds"
 
 echo
-echo "== 1. alice -> bob (bob offline), queued at bob's node =="
+step "alice -> bob (bob offline), queued at bob's node"
 text1="hello-bob-$RANDOM$RANDOM"
 if retry_until "^sent " "$delivery_timeout" alice msg send alice "$bob_pk" "$text1"; then
   ok "alice's node accepted the message for bob"
@@ -233,7 +239,7 @@ else
 fi
 
 echo
-echo "== 2. bob's receipt reaches alice =="
+step "bob's receipt reaches alice"
 if retry_until "receipt from $bob_pk" "$delivery_timeout" alice msg recv alice --wait 3 >/dev/null; then
   ok "alice got bob's delivery receipt"
 else
@@ -241,7 +247,7 @@ else
 fi
 
 echo
-echo "== 3. bob -> carol while carol is online (--follow) =="
+step "bob -> carol while carol is online (--follow)"
 compose exec -d -e TIER_PASSPHRASE="$pass" carol sh -c \
   "tier msg recv carol --follow > /tmp/carol-msg.log 2>&1"
 sleep 2
@@ -268,7 +274,7 @@ fi
 compose exec -T carol pkill -f 'msg recv' >/dev/null 2>&1 || true
 
 echo
-echo "== 4. alice pays bob from a genesis coin =="
+step "alice pays bob from a genesis coin"
 alice_start="$(wallet_balance alice alice)"
 echo "alice balance: $alice_start"
 if [ "$alice_start" -lt "$coin" ]; then
@@ -293,7 +299,7 @@ else
 fi
 
 echo
-echo "== 5. bob pays carol from the coin he received =="
+step "bob pays carol from the coin he received"
 if pay bob bob "$carol_wpk" "$pay2"; then
   ok "bob committed the multi-hop payment"
 else
@@ -313,7 +319,7 @@ else
 fi
 
 echo
-echo "== 6. a two-input payment: bob pays carol from both of his coins =="
+step "a two-input payment: bob pays carol from both of his coins"
 if pay alice alice "$bob_wpk" "$pay3"; then
   ok "alice paid bob again"
 else
@@ -347,7 +353,7 @@ else
 fi
 
 echo
-echo "== 7. carol merges her two coins into one =="
+step "carol merges her two coins into one"
 if [ "$(spendable_coins carol carol)" != 2 ]; then
   bad "carol should hold two coins before the merge (has $(spendable_coins carol carol))"
 fi

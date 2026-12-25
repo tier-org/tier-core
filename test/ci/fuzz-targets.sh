@@ -34,7 +34,11 @@ mkdir -p "$corpus_root" "$logs" "$(dirname "$results")"
 : > "$results"
 
 failed=0
+n_total="$(wc -w <<<"$targets")"
+n=0
 for t in $targets; do
+  n=$((n + 1))
+  printf 'fuzz [%d/%d] %s: running (30s)\n' "$n" "$n_total" "$t"
   corpus="$corpus_root/$t"
   mkdir -p "$corpus"
   args=(-timeout=5 -max_total_time=30 -print_final_stats=1)
@@ -56,7 +60,7 @@ for t in $targets; do
   duration=$((SECONDS - start))
 
   printf '%s %s %ss\n' "$t" "$outcome" "$duration" >> "$results"
-  printf 'fuzz %-16s %s (%ss)\n' "$t" "$outcome" "$duration"
+  printf 'fuzz [%d/%d] %-16s %s (%ss)\n' "$n" "$n_total" "$t" "$outcome" "$duration"
   [ "$outcome" = success ] || failed=1
 done
 

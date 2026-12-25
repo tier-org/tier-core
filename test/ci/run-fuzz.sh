@@ -10,6 +10,10 @@ build=${BUILD_DIR:-/tmp/tier-ci-fuzz}
 version_arg=()
 [ -z "${TIER_VERSION_OVERRIDE:-}" ] || version_arg=(-DTIER_VERSION_OVERRIDE="$TIER_VERSION_OVERRIDE")
 artifacts=${ARTIFACTS:-/artifacts}
+# PHASE=build: configure and build only; PHASE=test: only what runs on the
+# build (make run-tests PARALLEL=1 splits them); unset: both.
+phase=${PHASE:-all}
+case "$phase" in build|test|all) ;; *) echo "PHASE must be build, test or unset" >&2; exit 2 ;; esac
 
 # ASan reserves [0x600000000000, 0x640000002000) with MAP_FIXED. A randomly
 # placed PIE executable can land inside that range; the reservation then maps
@@ -31,7 +35,9 @@ configure() {
 build_all() { cmake --build "$build" -j${JOBS:-} --target fuzz_all; }
 
 mkdir -p "$artifacts/logs"
-if [ "${QUIET:-0}" = 1 ]; then
+if [ "$phase" = test ]; then
+  :  # built by an earlier PHASE=build run
+elif [ "${QUIET:-0}" = 1 ]; then
   if ! { configure && build_all; } > "$artifacts/logs/fuzz-build.log" 2>&1; then
     echo "fuzz build failed, see /artifacts/logs/fuzz-build.log" >&2
     tail -30 "$artifacts/logs/fuzz-build.log" >&2
@@ -42,6 +48,7 @@ else
   build_all
 fi
 
+[ "$phase" = build ] && exit 0
 bash "$root/test/ci/fuzz-targets.sh" \
   "$build/fuzz" "$artifacts/corpus" "$artifacts/fuzz-results.txt" \
   "$artifacts/logs" "$artifacts/"

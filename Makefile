@@ -9,6 +9,7 @@
 # its build directory in build-ci/<gate>/, so a rerun rebuilds only what
 # changed. CLEAN=1 wipes that directory first (a from-scratch run, as in CI):
 #   make run-tests    # unit + e2e + fuzz + tidy, summary table at the end
+#                     # PARALLEL=1: builds at once, then e2e beside the rest
 #   make run-unit     # Debug + ASan/UBSan + ctest
 #   make run-e2e      # e2e binaries (22.04) + the Docker e2e gates
 #   make run-fuzz     # libFuzzer targets, 30s each
@@ -43,7 +44,7 @@ E2E_SCRIPTS ?= e2e.sh e2e-roles.sh e2e-multi.sh e2e-mesh.sh e2e-agent.sh e2e-pay
 # calling user so build-ci/ and the artifacts stay owned by them.
 DOCKER_RUN = docker run --rm --init \
 	--user "$$(id -u):$$(id -g)" -e HOME=/tmp \
-	-e QUIET -e JOBS -e TIER_VERSION_OVERRIDE \
+	-e QUIET -e JOBS -e PHASE -e TIER_VERSION_OVERRIDE \
 	$(if $(MEM_MAX),--memory=$(MEM_MAX) --memory-swap=$(MEM_MAX)) \
 	$(DOCKER_RUN_FLAGS) \
 	-v "$(CURDIR):/src:ro" -v "$(abspath $(FUZZ_ARTIFACTS)):/artifacts"
@@ -105,13 +106,19 @@ run-e2e-bins: ci-image-22
 # must be enabled once first (make docker-ipv6).
 run-e2e: run-e2e-bins
 	@bash test/ci/check-e2e-gates.sh
-	@set -e; for t in $(E2E_SCRIPTS); do \
-		echo "== $$t =="; \
-		TIERD_BIN="$(E2E_BIN)/apps/node/tierd" \
+	@set -e; total=$(words $(E2E_SCRIPTS)); n=0; for t in $(E2E_SCRIPTS); do \
+		n=$$((n + 1)); start=$$(date +%s); \
+		echo "== e2e [$$n/$$total] $$t =="; \
+		if TIERD_BIN="$(E2E_BIN)/apps/node/tierd" \
 		TIERCTL_BIN="$(E2E_BIN)/apps/cli/tierctl" \
 		TIER_AGENT_BIN="$(E2E_BIN)/apps/agent/tier-agent" \
 		TIER_BIN="$(E2E_BIN)/apps/tier/tier" \
-		./test/net/$$t; \
+		./test/net/$$t; then \
+			echo "== e2e [$$n/$$total] $$t: ok in $$(( $$(date +%s) - start ))s =="; \
+		else \
+			echo "== e2e [$$n/$$total] $$t: FAILED in $$(( $$(date +%s) - start ))s (later scripts not run) =="; \
+			exit 1; \
+		fi; \
 	done
 
 # CI job "fuzz": Clang + sanitizers inside the 22.04 image. Corpus and any
