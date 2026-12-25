@@ -10,6 +10,7 @@
 #include "tier/crypto/identity.hpp"
 #include "tier/crypto/primitives.hpp"
 #include "tier/ledger/genesis.hpp"
+#include "tier/ledger/payment_client.hpp"  // SpendCoin
 #include "tier/ledger/payment_wire.hpp"
 #include "tier/ledger/spend.hpp"
 #include "tier/modules/instruments/instruments.hpp"
