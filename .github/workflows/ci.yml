@@ -2,9 +2,11 @@ name: ci
 
 # Build and test on every push to main and every pull request targeting it.
 # This is the test gate; publishing a .deb is a separate, tag-only workflow
-# (release.yml). Two jobs run in parallel:
+# (release.yml). Four jobs run in parallel:
 #   - test: the fast unit/integration suite (ctest), Debug + sanitizers.
-#   - e2e:  the Docker four-node dual-stack mesh gate (the same one release runs).
+#   - e2e:  every Docker end-to-end gate in test/net (release runs e2e.sh).
+#   - fuzz: the libFuzzer targets in fuzz/, 30 s each.
+#   - tidy: clang-tidy with warnings as errors.
 on:
   push:
     branches: [main]
@@ -163,7 +165,7 @@ jobs:
           TIERCTL_BIN: ${{ github.workspace }}/build/apps/cli/tierctl
         run: ./test/net/e2e-payments.sh
 
-      - name: E2E cross-node tier msg + wallet gate
+      - name: E2E cross-node tier messenger + wallet gate
         id: e2e_clients
         env:
           TIERD_BIN: ${{ github.workspace }}/build/apps/node/tierd
@@ -205,9 +207,11 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   fuzz:
-    # libFuzzer targets for the untrusted-input decoders: membership, SWIM
-    # control + admin, version, wire frame, and the sealed-message / enc_keys
-    # decoder (fuzz_sealed also links tier::crypto, so it exercises the real
+    # libFuzzer targets for the untrusted-input decoders (every fuzz/*.cpp, see
+    # test/ci/fuzz-targets.sh): wire frame, membership, SWIM control + admin,
+    # presence, hole punching, version, codec, PBFT, shard sync, keeper,
+    # multisig, registration, user and the sealed-message / enc_keys decoder
+    # (fuzz_sealed also links tier::crypto, so it exercises the real
     # signature, KEM and AEAD open paths, not just the byte parse). libFuzzer
     # needs Clang. ASan + UBSan are on (TIER_SANITIZE) and the Tier libraries are
     # coverage-instrumented (TIER_FUZZ), so libFuzzer guides into the real

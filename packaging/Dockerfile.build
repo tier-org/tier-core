@@ -32,7 +32,7 @@ COPY . .
 # The release version (the release workflow passes it); empty builds 0.0.0.
 ARG TIER_VERSION_OVERRIDE=
 # Build parallelism. Empty (the default, as in CI) lets Ninja pick; set it on a
-# host with little RAM (scripts/dev_test_e2e.sh passes JOBS).
+# host with little RAM (test/net/build.sh passes JOBS).
 ARG JOBS=
 
 RUN cmake -S . -B build -G Ninja \

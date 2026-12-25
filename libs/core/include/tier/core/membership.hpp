@@ -80,7 +80,9 @@ inline constexpr RoleSet kInfrastructureRoles = static_cast<RoleSet>(
 // RoleSet before anything is gossiped and is never sent on the wire.
 //
 //   client    -> {client}                            (default; edge node)
-//   validator -> {client, validator, transmitter, communicator}
+//   validator -> {client, validator, keeper, transmitter, communicator}
+//                (keeper stores records only on a committee-0 validator;
+//                elsewhere the role is inert)
 //   ganesha   -> kAllRoles  (the foundation's own nodes: every role,
 //                auto-growing with the Role enum, so new roles are exercised
 //                in mainnet before they reach the validator preset; not

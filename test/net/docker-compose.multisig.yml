@@ -1,6 +1,6 @@
 # Multisig gate (e2e-multisig.sh): the playground's mainnet-shaped network
-# with nothing kept between runs. Four validators run the "validator" preset's
-# roles plus keeper (committee, multisig registry shard, keepers, communicator)
+# with nothing kept between runs. Four validators run the "validator" preset
+# (committee, multisig registry shard, keepers, communicator)
 # from /etc/tier/tierd.toml, and one plain client node, bob, receives and pays.
 # Payments, the registry and the keepers switch on from genesis, as on mainnet.
 #

@@ -1,15 +1,17 @@
 # Local playground (mainnet-like)
 
 Four validators and two client nodes in Docker, set up the way mainnet is:
-packaged config (`/etc/tier/tierd.toml` with only `roles`/`preset`, `network`,
+packaged config (`/etc/tier/tierd.toml` with only `preset`, `network`,
 `seeds`), genesis at the packaged path (`/usr/share/tier/genesis/localnet.json`),
-payments, the multisig registry and the keepers switched on by genesis alone,
+payments, the multisig registry and the keepers switched on by genesis and the
+`validator` preset (it includes the keeper role), with no other setting,
 the whole emission on a 2-of-4 multisig of the signers, paid out from by
 approvals, funded and rotated. The network is an internal Docker bridge named
 `localnet`: it cannot reach mainnet.
 
-Nodes: `val1`..`val4` (validators, committee of genesis, with the keeper role:
-they keep the multisig's coins and the parcels its signers leave with them)
+Nodes: `val1`..`val4` (validators, committee of genesis, preset `validator`,
+which includes the keeper role: they keep the multisig's coins, the parcels
+its signers leave with them and messages for offline recipients)
 and `alice`, `bob` (plain clients).
 
 Keys are fixed (`keys/`, committed test keys, see `keys/README.md`), so the

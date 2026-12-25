@@ -19,6 +19,7 @@
 #
 # Resource limits (for a small host):
 #   JOBS=N            build parallelism (host and containers); unset = all cores
+#                     in the containers, 4 on the host
 #   MEM_MAX=4g        memory cap: the containers of run-unit/fuzz/tidy and the
 #                     e2e binary build, and the host build (default 4G there)
 # e.g.  JOBS=2 MEM_MAX=4g make run-tests
@@ -84,8 +85,9 @@ ci-image-22:
 ci-image-24:
 	docker build -f test/ci/Dockerfile.ubuntu24 -t $(CI_IMAGE_24) test/ci
 
-# Sequential on purpose: the gates share the Docker daemon and CPU. Output
-# streams to the terminal and to test/ci/artifacts/logs/; a table ends the run.
+# Gates run one after another by default; PARALLEL=1 runs them side by side
+# (see docs/build.md). Output streams to the terminal and to
+# test/ci/artifacts/logs/; a table ends the run.
 run-tests:
 	@bash test/ci/run-gates.sh
 

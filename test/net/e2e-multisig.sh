@@ -77,7 +77,7 @@ echo "== staging the node configs =="
 rm -rf "$work"; mkdir -p "$work"
 seeds='["10.79.4.11:7777", "10.79.4.12:7777", "10.79.4.13:7777", "10.79.4.14:7777"]'
 cat >"$work/validator.toml" <<EOF
-roles = ["client", "validator", "transmitter", "communicator", "keeper"]
+preset = "validator"
 network = "localnet"
 seeds = $seeds
 EOF

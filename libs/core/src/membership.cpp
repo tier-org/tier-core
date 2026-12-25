@@ -137,7 +137,7 @@ std::optional<RoleSet> preset_roles(std::string_view name) noexcept {
   }
   if (name == "validator") {
     return static_cast<RoleSet>(
-        role_bit(Role::client) | role_bit(Role::validator) |
+        role_bit(Role::client) | role_bit(Role::validator) | role_bit(Role::keeper) |
         role_bit(Role::transmitter) | role_bit(Role::communicator));
   }
   if (name == "ganesha") {

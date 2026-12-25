@@ -4,7 +4,8 @@
 # "target outcome duration" line per target for the run summary.
 #
 # Usage: fuzz-targets.sh <fuzz-dir> <corpus-root> <results> <logs> [artifact-prefix]
-# QUIET=1 suppresses libFuzzer's own output entirely (used by `make run-tests`).
+# QUIET=1 keeps libFuzzer's own output out of the terminal (it still goes to
+# <logs>/<target>.log).
 set -euo pipefail
 
 fuzz_dir=${1:?usage: fuzz-targets.sh <fuzz-dir> <corpus-root> <results> <logs> [artifact-prefix]}

@@ -6,8 +6,12 @@ key.
 
 Early validators keep the network running: client nodes connect to them,
 communicators among them help clients find each other, and they relay traffic
-when a direct connection is impossible. Payments and storage are not live yet;
-see [The Tier network](network.md) for what works today.
+when a direct connection is impossible. Payments are confirmed, and data is kept
+by keepers, on the validator committee named in the network's genesis, which
+today is run by the foundation. An early validator does not vote on payments or
+store records until it joins the committee; its validator preset already
+includes the keeper role, so no config change is needed then. See
+[The Tier network](network.md) for what works today.
 
 ## Before you start
 
@@ -25,7 +29,8 @@ see [The Tier network](network.md) for what works today.
 ## Requirements
 
 The requirements are sized for the network's growth target (around 100,000
-clients messaging continuously, with storage and a ledger to come), so a server
+clients messaging continuously, plus payments and keeper storage once the node
+joins the committee), so a server
 that meets them today will not need upgrading later.
 
 | Resource | Requirement |
@@ -156,7 +161,7 @@ user's `tier` wallet and messenger keys and wallet database:
 
 ```bash
 sudo tierctl backup                 # asks for a passphrase, writes ./tier-backup-<host>-<time>.tbk
-sudo tierctl backup --full          # also the node state: mailbox, coin store, shard log, messenger history
+sudo tierctl backup --full          # also the node state: mailbox, coin store, shard log, keeper records, messenger history
 sudo tierctl backup --include=node,config     # only some categories (or --exclude=...)
 ```
 
@@ -301,8 +306,8 @@ again and submit the new entry the same way; it replaces the old one.
   minute over each registered address and record its uptime. Uptime is the
   main criterion for the next phase. Your node's reachability, per address, and
   its uptime are on [explorer.tier.org](https://explorer.tier.org).
-- **Watch the disk and memory.** Usage is low today; it will grow when storage
-  and the ledger arrive.
+- **Watch the disk and memory.** Usage is low today; it grows once the node
+  joins the committee and keeps a coin store and keeper records.
 - **Plan maintenance.** Reboots and upgrades are fine. For long downtime, a
   heads-up through your `contact` channel helps.
 
@@ -317,8 +322,8 @@ apt policy tierd                 # installed and available versions
 
 ## What comes next
 
-The early phase is free. When payments launch, staying in the validator set
-will require a deposit, and the network will stop accepting validators without
+The early phase is free. When the committee opens to validators beyond the
+foundation, staying in the validator set will require a deposit, and the network will stop accepting validators without
 one. Validators that kept a good uptime during the early phase are expected to
 be eligible to receive coins toward that deposit. The address for them will be
 derived from the node key, which is why step 6 matters. The exact criteria and

@@ -22,7 +22,7 @@ using tier::core::role_bit;
 using tier::core::RoleSet;
 
 constexpr RoleSet kValidator = static_cast<RoleSet>(
-    role_bit(Role::client) | role_bit(Role::validator) |
+    role_bit(Role::client) | role_bit(Role::validator) | role_bit(Role::keeper) |
     role_bit(Role::transmitter) | role_bit(Role::communicator));
 
 // Shorthand for the file layer: an explicit roles list.
@@ -41,10 +41,9 @@ int main() {
 
     const auto validator = tier::core::preset_roles("validator");
     check(validator && *validator == kValidator,
-          "preset validator -> client|validator|transmitter|communicator");
-    // validator preset must NOT grant keeper.
-    check(validator && !tier::core::has_role(*validator, Role::keeper),
-          "preset validator excludes keeper");
+          "preset validator -> client|validator|keeper|transmitter|communicator");
+    check(validator && tier::core::has_role(*validator, Role::keeper),
+          "preset validator includes keeper");
 
     const auto ganesha = tier::core::preset_roles("ganesha");
     check(ganesha && *ganesha == tier::core::kAllRoles,

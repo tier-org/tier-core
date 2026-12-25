@@ -35,11 +35,11 @@ compose() { docker compose -p tier-playground -f "$here/docker-compose.yml" "$@"
 
 write_configs() {
   mkdir -p "$work"
-  # The packaged layout: roles + network + seeds, nothing about payments. The
-  # validators take the "validator" preset's roles plus keeper (they keep the
-  # multisig's coins and parcels).
+  # The packaged layout: preset + network + seeds, nothing about payments. The
+  # validators run the "validator" preset as a real validator does (it includes
+  # keeper: they keep the multisig's coins, parcels and undelivered messages).
   cat >"$work/validator.toml" <<EOF
-roles = ["client", "validator", "transmitter", "communicator", "keeper"]
+preset = "validator"
 network = "localnet"
 seeds = $seeds
 EOF

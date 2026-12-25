@@ -14,14 +14,16 @@ A **communicator** is reachable infrastructure. It maintains short-lived
 presence information so clients can find one another, coordinates NAT hole
 punching, and can relay sealed messages when a direct connection cannot be
 established. Relays forward ciphertext; they do not get the message contents.
-Communicators are not message mailboxes: both sender and recipient must be
-online.
+Communicators are not message mailboxes; offline delivery for `tier` clients is
+done by the recipient's home node and by keepers (below).
 
 A **keeper** stores data for others on demand: the coins of a multisig
 (certified transfers paying it), the payout parts it executed, parcels its
 signers leave, messages for a recipient that was offline when they were sent,
-and other records a client asks to keep. Only a validator of the committee can be a keeper (the
-role is opt-in: add `keeper` to `roles`). Each record is kept by the 7 keepers
+and other records a client asks to keep. Only a validator of the committee can
+be a keeper. The `validator` preset includes the keeper role; on a node outside
+the committee the role does nothing (an explicit `roles` list needs `keeper`
+for the same effect). Each record is kept by the 7 keepers
 ranked highest for its recipient (rendezvous hashing over the keeper set), and
 keepers sync with each other. Records are signed objects, so a keeper can lose
 one but not forge one; reads and deletes are signed by the recipient. Storage
@@ -30,6 +32,10 @@ is free for now.
 A client's message goes to the recipient's keepers when the sender's node
 cannot hand it to the recipient's home node within 20 seconds: the home node is
 not found, or it does not come back in time after the connection to it died.
+When the sender's node has no route at all, the sending client gives the
+message to the keepers itself. Keepers hold a message for up to 30 days; the
+recipient's client takes it when it connects (and once a minute while
+connected), then deletes it from the keepers.
 A message counts as handed over only once the home node's QUIC stack has
 acknowledged it; one written into a connection that dies first (the home node
 stopped or crashed, and the connection only times out after 30 seconds of
@@ -104,10 +110,13 @@ communicator presence service, then tries a direct connection. Hole punching
 helps when both clients are behind NAT. If a direct path cannot be established,
 a communicator may relay the end-to-end sealed message.
 
-Application messages are online-only. The recipient application must be
-connected and subscribed when a message arrives; the network does not retain
-messages for offline users. A messenger delivery receipt means delivery to a
-live subscriber, not that a person has read the message. See
+Messages from `tier` clients (the messenger, the wallet's parcels) reach
+offline recipients: the recipient's home node keeps them in its mailbox, or
+keepers keep them for up to 30 days (see [Nodes and roles](#nodes-and-roles)), until the client
+takes them. Apps on a node's admin socket, such as `tier-agent`, are
+online-only: the recipient must be connected when a message arrives. A
+messenger delivery receipt means the recipient's client stored the message,
+not that a person has read it. See
 [Messenger](messenger.md) and [Agent](agent.md) for application-specific
 behavior.
 

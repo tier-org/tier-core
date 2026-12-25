@@ -547,6 +547,8 @@ std::vector<Source> collect(const BackupOptions& opt) {
                Method::sqlite);
     add_source(out, Category::state, opt.layout.coins_path, "state/coins",
                Method::lmdb);
+    add_source(out, Category::state, opt.layout.keeper_path, "state/keeper.db",
+               Method::sqlite);
   }
   if (has(Category::config)) {
     add_tree(out, Category::config, opt.layout.etc_dir, "etc/");
@@ -683,6 +685,8 @@ Target map_target(const Entry& e, const RestoreOptions& opt) {
     t.path = opt.layout.coins_path;
   } else if (name == "state/shard.db") {
     t.path = opt.layout.shard_path;
+  } else if (name == "state/keeper.db") {
+    t.path = opt.layout.keeper_path;
   } else if (name.rfind("state/", 0) == 0 && safe_relative(rest("state/"))) {
     t.path = fs::path(opt.layout.state_dir) / rest("state/");
   } else if (name.rfind("etc/", 0) == 0 && safe_relative(rest("etc/"))) {
@@ -848,6 +852,11 @@ std::optional<std::set<Category>> parse_categories(const std::string& list,
 void resolve_state_paths(Layout& layout) {
   layout.coins_path = layout.state_dir + "/coins";
   layout.shard_path = layout.state_dir + "/shard.db";
+  // keeper.db lives next to the coin store, wherever [payments] store puts it.
+  const auto set_keeper = [&] {
+    layout.keeper_path = (fs::path(layout.coins_path).parent_path() / "keeper.db").string();
+  };
+  set_keeper();
   const auto text = read_file(fs::path(layout.etc_dir) / "tierd.toml");
   if (!text) {
     return;
@@ -861,6 +870,7 @@ void resolve_state_paths(Layout& layout) {
   }
   if (cfg->payments && !cfg->payments->store.empty()) {
     layout.coins_path = cfg->payments->store;
+    set_keeper();
   }
   if (cfg->shard && !cfg->shard->log.empty()) {
     layout.shard_path = cfg->shard->log;

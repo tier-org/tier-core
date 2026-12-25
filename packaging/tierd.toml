@@ -15,7 +15,7 @@
 # preset (in the software, under governance), your node picks it up on its next
 # update with NO edit to this file. Names:
 #   client     the default - a plain edge node (dial-out only)
-#   validator  client + validator + transmitter + communicator
+#   validator  client + validator + keeper + transmitter + communicator
 #   ganesha    the foundation's own nodes only - every role at once, so new
 #              roles run there before they reach "validator"; do not use it
 #              on your node

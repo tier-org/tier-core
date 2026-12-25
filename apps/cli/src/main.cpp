@@ -2386,7 +2386,7 @@ int usage() {
       "                             archive keys, configs and wallets (encrypted;\n"
       "                             passphrase from TIER_BACKUP_PASSPHRASE or tty).\n"
       "                             Default: node,agent,config,wallet,messenger;\n"
-      "                             --full adds state (mailbox, coins, shard) and\n"
+      "                             --full adds state (mailbox, coins, shard, keeper) and\n"
       "                             history (messenger DBs)\n"
       "  restore <file> [--full] [--include=..] [--exclude=..] [--override] [--dry-run]\n"
       "                             restore what the target lacks; users missing\n"

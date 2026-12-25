@@ -3,8 +3,8 @@
 #
 # This is the direct-from-release path for clients who do not use the Geek
 # Foundation PPA: it downloads the signed-over-TLS .deb attached to a release,
-# installs it with apt (so dependencies resolve), and copies the chosen node
-# config preset to /etc/tier/tierd.toml on first install. For managed, automatic
+# installs it with apt (so dependencies resolve), and puts the chosen node
+# config preset into /etc/tier/tierd.toml. For managed, automatic
 # updates use the PPA instead (see GeekFoundation/tier-ppa); here, updates are a
 # manual step - run scripts/update.sh.
 #
@@ -16,8 +16,9 @@
 # Options:
 #   --preset=<name>   Node config preset: client (default) or validator.
 #                     Copies /usr/share/doc/tierd/tierd.<name>.toml to
-#                     /etc/tier/tierd.toml on first install only; never
-#                     overwrites an existing config.
+#                     /etc/tier/tierd.toml when that file is missing or still
+#                     the package's unedited default; an edited config is never
+#                     overwritten (the script stops and says what to change).
 #   --version=vX.Y.Z  Install this exact release tag (default: latest release).
 #   --repo=<owner/n>  Source repository (default: tier-org/tier-core).
 #   --proxy=<url>     Route the GitHub requests through a proxy (http://,
@@ -164,22 +165,48 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Step 3: apply the config preset on first install only
+# Step 3: apply the config preset
 # ---------------------------------------------------------------------------
+# The package itself ships /etc/tier/tierd.toml (a conffile, preset "client"),
+# so the file always exists after apt. It is replaced only when it is still the
+# package's unedited copy (its md5 equals the one dpkg recorded); an operator's
+# edits are never overwritten.
 CONFIG_DST="/etc/tier/tierd.toml"
 CONFIG_SRC="/usr/share/doc/${PACKAGE}/tierd.${PRESET}.toml"
+CONFIG_CHANGED=0
+
+# The preset a config file selects ("" if none).
+config_preset() {
+    sed -nE 's/^[[:space:]]*preset[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$1" | head -n1
+}
+
+# Whether the config is still the copy the package installed.
+config_unedited() {
+    local shipped current
+    shipped="$(dpkg-query -W -f='${Conffiles}\n' "$PACKAGE" 2>/dev/null \
+        | awk -v f="$CONFIG_DST" '$1 == f { print $2 }')"
+    current="$(md5sum "$CONFIG_DST" | awk '{ print $1 }')"
+    [ -n "$shipped" ] && [ "$shipped" = "$current" ]
+}
 
 step "Applying preset '${PRESET}'"
-if [ -f "$CONFIG_DST" ]; then
-    skip "$CONFIG_DST already exists - not overwritten"
-elif [ ! -f "$CONFIG_SRC" ]; then
+if [ ! -f "$CONFIG_SRC" ]; then
     echo "error: preset file not found: $CONFIG_SRC" >&2
     echo "       the installed package version may not ship this preset" >&2
     exit 1
-else
+fi
+if [ -f "$CONFIG_DST" ] && [ "$(config_preset "$CONFIG_DST")" = "$PRESET" ]; then
+    skip "$CONFIG_DST already uses preset '${PRESET}'"
+elif [ ! -f "$CONFIG_DST" ] || config_unedited; then
     mkdir -p "$(dirname "$CONFIG_DST")"
     cp "$CONFIG_SRC" "$CONFIG_DST"
+    CONFIG_CHANGED=1
     echo "    wrote $CONFIG_DST (from preset '${PRESET}')"
+else
+    echo "error: $CONFIG_DST was edited and selects preset '$(config_preset "$CONFIG_DST")'," >&2
+    echo "       not '${PRESET}'; it is not overwritten. Set preset = \"${PRESET}\" in it" >&2
+    echo "       (sudoedit $CONFIG_DST), or copy $CONFIG_SRC over it, then rerun." >&2
+    exit 1
 fi
 
 # ---------------------------------------------------------------------------
@@ -189,9 +216,18 @@ echo
 echo "tierd $(dpkg-query -W -f='${Version}' "$PACKAGE") is installed."
 echo "Preset: ${PRESET}"
 echo
-echo "The service is enabled for boot but not started. Review the config, then start:"
-echo "  sudoedit ${CONFIG_DST}"
-echo "  sudo systemctl start tierd"
+if systemctl is-active --quiet tierd 2>/dev/null; then
+    if [ "$CONFIG_CHANGED" = 1 ]; then
+        echo "tierd is running with the old config. Restart it to apply the preset:"
+        echo "  sudo systemctl restart tierd"
+    else
+        echo "tierd is running."
+    fi
+else
+    echo "The service is enabled for boot but not started. Review the config, then start:"
+    echo "  sudoedit ${CONFIG_DST}"
+    echo "  sudo systemctl start tierd"
+fi
 echo
 echo "Update later with:"
 echo "  curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/update.sh | sudo bash"

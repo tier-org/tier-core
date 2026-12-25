@@ -160,6 +160,7 @@ int main() {
   put(fs::path(sl.state_dir) / "users/abc.seed", "USERSEED");
   make_sqlite(fs::path(sl.state_dir) / "mailbox.db", "mail");
   make_lmdb(fs::path(sl.coins_path), "coins");
+  make_sqlite(fs::path(sl.keeper_path), "kept");
   put(fs::path(sl.etc_dir) / "tierd.toml", "preset = \"validator\"\n");
   put(fs::path(sl.etc_dir) / "agent.toml", "x = 1\n");
   put(fs::path(sl.agent_dir) / "agent-agent.seed", "AGENTSEED");
@@ -233,7 +234,7 @@ int main() {
     check(!fs::exists(dst / "home/bob"), "missing user skipped");
     check(rep.skipped == 1, "one file skipped (bob's)");
     check(!fs::exists(fs::path(dl.state_dir) / "mailbox.db") &&
-              !fs::exists(dl.coins_path) &&
+              !fs::exists(dl.coins_path) && !fs::exists(dl.keeper_path) &&
               !fs::exists(alice_dst / ".tier/messenger/mainnet.db"),
           "state and history need --full");
   }
@@ -274,6 +275,7 @@ int main() {
     check(read_sqlite(fs::path(dl.state_dir) / "mailbox.db") == "mail",
           "mailbox restored");
     check(read_lmdb(dl.coins_path) == "coins", "coin store restored (LMDB copy)");
+    check(read_sqlite(dl.keeper_path) == "kept", "keeper records restored");
     check(read_sqlite(alice_dst / ".tier/messenger/mainnet.db") == "history",
           "messenger history restored");
   }

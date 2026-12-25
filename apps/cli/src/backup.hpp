@@ -56,9 +56,11 @@ struct Layout {
   std::string agent_dir = "/var/lib/tier-agent";  // agent seeds and store
   std::string coins_path;  // LMDB coin store file (default <state_dir>/coins)
   std::string shard_path;  // shard log (default <state_dir>/shard.db)
+  std::string keeper_path;  // keeper records, next to the coin store (keeper.db)
 };
-// Fill coins_path/shard_path from <etc_dir>/tierd.toml ([payments] store,
-// [shard] log) or the packaged defaults.
+// Fill coins_path/shard_path/keeper_path from <etc_dir>/tierd.toml ([payments]
+// store, [shard] log) or the packaged defaults. keeper.db sits in the coin
+// store's directory, as tierd places it.
 void resolve_state_paths(Layout& layout);
 
 // A system user whose home may hold ~/.tier.

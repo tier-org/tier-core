@@ -12,9 +12,11 @@
 # "validator" means roles added to that preset later (under governance) reach
 # this node on its next package update with no edit here - so a validator that
 # never touches its config still tracks the intended set. It resolves today to:
-#   client + validator + transmitter + communicator
+#   client + validator + keeper + transmitter + communicator
 # i.e. backbone that also serves client-to-client messaging (presence registry,
-# hole-punch signaling, relay fallback).
+# hole-punch signaling, relay fallback). keeper stores records for others
+# (multisig coins, undelivered messages) only once the node is in committee 0;
+# until then the role does nothing.
 #
 # Note: the validator ROLE marks topology only. Authority to sign payments comes
 # from a separately approved validator set, never from this file.

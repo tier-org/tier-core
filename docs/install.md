@@ -1,8 +1,10 @@
 # Installing tierd
 
-This is the install path for **client nodes**, straight from the release `.deb`
-attached to each tier-core GitHub Release. The scripts below download that
-`.deb`, install it, apply a config preset, and handle updates.
+This is the install path straight from the release `.deb` attached to each
+tier-core GitHub Release, for client nodes and for validators that do not use
+the PPA ([Running an early validator](validator.md) describes the PPA path with
+automatic updates). The scripts below download that `.deb`, install it, apply a
+config preset, and handle updates.
 
 For network behavior and the current feature scope, see
 [The Tier network](network.md).
@@ -18,9 +20,12 @@ For network behavior and the current feature scope, see
 ## Install
 
 The install script downloads the release `.deb`, installs it with apt (so
-dependencies resolve), and copies the chosen node config preset to
-`/etc/tier/tierd.toml` on first install only - it never overwrites an existing
-config. Re-running is safe: an already-installed version is skipped.
+dependencies resolve), and puts the chosen node config preset into
+`/etc/tier/tierd.toml`. The package itself installs that file with
+`preset = "client"`; the script replaces it only while it is still the
+package's unedited copy. An edited config is never overwritten: if it selects
+another preset, the script stops and tells you what to change. Re-running is
+safe: an already-installed version and an already-applied preset are skipped.
 
 **Client node (default):**
 
@@ -40,13 +45,17 @@ curl -fsSL https://raw.githubusercontent.com/tier-org/tier-core/main/scripts/ins
 curl -fsSL https://raw.githubusercontent.com/tier-org/tier-core/main/scripts/install.sh | sudo bash -s -- --version=v0.7.2
 ```
 
-After installation the service is **enabled for boot but not started**, so you
-can review the config first:
+After a first installation the service is **enabled for boot but not started**,
+so you can review the config first:
 
 ```bash
 sudoedit /etc/tier/tierd.toml      # roles, network, seeds
 sudo systemctl start tierd
 ```
+
+If `tierd` is already running (for example, you rerun the script with
+`--preset=validator` on a client node), the script says so; restart it to apply
+the new preset: `sudo systemctl restart tierd`.
 
 The node stores its Ed25519 identity under `/var/lib/tier` and joins through the
 preconfigured seeds, so no seed argument is required.
@@ -134,7 +143,9 @@ sudo rm -rf /etc/tier
 The package ships ready-made presets in `/usr/share/doc/tierd/`:
 
 - `tierd.client.toml` - edge node, dial-out only (the default).
-- `tierd.validator.toml` - validator role.
+- `tierd.validator.toml` - preset `validator`: the roles client, validator,
+  keeper, transmitter and communicator. The keeper role stores records only
+  once the node is in the validator committee.
 
 They are reference files (overwritten on upgrade); the active config is the
 single file `/etc/tier/tierd.toml`, which upgrades never touch. Copy the preset

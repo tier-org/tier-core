@@ -46,7 +46,7 @@ C/C++ toolchain are needed:
 | `vendor/ngtcp2`  | Git submodule        | QUIC transport                            |
 | `vendor/lmdb`    | Git submodule        | Node coin store                           |
 | `vendor/ftxui`   | Git submodule        | `tier messenger` terminal UI              |
-| `vendor/sqlite`  | Checked in (amalgamation) | `tierctl` wallet and messenger stores |
+| `vendor/sqlite`  | Checked in (amalgamation) | Wallet, messenger, mailbox, keeper and consensus stores |
 
 ## Getting the source
 
@@ -91,7 +91,7 @@ raising it or using a bare `-j`.
 | `TIER_WERROR`           | `ON`    | Treat compiler warnings as errors. |
 | `TIER_MESSENGER`        | `ON`    | Build the `tier messenger` TUI into `tier`. Turn off for a build without FTXUI. |
 | `TIER_FUZZ`             | `OFF`   | Build the libFuzzer targets in `fuzz/`. Requires Clang. |
-| `TIER_VERSION_OVERRIDE` | empty   | Use this version string instead of deriving one from Git. |
+| `TIER_VERSION_OVERRIDE` | empty   | Embed this version string instead of `0.0.0`. |
 
 The defaults are the strict development settings that the CI `test` job uses.
 The release build turns sanitizers and `-Werror` off.
@@ -117,7 +117,8 @@ the tests.
 make build                     # scripts/dev_rebuild.sh: Debug + sanitizers in build/
 make unit                      # build, then ctest
 make unit ARGS='-R gateway'    # extra arguments go to ctest
-JOBS=2 MEM_MAX=3G make unit    # parallelism and memory cap (defaults 4 and 4G)
+JOBS=2 MEM_MAX=3G make unit    # compile jobs and memory cap (defaults 4 and 4G)
+TEST_JOBS=4 make unit          # parallel tests (default 1)
 ```
 
 Or call ctest on an existing build directly:
@@ -192,8 +193,10 @@ build directory `build-ci/<gate>/` from the host, so a second run rebuilds only
 what changed, exactly like a host build. `CLEAN=1` wipes the gate's build
 directory first, for a from-scratch run like CI's.
 
-Output streams to the terminal and is also kept in `test/ci/artifacts/logs/`,
-next to the JUnit report, the fuzz corpus and any crash artifacts. Ctrl+C stops
+Output streams to the terminal. `make run-tests` also keeps each gate's output
+in `test/ci/artifacts/logs/<gate>-console.log`; a single gate writes its log
+there only with `QUIET=1` (fuzz always keeps one log per target). The JUnit
+report, the fuzz corpus and any crash artifacts are kept there too. Ctrl+C stops
 the current gate and the rest of `run-tests`.
 
 `make run-tidy` builds only the vendored OpenSSL (clang-tidy needs the compile
@@ -236,10 +239,11 @@ JOBS=2 MEM_MAX=4G make run-tests
 ## End-to-end tests
 
 The end-to-end tests in `test/net/` start small Tier networks in Docker
-containers and drive them with `tierctl` (and `tier`, in `e2e-clients.sh`). Each network runs on an internal
-Docker bridge with no route to the internet, uses a private network name
-(`TIER_NETWORK=localnet`) and replaces the baked-in production seeds with
-`TIER_SEEDS`. The tests cannot reach the public Tier network.
+containers and drive them with `tierctl` (and `tier`, in `e2e-clients.sh` and
+`e2e-multisig.sh`). Each network runs on its own internal Docker bridge and
+subnet with no route to the internet, uses a private network name
+(`localnet`) and replaces the baked-in production seeds with `TIER_SEEDS` or
+the seeds of a mounted config. The tests cannot reach the public Tier network.
 
 | Script            | What it checks |
 |-------------------|----------------|
@@ -250,7 +254,7 @@ Docker bridge with no route to the internet, uses a private network name
 | `e2e-agent.sh`    | `tier-agent` telemetry through a communicator to a collector |
 | `e2e-payments.sh` | Spending genesis coins and rejecting double spends |
 | `e2e-clients.sh`  | `tier messenger` and `tier wallet` between clients on different nodes: offline and live messages, receipts, payments (genesis, multi-hop, two-input, merge) |
-| `e2e-wallet.sh`   | `tierctl wallet`: delivery, multi-hop spend, offline recipient and resend |
+| `e2e-wallet.sh`   | `tierctl wallet`: delivery, a stale copy's double spend rejected, multi-hop spend, offline recipient and resend |
 | `e2e-multisig.sh` | The genesis 2-of-4 multisig through the live committee, registry shard and keepers: the executor lease, the multisig's coins from keepers, a payout paid by the executor's approval, a deposit kept by keepers, a 1000-payment payout list found with keepers (`--keep`), withdraw, an executor handover, a signer change (same address, old proposals stale, threshold 3), a cancel that takes the slot, the background executor (`multisig run --once`) and a message kept by keepers while the recipient's node is down |
 
 Every script runs in CI and in `make run-e2e` (binaries from
@@ -280,7 +284,7 @@ The containers run Ubuntu 22.04, so the binaries must be built against its
 glibc. `make run-e2e` builds them incrementally in the Ubuntu 22.04 CI image
 (`test/ci/build-e2e.sh`, flags as in CI) and passes them to every script. A
 script run on its own, without binaries passed in, makes `test/net/build.sh`
-build `tierd` and `tierctl` from scratch in the clean-room image
+build `tierd`, `tierctl` and `tier` from scratch in the clean-room image
 (`packaging/Dockerfile.build`).
 
 To save the rebuild, pass binaries you have already built:
@@ -291,7 +295,9 @@ TIERCTL_BIN=$PWD/build-release/apps/cli/tierctl \
   ./test/net/e2e-wallet.sh
 ```
 
-`e2e-agent.sh` also takes `TIER_AGENT_BIN`. The binaries must be a static
+`e2e-agent.sh` also takes `TIER_AGENT_BIN`; `e2e-clients.sh`,
+`e2e-multisig.sh` and the playground need `TIER_BIN` (the `tier` client) with
+them. The binaries must be a static
 Release build (sanitizer builds do not start in the thin runtime image) made
 against glibc 2.35 or older. A host build on a newer distribution links a newer
 glibc and `tierd` fails to start in the container. On such a host, build them
@@ -439,7 +445,7 @@ binaries built against Ubuntu 22.04 glibc, which the end-to-end tests need.
 Build the runner image once:
 
 ```sh
-docker build -f test/ci/Dockerfile.ubuntu22 -t tier-ci-ubuntu22:latest .
+make ci-image-22
 ```
 
 Then build with the source mounted read-only and the build directory on disk.
@@ -455,17 +461,19 @@ docker run --rm -m 1g --memory-swap 1g \
     cmake -S /src -B /build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release -DTIER_SANITIZE=OFF -DTIER_WERROR=OFF \
       -DCMAKE_EXE_LINKER_FLAGS='-static-libgcc -static-libstdc++' &&
-    cmake --build /build -j1 --target tierd tierctl tier-agent"
+    cmake --build /build -j1 --target tierd tierctl tier-agent tier"
 ```
 
-Run the end-to-end tests with those binaries, so that `build.sh` skips its own
+For `make run-e2e` this is not needed: it builds its binaries in the same
+image and takes the same caps, `JOBS=1 MEM_MAX=1g make run-e2e`. The manual
+build is for running one script on its own, so that `build.sh` skips its own
 uncapped clean-room build:
 
 ```sh
 TIERD_BIN=$PWD/build-docker/apps/node/tierd \
 TIERCTL_BIN=$PWD/build-docker/apps/cli/tierctl \
-TIER_AGENT_BIN=$PWD/build-docker/apps/agent/tier-agent \
-  make run-e2e
+TIER_BIN=$PWD/build-docker/apps/tier/tier \
+  ./test/net/e2e-clients.sh
 ```
 
 The containers of the test networks themselves are small and need no limit.

@@ -875,9 +875,9 @@ int run_ui(Transport& transport, Store& store, const tier::core::PeerId& account
             ? std::clamp(msg_selected, 0, static_cast<int>(hist.size()) - 1)
             : -1;
     // An outgoing message with no receipt after this many seconds is shown as
-    // failed (✗): with online-only delivery and a client-originated receipt, a
-    // missing ack within the window means it did not reach the recipient. A late
-    // ack still flips it back to ✓ on the next render.
+    // ✗: it has not reached the recipient's client yet. On the gateway path it
+    // waits in the mailbox or with keepers and is delivered when the recipient
+    // connects; the late receipt flips it to ✓ on the next render.
     constexpr std::int64_t kReceiptTimeoutSecs = 10;
     const std::int64_t now_s = static_cast<std::int64_t>(std::time(nullptr));
 
@@ -1194,7 +1194,8 @@ int run_ui(Transport& transport, Store& store, const tier::core::PeerId& account
       if (selected_id().empty()) {
         status = "no contact - add one with :contacts/add";
       } else if (poller.state() == tier::core::UserPresence::offline) {
-        // Composer blocked while the contact is offline (online-only delivery).
+        // Composer blocked while the contact is offline (only a transport with
+        // presence and no mailbox reports offline; the gateway path never does).
         status = "recipient is offline - cannot send";
       } else {
         draft_cursor = static_cast<int>(draft.size());
