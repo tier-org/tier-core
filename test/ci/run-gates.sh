@@ -99,8 +99,12 @@ else
         if [ -f "$state/$g" ]; then
           [ "$(rc "$g")" -eq 0 ] && echo "   $g: done" || echo "   $g: FAILED"
         else
+          # Where the gate is overall (its last "[N/M]" marker: e2e script,
+          # fuzz target, ctest test, ninja step), then its last line.
+          at="$(grep -oE '(e2e|fuzz) \[[0-9]+/[0-9]+\] [^ :]+|^ *[0-9]+/[0-9]+ Test +#[0-9]+: [^ ]+|^\[[0-9]+/[0-9]+\]' \
+            "$logs/$g-console.log" 2>/dev/null | tail -n1 | sed 's/^ *//')"
           last="$(grep -v '^[[:space:]]*$' "$logs/$g-console.log" 2>/dev/null | tail -n1 | cut -c1-140)"
-          echo "   $g: running - ${last:-(no output yet)}"
+          echo "   $g: running${at:+ [$at]} - ${last:-(no output yet)}"
         fi
       done
     done

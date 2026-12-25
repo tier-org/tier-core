@@ -219,7 +219,8 @@ written in.
    compilers, beside the unit tests and the fuzz targets.
 
 Each terminal line is prefixed with its gate (`[unit]`, `[e2e]`, ...), every
-30 seconds a summary shows each gate's state and the last line of its log, and
+30 seconds a summary shows each gate's state, its last `[N/M]` position (e2e
+script, fuzz target, ctest test or build step) and the last line of its log, and
 the per-gate logs and the summary table are the same as in a sequential run. A
 gate whose build failed is not run in phase 2. A single gate can be split the
 same way: `PHASE=build make run-unit`, then `PHASE=test make run-unit`.
