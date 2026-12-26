@@ -14,6 +14,7 @@
 
 #include "tier/codec/coin.hpp"
 #include "tier/codec/committee.hpp"
+#include "tier/codec/transfer.hpp"
 #include "tier/core/control.hpp"
 #include "tier/crypto/ed25519.hpp"
 #include "tier/crypto/identity.hpp"
@@ -162,9 +163,13 @@ void run(const fs::path& dir) {
           "alice receives 150 back");
   }
 
-  // Tampering breaks verification.
+  // Tampering with the certified body breaks verification. The parcel is
+  // [tag][u32 transfer length][u32 body length][body]...; the owner witnesses
+  // after the body are not part of the certified hash, so flip a body byte.
   auto bad = parcel;
-  bad[bad.size() / 2] ^= 0x01;
+  const std::size_t body_len =
+      tier::codec::encode_transfer_body(spend->transfer.body).size();
+  bad[9 + body_len / 2] ^= 0x01;
   check(!tier::client::verify_parcel(
              gen, tier::crypto::ByteSpan(bad.data(), bad.size()))
              .has_value(),
