@@ -179,7 +179,7 @@ void test_registry() {
 void test_intents() {
   std::vector<Output> outs;
   for (Byte i = 1; i <= 40; ++i) {
-    outs.push_back(Output{key_owner(i), 0, i});
+    outs.push_back(Output{key_owner(i), tier::codec::kByteAsset, i});
   }
   const auto parts = ms::split_parts(outs, 15);
   check(parts.size() == 3 && parts[0].size() == 15 && parts[2].size() == 10,
@@ -262,8 +262,8 @@ struct SpendWorld {
     const auto config = ms::encode_registry_config({ms::GenesisInstance{mda, s.cfg}});
     inst.emplace(module, ByteSpan(config.data(), config.size()));
     const Owner self{tier::codec::kOwnerKindModule, mda};
-    genesis = {Output{self, 0, 1000}, Output{self, 0, 500}, Output{self, 0, 30},
-               Output{self, 0, 20}};
+    genesis = {Output{self, tier::codec::kByteAsset, 1000}, Output{self, tier::codec::kByteAsset, 500}, Output{self, tier::codec::kByteAsset, 30},
+               Output{self, tier::codec::kByteAsset, 20}};
     committees.emplace(std::vector<tier::codec::CommitteeVersion>{committee.version});
     coins.emplace(genesis);
     authority.state = &inst->state();
@@ -314,7 +314,7 @@ struct SpendWorld {
   }
 
   [[nodiscard]] bool valid(const tier::ledger::Transfer& t) const {
-    return tier::ledger::validate_transfer(t, *committees, *coins, 0,
+    return tier::ledger::validate_transfer(t, *committees, *coins, tier::codec::kByteAsset,
                                            committee.version.network_id, &authority)
         .ok;
   }
@@ -326,7 +326,7 @@ void test_spend() {
   // A payout of 20 payments of 10 in two parts (15 + 5).
   std::vector<Output> pays;
   for (Byte i = 1; i <= 20; ++i) {
-    pays.push_back(Output{key_owner(i), 0, 10});
+    pays.push_back(Output{key_owner(i), tier::codec::kByteAsset, 10});
   }
   const auto parts = ms::split_parts(pays, 15);
   const auto intent = ms::make_intent(w.mda, 42, parts);
@@ -346,7 +346,7 @@ void test_spend() {
   anchor_auth.path = ms::merkle_path(leaves, 0);
   anchor_auth.approvals = approvals;
   std::vector<Output> anchor_outs = parts[0];
-  anchor_outs.push_back(Output{self, 0, 1000 - 150});
+  anchor_outs.push_back(Output{self, tier::codec::kByteAsset, 1000 - 150});
   const auto slot_in = w.marker_input(ms::slot_marker(42));
   const auto anchor = w.transfer({slot_in, w.genesis_input(0)}, anchor_outs, ms::anchor_memo(iid),
                                  anchor_auth, w.s.ids[0]);
@@ -403,7 +403,7 @@ void test_spend() {
   part_auth.path = ms::merkle_path(leaves, 1);
   part_auth.anchor_body = anchor_body;
   std::vector<Output> part_outs = parts[1];
-  part_outs.push_back(Output{self, 0, 500 - 50});
+  part_outs.push_back(Output{self, tier::codec::kByteAsset, 500 - 50});
   const auto part = w.transfer({w.marker_input(ms::part_marker(iid, 1)), w.genesis_input(1)},
                                part_outs, Digest256{}, part_auth, w.s.ids[0]);
   check(w.valid(part), "part 1 validates against its committed anchor");
@@ -433,18 +433,18 @@ void test_spend() {
   // Consolidation: executor only, everything back to the multisig, no markers.
   ms::SpendAuth cons;
   cons.kind = ms::kAuthConsolidate;
-  check(w.valid(w.transfer({w.genesis_input(2), w.genesis_input(3)}, {Output{self, 0, 50}},
+  check(w.valid(w.transfer({w.genesis_input(2), w.genesis_input(3)}, {Output{self, tier::codec::kByteAsset, 50}},
                            Digest256{}, cons, w.s.ids[0])),
         "consolidation validates");
   check(!w.valid(w.transfer({w.genesis_input(2), w.genesis_input(3)},
-                            {Output{self, 0, 40}, Output{key_owner(5), 0, 10}}, Digest256{}, cons,
+                            {Output{self, tier::codec::kByteAsset, 40}, Output{key_owner(5), tier::codec::kByteAsset, 10}}, Digest256{}, cons,
                             w.s.ids[0])),
         "consolidation paying out refused");
   check(!w.valid(w.transfer({w.genesis_input(2), w.genesis_input(3),
                              w.marker_input(ms::slot_marker(9))},
-                            {Output{self, 0, 50}}, Digest256{}, cons, w.s.ids[0])),
+                            {Output{self, tier::codec::kByteAsset, 50}}, Digest256{}, cons, w.s.ids[0])),
         "consolidation spending a marker refused");
-  check(!w.valid(w.transfer({w.genesis_input(2), w.genesis_input(3)}, {Output{self, 0, 50}},
+  check(!w.valid(w.transfer({w.genesis_input(2), w.genesis_input(3)}, {Output{self, tier::codec::kByteAsset, 50}},
                             Digest256{}, cons, w.s.ids[2])),
         "consolidation by a non-executor refused");
 
@@ -465,7 +465,7 @@ void test_coordination() {
   const Digest256 mda = filled(0x6D);
   std::vector<ms::Payment> pays;
   for (Byte i = 1; i <= 30; ++i) {
-    pays.push_back(ms::Payment{Output{key_owner(i), 0, 5}, std::nullopt});
+    pays.push_back(ms::Payment{Output{key_owner(i), tier::codec::kByteAsset, 5}, std::nullopt});
   }
   ms::Proposal p;
   p.kind = ms::kKindPay;

@@ -13,6 +13,7 @@
 #include "tier/codec/committee.hpp"
 #include "tier/codec/encoder.hpp"
 #include "tier/codec/hash.hpp"
+#include "tier/core/address.hpp"
 #include "tier/crypto/ed25519.hpp"
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/primitives.hpp"
@@ -417,7 +418,7 @@ Digest256 compute_network_id(std::string_view network,
   for (const auto& o : outputs) {
     e.u8(o.owner.kind);
     e.fixed(ByteSpan(o.owner.id.data(), o.owner.id.size()));
-    e.u32(o.asset_id);
+    e.fixed(ByteSpan(o.asset_id.data(), o.asset_id.size()));
     e.u64(o.amount);
   }
   // Module instances are part of the allocation identity: a different foundation
@@ -625,9 +626,14 @@ std::optional<GenesisFile> load_genesis_json(std::string_view text,
         return fail("genesis: coin \"kind\" must be 1 (key) or 3 (module)");
       }
     }
-    std::uint64_t asset_id = 0;
-    if (asset == nullptr || !parse_uint(*asset, 0xffffffffULL, asset_id)) {
-      return fail("genesis: coin \"asset\" must be in 0..2^32-1");
+    // "asset": the asset's address (bech32m under "tiera", as the wallet and
+    // the witness print it).
+    if (asset == nullptr || asset->type != JsonValue::Type::String) {
+      return fail("genesis: coin \"asset\" must be an asset address string");
+    }
+    const auto asset_id = tier::core::asset_id_from_address(asset->text);
+    if (!asset_id) {
+      return fail("genesis: coin \"asset\" is not a valid asset address");
     }
     std::uint64_t amt = 0;
     if (amount == nullptr ||
@@ -637,7 +643,7 @@ std::optional<GenesisFile> load_genesis_json(std::string_view text,
     }
     Output out;
     out.owner = coin_owner;
-    out.asset_id = static_cast<std::uint32_t>(asset_id);
+    out.asset_id = *asset_id;
     out.amount = amt;
     outputs.push_back(out);
   }

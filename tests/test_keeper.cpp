@@ -124,7 +124,7 @@ void test_bare_commit_and_frames() {
   body.network_id = filled(0x4E);
   body.inputs.emplace_back();
   body.inputs.back().coin_id = filled(0x11);
-  body.outputs.push_back(tier::codec::Output{{tier::codec::kOwnerKindSingleKey, filled(1)}, 0, 5});
+  body.outputs.push_back(tier::codec::Output{{tier::codec::kOwnerKindSingleKey, filled(1)}, tier::codec::kByteAsset, 5});
   tier::codec::Certificate cert;
   cert.tx_hash = tier::codec::transfer_tx_hash(body);
   const auto enc = kp::encode_bare_commit(body, cert);

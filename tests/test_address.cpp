@@ -64,6 +64,24 @@ int main() {
           "prefixed key address is not a module address");
   }
 
+  // --- asset addresses: same length, neither a key nor a module address ---
+  {
+    const std::string a = tier::core::asset_address_from_id(vec);
+    check(a.size() == 58, "asset address has the key address length");
+    check(a.substr(0, 52) == std::string(kVecElided).substr(0, 52) && a != kVecElided &&
+              a != tier::core::module_address_from_id(vec),
+          "asset address: same data symbols, its own checksum");
+    const auto back = tier::core::asset_id_from_address(a);
+    check(back && *back == vec, "asset address decodes to the id");
+    const auto pre = tier::core::asset_id_from_address("tiera1" + a);
+    check(pre && *pre == vec, "tiera1-prefixed form decodes too");
+    check(!tier::core::id_from_address(a), "asset address is not a key address");
+    check(!tier::core::module_id_from_address(a), "asset address is not a module address");
+    check(!tier::core::asset_id_from_address(kVecElided), "key address is not an asset address");
+    check(!tier::core::asset_id_from_address(tier::core::module_address_from_id(vec)),
+          "module address is not an asset address");
+  }
+
   // --- known vector, both forms ---
   check(tier::core::address_from_id(vec) == kVecElided,
         "elided encoding matches vector");

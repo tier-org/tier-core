@@ -32,6 +32,7 @@
 #include "paths.hpp"
 #include "session.hpp"
 #include "tier/app/registry.hpp"
+#include "tier/core/address.hpp"
 #include "tier/core/version.hpp"
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/random.hpp"
@@ -41,6 +42,7 @@
 #include "tier/codec/transfer.hpp"
 #include "tier/keeper/keeper.hpp"
 #include "tier/ledger/payment_wire.hpp"
+#include "tier/ledger/asset_name.hpp"
 #include "tier/modules/assets/assets.hpp"
 #include "tier/modules/multisig/multisig.hpp"
 #include "wallet.hpp"
@@ -76,9 +78,10 @@ int usage() {
       "                             wallet identities (a separate keystore)\n"
       "  wallet balance <label>     spendable coins by asset\n"
       "  wallet list <label>        every coin the wallet knows, with status\n"
-      "  wallet pay <label> <address> <amount> [--fee <n>] [--asset <id>] [--keep]\n"
+      "  wallet pay <label> <address> <amount> [--fee <n>] [--asset <asset>] [--keep]\n"
       "                             spend a coin through tierd, deliver the parcel\n"
-      "                             (--asset: of an asset, fee 0; the fee is TIER)\n"
+      "                             (TIER unless --asset; the fee is BYTE, so\n"
+      "                             another asset takes fee 0)\n"
       "                             (--keep: also with the recipient's keepers,\n"
       "                             where the coin is public: owner and amount)\n"
       "  wallet receive <label> [--follow] [--wait <seconds>]\n"
@@ -109,7 +112,7 @@ int usage() {
       "  wallet multisig sync|balance <signer> <multisig>\n"
       "                             fetch its coins and kept parcels from keepers\n"
       "                             (balance: then print its spendable total)\n"
-      "  wallet multisig propose <signer> <multisig> <address> <amount> [--asset <n>]\n"
+      "  wallet multisig propose <signer> <multisig> <address> <amount> [--asset <asset>]\n"
       "  wallet multisig propose <signer> <multisig> --csv <file>\n"
       "                             [--memo <text>] [--keep] - propose a payment or a\n"
       "                             payout list (\"<address>,<amount>[,<asset>]\" per\n"
@@ -130,7 +133,7 @@ int usage() {
       "                             stay on: take in parcels, apply signer set /\n"
       "                             executor changes at the threshold, and as the\n"
       "                             executor pay out approved payouts (default 10 s)\n"
-      "  wallet multisig consolidate <signer> <multisig> [--asset <n>]\n"
+      "  wallet multisig consolidate <signer> <multisig> [--asset <asset>]\n"
       "                             executor: merge up to 16 small coins into one\n"
       "  wallet multisig set-config <signer> <multisig> --threshold <n>\n"
       "                    --member <label|address>... [--keep]\n"
@@ -787,6 +790,18 @@ void resend_pending_spends(Session& session, tier::client::Wallet& w,
   }
 }
 
+// An asset as the user names it: BYTE, TIER or its asset address.
+std::string asset_text(const tier::codec::AssetId& a) { return tier::ledger::asset_name(a); }
+
+std::optional<tier::codec::AssetId> parse_asset(const std::string& v) {
+  const auto a = tier::ledger::parse_asset_name(v);
+  if (!a) {
+    std::fprintf(stderr, "tier: '%s' is not an asset (BYTE, TIER or an asset address)\n",
+                 v.c_str());
+  }
+  return a;
+}
+
 int cmd_wallet_view(const Keyring& ring, const std::vector<std::string>& args) {
   // wallet balance|list <label>
   if (args.size() != 3) {
@@ -797,7 +812,7 @@ int cmd_wallet_view(const Keyring& ring, const std::vector<std::string>& args) {
     return 1;
   }
   if (args[1] == "balance") {
-    std::map<std::uint32_t, std::uint64_t> by_asset;
+    std::map<tier::codec::AssetId, std::uint64_t> by_asset;
     for (const auto& c : w->store.spendable(w->owner_hex)) {
       by_asset[c.asset_id] += c.amount;
     }
@@ -805,18 +820,18 @@ int cmd_wallet_view(const Keyring& ring, const std::vector<std::string>& args) {
       std::printf("no spendable coins\n");
     }
     for (const auto& [asset, total] : by_asset) {
-      std::printf("asset %u: %llu\n", asset,
+      std::printf("asset %s: %llu\n", asset_text(asset).c_str(),
                   static_cast<unsigned long long>(total));
     }
     const auto pending = w->store.pending_spends(w->owner_hex);
     if (!pending.empty()) {
       std::uint64_t held = 0;
       for (const auto& c : w->store.coins()) {
-        if (c.owner_id == w->owner_hex && c.status == 1 && c.asset_id == 0) {
+        if (c.owner_id == w->owner_hex && c.status == 1 && c.asset_id == tier::codec::kTierAsset) {
           held += c.amount;
         }
       }
-      std::printf("in %zu unconfirmed spend(s): %llu (asset 0); `tier wallet "
+      std::printf("in %zu unconfirmed spend(s): %llu TIER; `tier wallet "
                   "retry %s` sends them again\n",
                   pending.size(), static_cast<unsigned long long>(held),
                   args[2].c_str());
@@ -832,8 +847,8 @@ int cmd_wallet_view(const Keyring& ring, const std::vector<std::string>& args) {
         : c.status == 1 ? "in unconfirmed spend " + c.spent_tx.substr(0, 16)
         : c.status == 2 ? std::string("spent")
                         : std::string("?");
-    std::printf("%s  asset=%u amount=%llu %s %s\n", c.coin_id.c_str(),
-                c.asset_id, static_cast<unsigned long long>(c.amount),
+    std::printf("%s  asset=%s amount=%llu %s %s\n", c.coin_id.c_str(),
+                asset_text(c.asset_id).c_str(), static_cast<unsigned long long>(c.amount),
                 c.source == 0 ? "genesis" : "tx", state.c_str());
   }
   return 0;
@@ -842,7 +857,7 @@ int cmd_wallet_view(const Keyring& ring, const std::vector<std::string>& args) {
 // Pay into a multisig (owner kind 3 = its MDA).
 int pay_to_multisig(const Keyring& ring, const std::string& label,
                     const tier::crypto::Digest256& mda, std::uint64_t amount,
-                    std::uint64_t fee, std::uint32_t asset) {
+                    std::uint64_t fee, const tier::codec::AssetId& asset) {
   auto w = wallet_for(ring, label);
   if (!w) {
     return 1;
@@ -890,8 +905,8 @@ int pay_to_multisig(const Keyring& ring, const std::string& label,
                         id->public_key(), retry_hint)) {
     return 1;
   }
-  std::printf("  paid %llu (asset %u) into multisig %s\n",
-              static_cast<unsigned long long>(amount), asset,
+  std::printf("  paid %llu %s into multisig %s\n",
+              static_cast<unsigned long long>(amount), asset_text(asset).c_str(),
               tier::client::module_address_of(mda).c_str());
   return 0;
 }
@@ -915,14 +930,14 @@ void keep_payment(Session& session, const tier::crypto::Digest256& recipient_own
 }
 
 int cmd_wallet_pay(const Keyring& ring, const std::vector<std::string>& args) {
-  // wallet pay <label> <address> <amount> [--fee <n>] [--asset <id>] [--keep]
+  // wallet pay <label> <address> <amount> [--fee <n>] [--asset <asset>] [--keep]
   if (args.size() < 5) {
     return usage();
   }
   const auto to = tier::client::parse_recipient(args[3]);
   const auto amount = parse_u64(args[4]);
   std::uint64_t fee = 0;
-  std::uint32_t asset = 0;
+  tier::codec::AssetId asset = tier::codec::kTierAsset;
   bool keep = false;
   for (std::size_t i = 5; i < args.size(); ++i) {
     if (args[i] == "--keep") {
@@ -934,11 +949,11 @@ int cmd_wallet_pay(const Keyring& ring, const std::vector<std::string>& args) {
       }
       fee = *f;
     } else if (args[i] == "--asset" && i + 1 < args.size()) {
-      const auto a = parse_u64(args[++i]);
-      if (!a || *a > 0xffffffffULL) {
-        return usage();
+      const auto a = parse_asset(args[++i]);
+      if (!a) {
+        return 2;
       }
-      asset = static_cast<std::uint32_t>(*a);
+      asset = *a;
     } else {
       return usage();
     }
@@ -1725,7 +1740,7 @@ std::optional<std::vector<std::uint8_t>> ask_registry(Session* session,
   return std::move(r->state);
 }
 
-std::optional<assets::Asset> asset_of(Session* session, std::uint32_t asset,
+std::optional<assets::Asset> asset_of(Session* session, const tier::codec::AssetId& asset,
                                              bool quiet = false) {
   const auto a = ask_registry(session, assets::query_asset(asset), quiet);
   if (!a) {
@@ -1734,16 +1749,16 @@ std::optional<assets::Asset> asset_of(Session* session, std::uint32_t asset,
   const auto v = assets::decode_asset_answer(span_of(*a));
   if (!v || !*v) {
     if (!quiet) {
-      std::fprintf(stderr, v ? "tier: no asset %u in this network\n"
-                             : "tier: the committee's answer about asset %u does not decode\n",
-                   asset);
+      std::fprintf(stderr, v ? "tier: no asset %s in this network\n"
+                             : "tier: the committee's answer about asset %s does not decode\n",
+                   asset_text(asset).c_str());
     }
     return std::nullopt;
   }
   return *v;
 }
 
-std::optional<assets::MintRecord> mint_record_of(Session* session, std::uint32_t asset,
+std::optional<assets::MintRecord> mint_record_of(Session* session, const tier::codec::AssetId& asset,
                                               std::uint64_t nonce, bool quiet = false) {
   const auto a = ask_registry(session, assets::query_mint(assets::mint_marker(asset, nonce)), quiet);
   if (!a) {
@@ -1752,7 +1767,7 @@ std::optional<assets::MintRecord> mint_record_of(Session* session, std::uint32_t
   const auto v = assets::decode_mint_answer(span_of(*a));
   if (!v || !*v) {
     if (!quiet) {
-      std::fprintf(stderr, "tier: no mint record of asset %u at nonce %llu\n", asset,
+      std::fprintf(stderr, "tier: no mint record of asset %s at nonce %llu\n", asset_text(asset).c_str(),
                    static_cast<unsigned long long>(nonce));
     }
     return std::nullopt;
@@ -1760,7 +1775,7 @@ std::optional<assets::MintRecord> mint_record_of(Session* session, std::uint32_t
   return *v;
 }
 
-std::optional<bool> frozen_in(Session* session, std::uint32_t asset,
+std::optional<bool> frozen_in(Session* session, const tier::codec::AssetId& asset,
                               const tier::ledger::Owner& owner) {
   const auto a = ask_registry(session, assets::query_frozen(asset, owner));
   return a ? assets::decode_frozen_answer(span_of(*a)) : std::nullopt;
@@ -1818,7 +1833,7 @@ std::string describe_asset_proposal(const ms::Proposal& p,
       return "?";
     }
     const auto& out = s->transfer.body.outputs.front();
-    return "asset " + std::to_string(s->asset_id) + ": seize " +
+    return "asset " + asset_text(s->asset_id) + ": seize " +
            std::to_string(s->transfer.body.inputs.size()) + " coin(s), " +
            std::to_string(out.amount) + " to " + owner_text(out.owner, keys);
   }
@@ -1826,7 +1841,7 @@ std::string describe_asset_proposal(const ms::Proposal& p,
   if (!op) {
     return "?";
   }
-  std::string s = "asset " + std::to_string(op->asset_id) + " (nonce " +
+  std::string s = "asset " + asset_text(op->asset_id) + " (nonce " +
                   std::to_string(op->nonce) + "): ";
   switch (op->op) {
     case assets::kOpUpdateMeta:
@@ -1915,7 +1930,7 @@ void keep_for_owners(Session& session, tier::client::Wallet& w,
 // transfer, hand the parcel to `to` (keys known for its recipients), keep it
 // for the rest.
 int deliver_mint(Session& session, tier::client::Wallet& w,
-                 const tier::crypto::Ed25519PublicKey& self, std::uint32_t asset,
+                 const tier::crypto::Ed25519PublicKey& self, const tier::codec::AssetId& asset,
                  std::uint64_t nonce, const std::vector<tier::crypto::Ed25519PublicKey>& to,
                  const std::string& retry_hint) {
   const auto rec = mint_record_of(&session, asset, nonce);
@@ -1923,13 +1938,13 @@ int deliver_mint(Session& session, tier::client::Wallet& w,
     return 1;
   }
   const auto t = tier::client::mint_transfer(w.genesis, nonce, *rec);
-  std::printf("delivering mint %llu of asset %u: %zu output(s)\n",
-              static_cast<unsigned long long>(nonce), asset, rec->outputs.size());
+  std::printf("delivering mint %llu of asset %s: %zu output(s)\n",
+              static_cast<unsigned long long>(nonce), asset_text(asset).c_str(), rec->outputs.size());
   const auto parcel = submit_foreign_spend(session, w, t, w.owner_hex, to, self, retry_hint);
   if (!parcel) {
     std::fprintf(stderr, "  the mint stays recorded; deliver it later with\n"
-                         "  tier wallet asset deliver <signer> %u %llu\n",
-                 asset, static_cast<unsigned long long>(nonce));
+                         "  tier wallet asset deliver <signer> %s %llu\n",
+                 asset_text(asset).c_str(), static_cast<unsigned long long>(nonce));
     return 1;
   }
   keep_for_owners(session, w, rec->outputs, *parcel);
@@ -1996,35 +2011,35 @@ int send_op(Session& session, tier::client::Wallet& w, const tier::crypto::Ed255
       break;
   }
   if (!took) {
-    std::fprintf(stderr, "tier: another op of asset %u came first; this one was not applied\n",
-                 op.asset_id);
+    std::fprintf(stderr, "tier: another op of asset %s came first; this one was not applied\n",
+                 asset_text(op.asset_id).c_str());
     return 1;
   }
   switch (op.op) {
     case assets::kOpUpdateMeta:
-      std::printf("asset %u: metadata updated\n", op.asset_id);
+      std::printf("asset %s: metadata updated\n", asset_text(op.asset_id).c_str());
       return 0;
     case assets::kOpMint: {
       std::uint64_t sum = 0;
       for (const auto& o : op.outputs) {
         sum += o.amount;
       }
-      std::printf("asset %u: mint of %llu recorded (minted in all: %llu)\n", op.asset_id,
+      std::printf("asset %s: mint of %llu recorded (minted in all: %llu)\n", asset_text(op.asset_id).c_str(),
                   static_cast<unsigned long long>(sum),
                   static_cast<unsigned long long>(after->minted));
       return deliver_mint(session, w, self, op.asset_id, op.nonce, mint_to, retry_hint);
     }
     case assets::kOpSetAuthority:
-      std::printf("asset %u: %s authority is now %s\n", op.asset_id, which_name(op.which),
+      std::printf("asset %s: %s authority is now %s\n", asset_text(op.asset_id).c_str(), which_name(op.which),
                   authority_text(op.next, no_keys).c_str());
       return 0;
     case assets::kOpFreeze:
     case assets::kOpThaw:
-      std::printf("asset %u: %s %s\n", op.asset_id, owner_text(op.owner, no_keys).c_str(),
+      std::printf("asset %s: %s %s\n", asset_text(op.asset_id).c_str(), owner_text(op.owner, no_keys).c_str(),
                   op.op == assets::kOpFreeze ? "frozen" : "thawed");
       return 0;
     default:
-      std::printf("asset %u: %s\n", op.asset_id, op.op == assets::kOpPause ? "paused" : "unpaused");
+      std::printf("asset %s: %s\n", asset_text(op.asset_id).c_str(), op.op == assets::kOpPause ? "paused" : "unpaused");
       return 0;
   }
 }
@@ -2032,7 +2047,7 @@ int send_op(Session& session, tier::client::Wallet& w, const tier::crypto::Ed255
 // Send authorized seizure `t` of `asset`; its coins go to the transfer's one
 // output (`to`: that owner's key, when known, gets the parcel).
 int send_seizure(Session& session, tier::client::Wallet& w,
-                 const tier::crypto::Ed25519PublicKey& self, std::uint32_t asset,
+                 const tier::crypto::Ed25519PublicKey& self, const tier::codec::AssetId& asset,
                  const tier::ledger::Transfer& t,
                  const std::vector<tier::crypto::Ed25519PublicKey>& to,
                  const std::string& retry_hint) {
@@ -2041,7 +2056,7 @@ int send_seizure(Session& session, tier::client::Wallet& w,
     return 1;
   }
   keep_for_owners(session, w, t.body.outputs, *parcel);
-  std::printf("asset %u: seized %llu from %zu coin(s)\n", asset,
+  std::printf("asset %s: seized %llu from %zu coin(s)\n", asset_text(asset).c_str(),
               static_cast<unsigned long long>(t.body.outputs.front().amount),
               t.body.inputs.size());
   return 0;
@@ -2087,9 +2102,9 @@ int apply_asset_proposal(Acting& a, const ms::Proposal& p, const std::string& su
     return 1;
   }
   if (asset_proposal_stale(a.session.get(), p)) {
-    std::fprintf(stderr, "tier: asset %u moved on since this proposal (another op came\n"
+    std::fprintf(stderr, "tier: asset %s moved on since this proposal (another op came\n"
                          "  first); it is stale - propose it again\n",
-                 op->asset_id);
+                 asset_text(op->asset_id).c_str());
     return 1;
   }
   return send_op(*a.session, a.wallet, a.id.public_key(), *op,
@@ -2315,7 +2330,8 @@ int cmd_multisig_create(const Keyring& ring, const std::vector<std::string>& arg
       std::printf("%s\"%s\"", i == 0 ? "" : ", ", inst.members[i].c_str());
     }
     std::printf("] }\n");
-    std::printf("  a coin owned by it: { \"module\": <index>, \"asset\": 0, \"amount\": <n> }\n");
+    std::printf("  a coin owned by it: { \"module\": <index>, \"asset\": \"%s\", \"amount\": <n> }\n",
+                tier::core::asset_address_from_id(tier::codec::kTierAsset).c_str());
   }
   return 0;
 }
@@ -2391,13 +2407,13 @@ void print_proposal_line(const tier::cli::WalletStore& store, const std::string&
   const std::size_t no = no_by.size();
   std::printf("  %s  %-8s", it.subject.substr(0, 8).c_str(), kind_name(p.kind));
   if (p.kind == ms::kKindPay) {
-    std::map<std::uint32_t, std::uint64_t> total;
+    std::map<tier::codec::AssetId, std::uint64_t> total;
     for (const auto& x : full->payments) {
       total[x.output.asset_id] += x.output.amount;
     }
     std::printf(" %u payment(s)", p.payments);
     for (const auto& [asset, sum] : total) {
-      std::printf(" %llu(asset %u)", static_cast<unsigned long long>(sum), asset);
+      std::printf(" %llu(asset %s)", static_cast<unsigned long long>(sum), asset_text(asset).c_str());
     }
     if (!full->complete) {
       std::printf(" [payments missing]");
@@ -2509,8 +2525,8 @@ int cmd_multisig_proposal(const Keyring& ring, const std::vector<std::string>& a
                 static_cast<unsigned long long>(p.slot),
                 full->complete ? "" : " - payments not all here yet");
     for (const auto& x : full->payments) {
-      std::printf("    %llu (asset %u) to %s\n", static_cast<unsigned long long>(x.output.amount),
-                  x.output.asset_id, payee_of(x, keys).c_str());
+      std::printf("    %llu (asset %s) to %s\n", static_cast<unsigned long long>(x.output.amount),
+                  asset_text(x.output.asset_id).c_str(), payee_of(x, keys).c_str());
     }
   } else if (p.kind == ms::kKindRotate) {
     std::printf("  new signers: ");
@@ -2546,7 +2562,7 @@ int cmd_multisig_sync(const Keyring& ring, const std::vector<std::string>& args)
     return 1;
   }
   if (args[2] == "balance") {
-    std::map<std::uint32_t, std::uint64_t> by_asset;
+    std::map<tier::codec::AssetId, std::uint64_t> by_asset;
     std::uint64_t held = 0;
     for (const auto& c : a->wallet.store.coins()) {
       if (c.owner_id != mda_hex(*a)) {
@@ -2562,7 +2578,7 @@ int cmd_multisig_sync(const Keyring& ring, const std::vector<std::string>& args)
       std::printf("no spendable coins\n");
     }
     for (const auto& [asset, total] : by_asset) {
-      std::printf("asset %u: %llu\n", asset, static_cast<unsigned long long>(total));
+      std::printf("asset %s: %llu\n", asset_text(asset).c_str(), static_cast<unsigned long long>(total));
     }
     if (held > 0) {
       std::printf("in unconfirmed spends: %llu\n", static_cast<unsigned long long>(held));
@@ -2638,7 +2654,7 @@ int put_proposal(Acting& a, ms::Proposal p, const std::vector<ms::Payment>& paym
 }
 
 int cmd_multisig_propose(const Keyring& ring, const std::vector<std::string>& args) {
-  // propose <signer> <multisig> <address> <amount> [--asset <n>] | --csv <file>
+  // propose <signer> <multisig> <address> <amount> [--asset <asset>] | --csv <file>
   //   [--memo <text>] [--keep]
   if (args.size() < 6) {
     return usage();
@@ -2671,11 +2687,12 @@ int cmd_multisig_propose(const Keyring& ring, const std::vector<std::string>& ar
       return usage();
     }
     const auto amount = parse_u64(rest[1]);
-    const auto asset_id = asset ? parse_u64(*asset) : std::optional<std::uint64_t>(0);
-    const auto pay = amount && asset_id && *asset_id <= 0xffffffffULL
-                         ? tier::client::payment_to(rest[0], *amount,
-                                                    static_cast<std::uint32_t>(*asset_id))
-                         : std::nullopt;
+    const auto asset_id =
+        asset ? parse_asset(*asset) : std::optional<tier::codec::AssetId>(tier::codec::kTierAsset);
+    if (!asset_id) {
+      return 2;
+    }
+    const auto pay = amount ? tier::client::payment_to(rest[0], *amount, *asset_id) : std::nullopt;
     if (!pay) {
       std::fputs("tier: need a tier (person or multisig) address and a positive amount\n",
                  stderr);
@@ -2920,17 +2937,20 @@ int cmd_multisig_execute(const Keyring& ring, const std::vector<std::string>& ar
 }
 
 int cmd_multisig_consolidate(const Keyring& ring, const std::vector<std::string>& args) {
-  // consolidate <signer> <multisig> [--asset <n>]
+  // consolidate <signer> <multisig> [--asset <asset>]
   if (args.size() < 5) {
     return usage();
   }
   std::vector<std::string> rest(args.begin() + 5, args.end());
   const auto asset = flag_value(rest, "--asset");
-  const auto asset_id = asset ? parse_u64(*asset) : std::optional<std::uint64_t>(0);
-  if (!rest.empty() || !asset_id || *asset_id > 0xffffffffULL) {
+  if (!rest.empty()) {
     return usage();
   }
-  const auto asset_u32 = static_cast<std::uint32_t>(*asset_id);
+  const auto asset_id =
+      asset ? parse_asset(*asset) : std::optional<tier::codec::AssetId>(tier::codec::kTierAsset);
+  if (!asset_id) {
+    return 2;
+  }
   const auto ref = resolve_multisig(args[4]);
   if (!ref) {
     return 1;
@@ -2945,7 +2965,7 @@ int cmd_multisig_consolidate(const Keyring& ring, const std::vector<std::string>
   resend_pending_spends(*a->session, a->wallet, owner, a->id.public_key(), hint);
   std::string err;
   const auto spend = tier::client::plan_multisig_consolidation(
-      a->wallet, a->cfg, asset_u32, a->id, err);
+      a->wallet, a->cfg, *asset_id, a->id, err);
   if (!spend) {
     std::fprintf(stderr, "tier: %s\n", err.c_str());
     return 1;
@@ -3202,15 +3222,6 @@ int cmd_multisig_run(const Keyring& ring, const std::vector<std::string>& args) 
 
 // ---- tier wallet asset ----
 
-std::optional<std::uint32_t> parse_asset(const std::string& v) {
-  const auto n = parse_u64(v);
-  if (!n || *n > 0xffffffffULL) {
-    std::fprintf(stderr, "tier: '%s' is not an asset id\n", v.c_str());
-    return std::nullopt;
-  }
-  return static_cast<std::uint32_t>(*n);
-}
-
 std::optional<tier::crypto::Digest256> parse_metadata_hash(const std::string& v) {
   if (v == "none") {
     return tier::crypto::Digest256{};
@@ -3263,12 +3274,12 @@ bool authority_live(const assets::Authority& a) {
 // authority of the asset): with its own key - signed and sent at once - or,
 // when `authority` is a multisig it is a signer of, as an asset proposal
 // to the other signers, applied once the threshold approves.
-int authorize_op(const Keyring& ring, const std::string& signer, std::uint32_t asset,
+int authorize_op(const Keyring& ring, const std::string& signer, const tier::codec::AssetId& asset,
                  const std::optional<assets::Authority>& authority, const char* role,
                  const std::vector<std::uint8_t>& signed_bytes,
                  const std::vector<tier::crypto::Ed25519PublicKey>& mint_to) {
   if (!authority) {
-    std::fprintf(stderr, "tier: asset %u has no %s authority (renounced)\n", asset, role);
+    std::fprintf(stderr, "tier: asset %s has no %s authority (renounced)\n", asset_text(asset).c_str(), role);
     return 1;
   }
   const auto op = assets::decode_op_signed(span_of(signed_bytes));
@@ -3284,7 +3295,7 @@ int authorize_op(const Keyring& ring, const std::string& signer, std::uint32_t a
         ref.label = m->label;
       }
     }
-    std::printf("the %s authority of asset %u is multisig %s: proposing\n", role, asset,
+    std::printf("the %s authority of asset %s is multisig %s: proposing\n", role, asset_text(asset).c_str(),
                 display_name(ref).c_str());
     auto a = act_as(ring, signer, ref);
     if (!a) {
@@ -3303,8 +3314,8 @@ int authorize_op(const Keyring& ring, const std::string& signer, std::uint32_t a
     return 1;
   }
   if (entry->pubkey != authority->id) {
-    std::fprintf(stderr, "tier: '%s' is not the %s authority of asset %u (that is %s)\n",
-                 signer.c_str(), role, asset, authority_text(authority, ring.list()).c_str());
+    std::fprintf(stderr, "tier: '%s' is not the %s authority of asset %s (that is %s)\n",
+                 signer.c_str(), role, asset_text(asset).c_str(), authority_text(authority, ring.list()).c_str());
     return 1;
   }
   auto w = wallet_for(ring, signer);
@@ -3449,15 +3460,11 @@ int cmd_asset_create(const Keyring& ring, const std::vector<std::string>& args) 
               kRegistryWaitMs / 1000);
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(kRegistryWaitMs);
+  const auto asset = assets::compute_asset_id(p.creator, p.seed);
   while (std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    const auto a = ask_registry(&*session, assets::query_lookup(p.creator, p.seed), true);
-    const auto v = a ? assets::decode_lookup_answer(span_of(*a)) : std::nullopt;
-    if (v && *v) {
-      const std::uint32_t asset = **v;
-      std::printf("asset %s created: asset %u\n  address: %s\n", p.meta.ticker.c_str(),
-                  asset,
-                  tier::client::to_hex(assets::asset_address(asset, p.creator, p.seed)).c_str());
+    if (asset_of(&*session, asset, true)) {
+      std::printf("asset %s created: %s\n", p.meta.ticker.c_str(), asset_text(asset).c_str());
       return 0;
     }
   }
@@ -3487,7 +3494,7 @@ int cmd_asset_show(const Keyring& ring, const std::vector<std::string>& args) {
       caps += caps.empty() ? n : std::string(", ") + n;
     }
   }
-  std::printf("asset %u: %s\n", i->asset_id, i->meta.ticker.c_str());
+  std::printf("asset %s: %s\n", asset_text(i->asset_id).c_str(), i->meta.ticker.c_str());
   std::printf("  name: %s\n  uri: %s\n  metadata hash: %s\n", i->meta.name.c_str(),
               i->meta.uri.c_str(),
               i->meta.metadata_hash == tier::crypto::Digest256{}
@@ -3500,8 +3507,7 @@ int cmd_asset_show(const Keyring& ring, const std::vector<std::string>& args) {
   std::printf("  max supply: %s\n  minted: %llu\n  paused: %s\n",
               i->max_supply ? std::to_string(*i->max_supply).c_str() : "no cap",
               static_cast<unsigned long long>(i->minted), i->paused ? "yes" : "no");
-  std::printf("  creator: %s\n  address: %s\n", who(keys, i->creator).c_str(),
-              tier::client::to_hex(assets::asset_address(*i)).c_str());
+  std::printf("  creator: %s\n", who(keys, i->creator).c_str());
   std::printf("  mint authority: %s\n  freeze authority: %s\n  update authority: %s\n",
               authority_text(i->mint_authority, keys).c_str(),
               authority_text(i->freeze_authority, keys).c_str(),
@@ -3679,13 +3685,13 @@ int cmd_asset_authority(const Keyring& ring, const std::vector<std::string>& arg
   if (args[6] == "none") {
     if (!yes) {
       std::fprintf(stderr,
-                   "tier: renouncing the %s authority is final: nobody can ever %s asset %u\n"
+                   "tier: renouncing the %s authority is final: nobody can ever %s asset %s\n"
                    "  again. Add --yes to do it.\n",
                    role.c_str(),
                    which == assets::kWhichMint     ? "mint"
                    : which == assets::kWhichFreeze ? "freeze, thaw, pause or seize"
                                                 : "update the metadata of",
-                   *asset);
+                   asset_text(*asset).c_str());
       return 2;
     }
   } else {
@@ -3736,13 +3742,13 @@ int cmd_asset_freeze(const Keyring& ring, const std::vector<std::string>& args) 
     return 1;
   }
   if ((inst->caps & assets::kCapFreezable) == 0) {
-    std::fprintf(stderr, "tier: asset %u is not freezable\n", *asset);
+    std::fprintf(stderr, "tier: asset %s is not freezable\n", asset_text(*asset).c_str());
     return 1;
   }
   const auto now = frozen_in(nullptr, *asset, owner);
   if (now && *now == freeze) {
-    std::fprintf(stderr, "tier: %s is %s for asset %u already\n", args[5].c_str(),
-                 freeze ? "frozen" : "not frozen", *asset);
+    std::fprintf(stderr, "tier: %s is %s for asset %s already\n", args[5].c_str(),
+                 freeze ? "frozen" : "not frozen", asset_text(*asset).c_str());
     return 1;
   }
   return authorize_op(
@@ -3765,11 +3771,11 @@ int cmd_asset_pause(const Keyring& ring, const std::vector<std::string>& args) {
     return 1;
   }
   if ((inst->caps & assets::kCapPausable) == 0) {
-    std::fprintf(stderr, "tier: asset %u is not pausable\n", *asset);
+    std::fprintf(stderr, "tier: asset %s is not pausable\n", asset_text(*asset).c_str());
     return 1;
   }
   if (inst->paused == pause) {
-    std::fprintf(stderr, "tier: asset %u is %s already\n", *asset, pause ? "paused" : "not paused");
+    std::fprintf(stderr, "tier: asset %s is %s already\n", asset_text(*asset).c_str(), pause ? "paused" : "not paused");
     return 1;
   }
   return authorize_op(ring, args[3], *asset, inst->freeze_authority, "freeze",
@@ -3841,11 +3847,11 @@ int cmd_asset_seize(const Keyring& ring, const std::vector<std::string>& args) {
     return 1;
   }
   if ((inst->caps & assets::kCapSeizable) == 0) {
-    std::fprintf(stderr, "tier: asset %u is not seizable\n", *asset);
+    std::fprintf(stderr, "tier: asset %s is not seizable\n", asset_text(*asset).c_str());
     return 1;
   }
   if (!inst->freeze_authority) {
-    std::fprintf(stderr, "tier: asset %u has no freeze authority (renounced)\n", *asset);
+    std::fprintf(stderr, "tier: asset %s has no freeze authority (renounced)\n", asset_text(*asset).c_str());
     return 1;
   }
   auto w = wallet_for(ring, signer);
@@ -3882,15 +3888,15 @@ int cmd_asset_seize(const Keyring& ring, const std::vector<std::string>& args) {
       return 1;
     }
     if (c->coin.asset_id != *asset) {
-      std::fprintf(stderr, "tier: coin %s is asset %u, not %u\n", id_hex.c_str(),
-                   c->coin.asset_id, *asset);
+      std::fprintf(stderr, "tier: coin %s is asset %s, not %s\n", id_hex.c_str(),
+                   asset_text(c->coin.asset_id).c_str(), asset_text(*asset).c_str());
       return 2;
     }
     const auto frozen = frozen_in(nullptr, *asset, c->coin.owner);
     if (frozen && !*frozen) {
-      std::fprintf(stderr, "tier: the owner of coin %s is not frozen for asset %u (freeze it\n"
+      std::fprintf(stderr, "tier: the owner of coin %s is not frozen for asset %s (freeze it\n"
                            "  first: tier wallet asset freeze)\n",
-                   id_hex.c_str(), *asset);
+                   id_hex.c_str(), asset_text(*asset).c_str());
       return 1;
     }
     coins.push_back(std::move(*c));
@@ -3909,7 +3915,7 @@ int cmd_asset_seize(const Keyring& ring, const std::vector<std::string>& args) {
     if (const auto m = w->store.multisig_by_mda(tier::client::to_hex(ref.mda))) {
       ref.label = m->label;
     }
-    std::printf("the freeze authority of asset %u is multisig %s: proposing\n", *asset,
+    std::printf("the freeze authority of asset %s is multisig %s: proposing\n", asset_text(*asset).c_str(),
                 display_name(ref).c_str());
     ms::Proposal p;
     p.kind = ms::kKindSeize;
@@ -3929,8 +3935,8 @@ int cmd_asset_seize(const Keyring& ring, const std::vector<std::string>& args) {
   }
   const auto entry = ring.find(signer);
   if (!entry || entry->pubkey != authority.id) {
-    std::fprintf(stderr, "tier: '%s' is not the freeze authority of asset %u (that is %s)\n",
-                 signer.c_str(), *asset, authority_text(authority, ring.list()).c_str());
+    std::fprintf(stderr, "tier: '%s' is not the freeze authority of asset %s (that is %s)\n",
+                 signer.c_str(), asset_text(*asset).c_str(), authority_text(authority, ring.list()).c_str());
     return 1;
   }
   const auto id = unlock(ring, signer);
@@ -3987,8 +3993,8 @@ int cmd_asset_burn(const Keyring& ring, const std::vector<std::string>& args) {
                         retry_hint)) {
     return 1;
   }
-  std::printf("  burned %llu of asset %u (sent to the burn address; nobody can spend it)\n",
-              static_cast<unsigned long long>(*amount), *asset);
+  std::printf("  burned %llu of asset %s (sent to the burn address; nobody can spend it)\n",
+              static_cast<unsigned long long>(*amount), asset_text(*asset).c_str());
   return 0;
 }
 

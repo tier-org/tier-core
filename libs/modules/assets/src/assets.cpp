@@ -23,37 +23,22 @@ constexpr std::size_t kKeyLen = 32;
 constexpr std::size_t kSigLen = tier::crypto::kEd25519SignatureSize;
 constexpr std::size_t kMaxApprovals = ms::kMaxMembers;
 
-constexpr std::string_view kAddressDomain = "tier-asset-v1";
+constexpr std::string_view kIdDomain = "tier-asset-v1";
 constexpr std::string_view kCreateDomain = "tier-asset-create-v1";
 constexpr std::string_view kOpDomain = "tier-asset-op-v1";
 constexpr std::string_view kMintDomain = "tier-mint-v1";
 constexpr std::string_view kSeizeDomain = "tier-seize-v1";
 
 // State keys.
-constexpr Byte kKeyNext = 'S';        // 'S' -> the next asset_id (u32)
-constexpr Byte kKeyAsset = 'I';  // 'I' asset:4 -> record
-constexpr Byte kKeyLookup = 'A';      // 'A' creator:32 seed:32 -> asset:4
-constexpr Byte kKeyMint = 'N';        // 'N' marker:32 -> mint record
-constexpr Byte kKeyFrozen = 'F';      // 'F' asset:4 kind:1 id:32 -> [1]
+constexpr Byte kKeyAsset = 'I';   // 'I' asset:32 -> record
+constexpr Byte kKeyMint = 'N';    // 'N' marker:32 -> mint record
+constexpr Byte kKeyFrozen = 'F';  // 'F' asset:32 kind:1 id:32 -> [1]
 
 ByteSpan span(const Bytes& b) { return ByteSpan(b.data(), b.size()); }
 
-void put_u32(Bytes& k, std::uint32_t v) {
-  for (int s = 24; s >= 0; s -= 8) {
-    k.push_back(static_cast<Byte>(v >> s));
-  }
-}
-
-Bytes asset_key(std::uint32_t asset_id) {
+Bytes asset_key(const AssetId& asset_id) {
   Bytes k{kKeyAsset};
-  put_u32(k, asset_id);
-  return k;
-}
-
-Bytes lookup_key(const Ed25519PublicKey& creator, const Digest256& seed) {
-  Bytes k{kKeyLookup};
-  k.insert(k.end(), creator.begin(), creator.end());
-  k.insert(k.end(), seed.begin(), seed.end());
+  k.insert(k.end(), asset_id.begin(), asset_id.end());
   return k;
 }
 
@@ -63,9 +48,9 @@ Bytes mint_key(const Digest256& marker) {
   return k;
 }
 
-Bytes frozen_key(std::uint32_t asset_id, const Owner& owner) {
+Bytes frozen_key(const AssetId& asset_id, const Owner& owner) {
   Bytes k{kKeyFrozen};
-  put_u32(k, asset_id);
+  k.insert(k.end(), asset_id.begin(), asset_id.end());
   k.push_back(owner.kind);
   k.insert(k.end(), owner.id.begin(), owner.id.end());
   return k;
@@ -217,7 +202,7 @@ void put_mint_outputs(Encoder& e, const std::vector<Output>& outs) {
   }
 }
 
-std::vector<Output> get_mint_outputs(Decoder& d, std::uint32_t asset_id) {
+std::vector<Output> get_mint_outputs(Decoder& d, const AssetId& asset_id) {
   const std::size_t n = d.count_u8(kMaxMintOutputs);
   if (n == 0) {
     throw CodecError("assets: empty mint");
@@ -274,13 +259,16 @@ CreateParams get_params(Decoder& d) {
 
 // ---- Records ----
 
+// A created asset's id is the hash of its creator and seed; a built-in one has
+// its reserved id.
 bool valid_record(const Asset& i) {
-  return i.decimals <= kMaxDecimals && (i.caps & ~kCapsKnown) == 0 &&
+  return (is_builtin(i.asset_id) || i.asset_id == compute_asset_id(i.creator, i.seed)) &&
+         i.decimals <= kMaxDecimals && (i.caps & ~kCapsKnown) == 0 &&
          (!i.max_supply || i.minted <= *i.max_supply) && valid_meta(i.meta);
 }
 
 void put_asset(Encoder& e, const Asset& i) {
-  e.u32(i.asset_id);
+  e.fixed(i.asset_id);
   e.fixed(i.creator);
   e.fixed(i.seed);
   e.u8(i.decimals);
@@ -297,7 +285,7 @@ void put_asset(Encoder& e, const Asset& i) {
 
 Asset get_asset(Decoder& d) {
   Asset i;
-  i.asset_id = d.u32();
+  i.asset_id = d.fixed<kKeyLen>();
   i.creator = d.fixed<kKeyLen>();
   i.seed = d.fixed<kKeyLen>();
   i.decimals = d.u8();
@@ -388,19 +376,9 @@ bool op_create(Overlay& o, Decoder& d, ByteSpan request) {
       !authority_exists(o, p.update_authority)) {
     return false;
   }
-  const Bytes lk = lookup_key(p.creator, p.seed);
-  if (o.get(span(lk))) {
+  const AssetId id = compute_asset_id(p.creator, p.seed);
+  if (is_builtin(id) || o.get(span(asset_key(id)))) {
     return false;  // one asset per (creator, seed)
-  }
-  std::uint32_t id = 1;  // 0 is TIER
-  const Bytes nk{kKeyNext};
-  if (const auto v = o.get(span(nk))) {
-    Decoder nd(span(*v));
-    id = nd.u32();
-    nd.expect_end();
-  }
-  if (id == std::numeric_limits<std::uint32_t>::max()) {
-    return false;
   }
   Asset i;
   i.asset_id = id;
@@ -414,22 +392,19 @@ bool op_create(Overlay& o, Decoder& d, ByteSpan request) {
   i.freeze_authority = p.freeze_authority;
   i.update_authority = p.update_authority;
   put_record(o, i);
-  Bytes asset;
-  put_u32(asset, id);
-  o.put(span(lk), span(asset));
-  Bytes next;
-  put_u32(next, id + 1);
-  o.put(span(nk), span(next));
   return true;
 }
 
-// The common head of an authority op: [asset:4][nonce:8]; the asset when
-// it exists, is not TIER and the nonce is its current one.
+// The common head of an authority op: [asset:32][nonce:8]; the asset when
+// it exists, is not built in (BYTE, TIER) and the nonce is its current one.
 std::optional<Asset> head(const StateView& s, Decoder& d) {
-  const std::uint32_t asset_id = d.u32();
+  const AssetId asset_id = d.fixed<kKeyLen>();
   const std::uint64_t nonce = d.u64();
+  if (is_builtin(asset_id)) {
+    return std::nullopt;
+  }
   auto inst = read_asset(s, asset_id);
-  if (!inst || asset_id == kTierAsset || inst->nonce != nonce) {
+  if (!inst || inst->nonce != nonce) {
     return std::nullopt;
   }
   return inst;
@@ -494,7 +469,7 @@ bool op_mint(Overlay& o, Decoder& d, ByteSpan request) {
   }
   const Digest256 marker = mint_marker(inst->asset_id, inst->nonce);
   Encoder e;
-  e.u32(inst->asset_id);
+  e.fixed(inst->asset_id);
   put_mint_outputs(e, outs);
   o.put(span(mint_key(marker)), e.bytes());
   inst->minted = minted;
@@ -571,7 +546,7 @@ bool op_pause(Overlay& o, Decoder& d, ByteSpan request, bool pause) {
 }
 
 // The asset a seizure in `transfer` names, if it carries one.
-std::optional<std::uint32_t> seize_asset(const tier::ledger::Transfer& transfer) {
+std::optional<AssetId> seize_asset(const tier::ledger::Transfer& transfer) {
   for (const auto& a : transfer.module_auths) {
     if (a.module_id != assets_id()) {
       continue;
@@ -581,7 +556,8 @@ std::optional<std::uint32_t> seize_asset(const tier::ledger::Transfer& transfer)
       if (d.u8() != kSpendSeize) {
         return std::nullopt;
       }
-      return d.u32();
+      const AssetId id = d.fixed<kKeyLen>();
+      return id;
     } catch (const CodecError&) {
       return std::nullopt;
     }
@@ -614,23 +590,23 @@ Owner burn_owner() { return Owner{tier::codec::kOwnerKindModule, burn_address()}
 
 // ---- Records ----
 
-Digest256 asset_address(std::uint32_t asset_id, const Ed25519PublicKey& creator,
-                             const Digest256& seed) {
+AssetId compute_asset_id(const Ed25519PublicKey& creator, const Digest256& seed) {
   Encoder e;
-  e.u32(asset_id);
   e.fixed(creator);
   e.fixed(seed);
-  const Digest256 h = tier::codec::tagged_hash(kAddressDomain, e.bytes());
-  Digest256 a{};
-  Bytes id;
-  put_u32(id, asset_id);
-  std::copy(id.begin(), id.end(), a.begin());
-  std::copy_n(h.begin(), a.size() - id.size(), a.begin() + static_cast<std::ptrdiff_t>(id.size()));
-  return a;
+  return tier::codec::tagged_hash(kIdDomain, e.bytes());
 }
 
-Digest256 asset_address(const Asset& i) {
-  return asset_address(i.asset_id, i.creator, i.seed);
+const Asset& byte_asset() {
+  static const Asset b = [] {
+    Asset i;
+    i.asset_id = kByteAsset;
+    i.decimals = kByteDecimals;
+    i.meta.ticker = "BYTE";
+    i.meta.name = "Byte";
+    return i;
+  }();
+  return b;
 }
 
 const Asset& tier_asset() {
@@ -647,7 +623,10 @@ const Asset& tier_asset() {
   return t;
 }
 
-std::optional<Asset> read_asset(const StateView& s, std::uint32_t asset_id) {
+std::optional<Asset> read_asset(const StateView& s, const AssetId& asset_id) {
+  if (asset_id == kByteAsset) {
+    return byte_asset();
+  }
   if (asset_id == kTierAsset) {
     return tier_asset();
   }
@@ -661,13 +640,13 @@ std::optional<Asset> read_asset(const StateView& s, std::uint32_t asset_id) {
   return i;
 }
 
-bool is_frozen(const StateView& s, std::uint32_t asset_id, const Owner& owner) {
+bool is_frozen(const StateView& s, const AssetId& asset_id, const Owner& owner) {
   return s.get(span(frozen_key(asset_id, owner))).has_value();
 }
 
-Digest256 mint_marker(std::uint32_t asset_id, std::uint64_t nonce) {
+Digest256 mint_marker(const AssetId& asset_id, std::uint64_t nonce) {
   Encoder e;
-  e.u32(asset_id);
+  e.fixed(asset_id);
   e.u64(nonce);
   return tier::codec::tagged_hash(kMintDomain, e.bytes());
 }
@@ -679,7 +658,7 @@ std::optional<MintRecord> read_mint(const StateView& s, const Digest256& marker)
   }
   Decoder d(span(*v));
   MintRecord r;
-  r.asset_id = d.u32();
+  r.asset_id = d.fixed<kKeyLen>();
   r.outputs = get_mint_outputs(d, r.asset_id);
   d.expect_end();
   return r;
@@ -719,30 +698,30 @@ Digest256 op_digest(ByteSpan signed_bytes) {
 
 namespace {
 
-Encoder op_head(std::uint8_t op, std::uint32_t asset_id, std::uint64_t nonce) {
+Encoder op_head(std::uint8_t op, const AssetId& asset_id, std::uint64_t nonce) {
   Encoder e;
   e.u8(op);
-  e.u32(asset_id);
+  e.fixed(asset_id);
   e.u64(nonce);
   return e;
 }
 
 }  // namespace
 
-Bytes update_meta_signed(std::uint32_t asset_id, std::uint64_t nonce, const Metadata& meta) {
+Bytes update_meta_signed(const AssetId& asset_id, std::uint64_t nonce, const Metadata& meta) {
   Encoder e = op_head(kOpUpdateMeta, asset_id, nonce);
   put_meta(e, meta);
   return e.take();
 }
 
-Bytes mint_signed(std::uint32_t asset_id, std::uint64_t nonce,
+Bytes mint_signed(const AssetId& asset_id, std::uint64_t nonce,
                   const std::vector<Output>& outputs) {
   Encoder e = op_head(kOpMint, asset_id, nonce);
   put_mint_outputs(e, outputs);
   return e.take();
 }
 
-Bytes set_authority_signed(std::uint32_t asset_id, std::uint64_t nonce, std::uint8_t which,
+Bytes set_authority_signed(const AssetId& asset_id, std::uint64_t nonce, std::uint8_t which,
                            const std::optional<Authority>& next) {
   Encoder e = op_head(kOpSetAuthority, asset_id, nonce);
   e.u8(which);
@@ -750,14 +729,14 @@ Bytes set_authority_signed(std::uint32_t asset_id, std::uint64_t nonce, std::uin
   return e.take();
 }
 
-Bytes freeze_signed(std::uint8_t op, std::uint32_t asset_id, std::uint64_t nonce,
+Bytes freeze_signed(std::uint8_t op, const AssetId& asset_id, std::uint64_t nonce,
                     const Owner& owner) {
   Encoder e = op_head(op, asset_id, nonce);
   tier::codec::encode_owner(e, owner);
   return e.take();
 }
 
-Bytes pause_signed(std::uint8_t op, std::uint32_t asset_id, std::uint64_t nonce) {
+Bytes pause_signed(std::uint8_t op, const AssetId& asset_id, std::uint64_t nonce) {
   Encoder e = op_head(op, asset_id, nonce);
   return e.take();
 }
@@ -779,7 +758,7 @@ std::optional<OpView> decode_op_signed(ByteSpan signed_bytes) {
     if (!is_asset_op(v.op) || v.op == kOpCreate) {
       return std::nullopt;
     }
-    v.asset_id = d.u32();
+    v.asset_id = d.fixed<kKeyLen>();
     v.nonce = d.u64();
     switch (v.op) {
       case kOpUpdateMeta:
@@ -855,25 +834,17 @@ tier::state::ApplyResult apply(const StateView& state, ByteSpan request) {
 
 // ---- Queries ----
 
-Bytes query_asset(std::uint32_t asset_id) {
+Bytes query_asset(const AssetId& asset_id) {
   Encoder e;
   e.u8(kQueryAsset);
-  e.u32(asset_id);
+  e.fixed(asset_id);
   return e.take();
 }
 
-Bytes query_lookup(const Ed25519PublicKey& creator, const Digest256& seed) {
-  Encoder e;
-  e.u8(kQueryLookup);
-  e.fixed(creator);
-  e.fixed(seed);
-  return e.take();
-}
-
-Bytes query_frozen(std::uint32_t asset_id, const Owner& owner) {
+Bytes query_frozen(const AssetId& asset_id, const Owner& owner) {
   Encoder e;
   e.u8(kQueryFrozen);
-  e.u32(asset_id);
+  e.fixed(asset_id);
   tier::codec::encode_owner(e, owner);
   return e.take();
 }
@@ -891,7 +862,7 @@ std::optional<Bytes> answer_query(const StateView& s, ByteSpan query) {
     Encoder e;
     switch (d.u8()) {
       case kQueryAsset: {
-        const std::uint32_t id = d.u32();
+        const AssetId id = d.fixed<kKeyLen>();
         d.expect_end();
         const auto i = read_asset(s, id);
         e.boolean(i.has_value());
@@ -900,19 +871,8 @@ std::optional<Bytes> answer_query(const StateView& s, ByteSpan query) {
         }
         break;
       }
-      case kQueryLookup: {
-        const Ed25519PublicKey creator = d.fixed<kKeyLen>();
-        const Digest256 seed = d.fixed<kKeyLen>();
-        d.expect_end();
-        const auto v = s.get(span(lookup_key(creator, seed)));
-        e.boolean(v.has_value());
-        if (v) {
-          e.fixed(span(*v));
-        }
-        break;
-      }
       case kQueryFrozen: {
-        const std::uint32_t id = d.u32();
+        const AssetId id = d.fixed<kKeyLen>();
         const Owner owner = tier::codec::decode_owner(d);
         d.expect_end();
         e.boolean(is_frozen(s, id, owner));
@@ -924,7 +884,7 @@ std::optional<Bytes> answer_query(const StateView& s, ByteSpan query) {
         const auto r = read_mint(s, marker);
         e.boolean(r.has_value());
         if (r) {
-          e.u32(r->asset_id);
+          e.fixed(r->asset_id);
           put_mint_outputs(e, r->outputs);
         }
         break;
@@ -970,21 +930,6 @@ std::optional<std::optional<Asset>> decode_asset_answer(ByteSpan b) {
   }
 }
 
-std::optional<std::optional<std::uint32_t>> decode_lookup_answer(ByteSpan b) {
-  try {
-    Decoder d(b);
-    if (!d.boolean()) {
-      d.expect_end();
-      return std::optional<std::uint32_t>{};
-    }
-    const std::uint32_t id = d.u32();
-    d.expect_end();
-    return std::optional<std::uint32_t>{id};
-  } catch (const CodecError&) {
-    return std::nullopt;
-  }
-}
-
 std::optional<bool> decode_frozen_answer(ByteSpan b) {
   try {
     Decoder d(b);
@@ -1004,7 +949,7 @@ std::optional<std::optional<MintRecord>> decode_mint_answer(ByteSpan b) {
       return std::optional<MintRecord>{};
     }
     MintRecord r;
-    r.asset_id = d.u32();
+    r.asset_id = d.fixed<kKeyLen>();
     r.outputs = get_mint_outputs(d, r.asset_id);
     d.expect_end();
     return std::optional<MintRecord>{std::move(r)};
@@ -1037,18 +982,18 @@ std::optional<tier::ledger::IssuedValue> issued(const StateView& s, const Digest
 
 Bytes encode_mint_auth() { return Bytes{kSpendMint}; }
 
-Digest256 seize_digest(std::uint32_t asset_id, const Digest256& tx_hash) {
+Digest256 seize_digest(const AssetId& asset_id, const Digest256& tx_hash) {
   Encoder e;
-  e.u32(asset_id);
+  e.fixed(asset_id);
   e.fixed(tx_hash);
   return tier::codec::tagged_hash(kSeizeDomain, e.bytes());
 }
 
-Bytes encode_seize_auth(std::uint32_t asset_id, const Authority& authority,
+Bytes encode_seize_auth(const AssetId& asset_id, const Authority& authority,
                         const AuthProof& proof) {
   Encoder e;
   e.u8(kSpendSeize);
-  e.u32(asset_id);
+  e.fixed(asset_id);
   put_proof(e, authority, proof);
   return e.take();
 }
@@ -1092,7 +1037,7 @@ bool verify_spend(const StateView& s, const tier::codec::TransferBody& body,
       if (spends_marker) {
         return false;
       }
-      const std::uint32_t asset_id = d.u32();
+      const AssetId asset_id = d.fixed<kKeyLen>();
       const auto inst = read_asset(s, asset_id);
       if (!inst || (inst->caps & kCapSeizable) == 0 || !inst->freeze_authority) {
         return false;

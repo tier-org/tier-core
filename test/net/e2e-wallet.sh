@@ -116,10 +116,10 @@ add_user() {  # $1 = service, $2 = seed hex
     | sed -n 's/^user \([0-9a-f]\{64\}\).*/\1/p' | head -n1
 }
 
-# Spendable asset-0 total a wallet reports (0 if none).
+# Spendable TIER total a wallet reports (0 if none).
 balance0() {  # $1 = service, $2 = seed path, $3 = db path
   compose exec -T "$1" tierctl wallet balance --key "$2" --wallet "$3" \
-    2>/dev/null | sed -n 's/^asset 0: \([0-9]*\)/\1/p' | head -n1
+    2>/dev/null | sed -n 's/^asset TIER: \([0-9]*\)/\1/p' | head -n1
 }
 
 poll_balance0() {  # $1 svc, $2 seed, $3 db, $4 want -> 0 if reached

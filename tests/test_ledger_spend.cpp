@@ -135,7 +135,7 @@ tier::ledger::Transfer build_transaction_spend(const Committee& c,
   pin.source = tier::codec::InputSource::genesis;
   pin.genesis_index = 0;
   parent.inputs = {pin};
-  parent.outputs = {Output{owner_of(recipient), 0, amount}};
+  parent.outputs = {Output{owner_of(recipient), tier::codec::kByteAsset, amount}};
   parent.fee = 0;
   const Digest256 parent_hash = tier::codec::transfer_tx_hash(parent);
   const auto parent_cert = cert_over(c, parent_hash);
@@ -151,7 +151,7 @@ tier::ledger::Transfer build_transaction_spend(const Committee& c,
   cin.parent_tx_hash = parent_hash;
   cin.output_index = 0;
   child.body.inputs = {cin};
-  child.body.outputs = {Output{owner_of(next_owner), 0, amount - fee}};
+  child.body.outputs = {Output{owner_of(next_owner), tier::codec::kByteAsset, amount - fee}};
   child.body.fee = fee;
 
   const Digest256 child_hash = tier::codec::transfer_tx_hash(child.body);
@@ -172,7 +172,7 @@ void test_transaction_spend_ok() {
 
   const auto child = build_transaction_spend(c, alice, bob, 1000, 10);
   const auto r = tier::ledger::validate_transfer(child, committees, no_genesis,
-                                                 0, c.version.network_id);
+                                                 tier::codec::kByteAsset, c.version.network_id);
   check(r.ok, "valid transaction spend accepted");
 
   // Wire round-trip, then validate the decoded form.
@@ -181,7 +181,7 @@ void test_transaction_spend_ok() {
   check(dec.has_value(), "wire transfer round-trips");
   if (dec) {
     const auto r2 = tier::ledger::validate_transfer(*dec, committees, no_genesis,
-                                                    0, c.version.network_id);
+                                                    tier::codec::kByteAsset, c.version.network_id);
     check(r2.ok, "decoded transfer still validates");
   }
 }
@@ -193,7 +193,7 @@ void test_genesis_spend_ok() {
   OneCommittee committees(c.version);
 
   MapGenesis genesis;
-  genesis.set(7, Output{owner_of(alice), 0, 500});
+  genesis.set(7, Output{owner_of(alice), tier::codec::kByteAsset, 500});
 
   tier::ledger::Transfer t;
   t.body.network_id = c.version.network_id;
@@ -204,7 +204,7 @@ void test_genesis_spend_ok() {
   in.source = tier::codec::InputSource::genesis;
   in.genesis_index = 7;
   t.body.inputs = {in};
-  t.body.outputs = {Output{owner_of(bob), 0, 500}};
+  t.body.outputs = {Output{owner_of(bob), tier::codec::kByteAsset, 500}};
   t.body.fee = 0;
   const Digest256 h = tier::codec::transfer_tx_hash(t.body);
   tier::codec::Signature w{};
@@ -212,13 +212,13 @@ void test_genesis_spend_ok() {
   std::copy(raw.begin(), raw.end(), w.begin());
   t.witnesses = {w};
 
-  const auto r = tier::ledger::validate_transfer(t, committees, genesis, 0,
+  const auto r = tier::ledger::validate_transfer(t, committees, genesis, tier::codec::kByteAsset,
                                                  c.version.network_id);
   check(r.ok, "valid genesis spend accepted");
 
   // Unknown genesis index -> rejected.
   MapGenesis empty;
-  const auto r2 = tier::ledger::validate_transfer(t, committees, empty, 0,
+  const auto r2 = tier::ledger::validate_transfer(t, committees, empty, tier::codec::kByteAsset,
                                                   c.version.network_id);
   check(!r2.ok, "unknown genesis coin rejected");
 }
@@ -234,7 +234,7 @@ void test_rejections() {
   {
     const auto child = build_transaction_spend(c, alice, bob, 1000, 0);
     const auto r = tier::ledger::validate_transfer(child, committees, no_genesis,
-                                                   0, filled(0x99));
+                                                   tier::codec::kByteAsset, filled(0x99));
     check(!r.ok, "wrong network rejected");
   }
   // Conservation: outputs exceed inputs.
@@ -243,7 +243,7 @@ void test_rejections() {
     child.body.outputs[0].amount = 1001;  // invalidates owner witness too, but
     // conservation is checked and tx_hash changes; re-validate: it must fail.
     const auto r = tier::ledger::validate_transfer(child, committees, no_genesis,
-                                                   0, c.version.network_id);
+                                                   tier::codec::kByteAsset, c.version.network_id);
     check(!r.ok, "non-conserving transfer rejected");
   }
   // Tampered witness.
@@ -251,7 +251,7 @@ void test_rejections() {
     auto child = build_transaction_spend(c, alice, bob, 1000, 0);
     child.witnesses[0][0] = static_cast<tier::crypto::Byte>(child.witnesses[0][0] ^ 0x01);
     const auto r = tier::ledger::validate_transfer(child, committees, no_genesis,
-                                                   0, c.version.network_id);
+                                                   tier::codec::kByteAsset, c.version.network_id);
     check(!r.ok, "tampered witness rejected");
   }
   // Wrong owner key (owner_pub does not match coin owner).
@@ -265,14 +265,14 @@ void test_rejections() {
     const auto raw = mallory.signer().sign(h);
     std::copy(raw.begin(), raw.end(), child.witnesses[0].begin());
     const auto r = tier::ledger::validate_transfer(child, committees, no_genesis,
-                                                   0, c.version.network_id);
+                                                   tier::codec::kByteAsset, c.version.network_id);
     check(!r.ok, "owner key mismatch rejected");
   }
   // Unknown committee for the parent certificate.
   {
     const auto child = build_transaction_spend(c, alice, bob, 1000, 0);
     NoCommittee none;
-    const auto r = tier::ledger::validate_transfer(child, none, no_genesis, 0,
+    const auto r = tier::ledger::validate_transfer(child, none, no_genesis, tier::codec::kByteAsset,
                                                    c.version.network_id);
     check(!r.ok, "unknown committee rejected");
   }
@@ -282,7 +282,7 @@ void test_rejections() {
     child.input_proofs[0].cert.signatures[0][0] =
         static_cast<tier::crypto::Byte>(child.input_proofs[0].cert.signatures[0][0] ^ 0x01);
     const auto r = tier::ledger::validate_transfer(child, committees, no_genesis,
-                                                   0, c.version.network_id);
+                                                   tier::codec::kByteAsset, c.version.network_id);
     check(!r.ok, "tampered parent certificate rejected");
   }
 }
@@ -305,7 +305,7 @@ ParentCoin make_parent_coin(const Committee& c, const NodeIdentity& owner,
   pin.source = tier::codec::InputSource::genesis;
   pin.genesis_index = 0;
   parent.inputs = {pin};
-  parent.outputs = {Output{owner_of(owner), 0, amount}};
+  parent.outputs = {Output{owner_of(owner), tier::codec::kByteAsset, amount}};
   parent.fee = 0;
   const Digest256 h = tier::codec::transfer_tx_hash(parent);
   return ParentCoin{parent, cert_over(c, h), h};
@@ -324,7 +324,7 @@ tier::ledger::Transfer spend_parent(const Committee& c, const ParentCoin& pc,
   in.parent_tx_hash = pc.parent_hash;
   in.output_index = 0;
   child.body.inputs = {in};
-  child.body.outputs = {Output{owner_of(to), 0, amount}};
+  child.body.outputs = {Output{owner_of(to), tier::codec::kByteAsset, amount}};
   child.body.fee = 0;
   const Digest256 h = tier::codec::transfer_tx_hash(child.body);
   tier::codec::Signature w{};
@@ -347,7 +347,7 @@ void test_handler_vote_and_commit() {
   const auto ids = tier::ledger::transfer_input_ids(child);
 
   // Vote: validates, locks the input, returns a signed vote.
-  const auto vo = tier::ledger::handle_vote(child, store, committees, no_genesis, 0,
+  const auto vo = tier::ledger::handle_vote(child, store, committees, no_genesis, tier::codec::kByteAsset,
                                             c.version.network_id,
                                             c.ids[0].signer(), c.version);
   check(vo.vote.has_value(), "handle_vote returns a vote");
@@ -355,7 +355,7 @@ void test_handler_vote_and_commit() {
         "input locked after vote");
 
   // Idempotent re-vote.
-  const auto vo2 = tier::ledger::handle_vote(child, store, committees, no_genesis, 0,
+  const auto vo2 = tier::ledger::handle_vote(child, store, committees, no_genesis, tier::codec::kByteAsset,
                                              c.version.network_id,
                                              c.ids[0].signer(), c.version);
   check(vo2.vote.has_value(), "re-vote is idempotent");
@@ -386,13 +386,13 @@ void test_handler_conflict() {
   const auto to_bob = spend_parent(c, pc, alice, bob, 1000);
   const auto to_carol = spend_parent(c, pc, alice, carol, 1000);
 
-  const auto v1 = tier::ledger::handle_vote(to_bob, store, committees, no_genesis, 0,
+  const auto v1 = tier::ledger::handle_vote(to_bob, store, committees, no_genesis, tier::codec::kByteAsset,
                                             c.version.network_id,
                                             c.ids[0].signer(), c.version);
   check(v1.vote.has_value(), "first spend of the coin is voted");
 
   // The conflicting spend of the same coin must be refused (first-vote-wins).
-  const auto v2 = tier::ledger::handle_vote(to_carol, store, committees, no_genesis, 0,
+  const auto v2 = tier::ledger::handle_vote(to_carol, store, committees, no_genesis, tier::codec::kByteAsset,
                                             c.version.network_id,
                                             c.ids[0].signer(), c.version);
   check(!v2.vote.has_value(), "conflicting spend of the same coin refused");
@@ -406,7 +406,7 @@ void test_handler_conflict() {
   auto broken = spend_parent(c, pc, alice, bob, 1000);
   broken.witnesses[0][0] = static_cast<tier::crypto::Byte>(broken.witnesses[0][0] ^ 0x01);
   tier::ledger::InMemoryCoinStore fresh;
-  const auto v3 = tier::ledger::handle_vote(broken, fresh, committees, no_genesis, 0,
+  const auto v3 = tier::ledger::handle_vote(broken, fresh, committees, no_genesis, tier::codec::kByteAsset,
                                             c.version.network_id,
                                             c.ids[0].signer(), c.version);
   check(!v3.vote.has_value(), "invalid transfer yields no vote");

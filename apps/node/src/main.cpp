@@ -693,7 +693,7 @@ void register_payment_hooks(const tier::node::Config& config,
         }
         const tier::ledger::VoteOutcome outcome = tier::ledger::handle_vote(
             *transfer, *state.store, *state.committees, *state.genesis_coins,
-            /*fee_asset_id=*/0, network_id, identity.signer(), state.committee0,
+            /*fee_asset_id=*/tier::codec::kByteAsset, network_id, identity.signer(), state.committee0,
             module_authority);
         if (!outcome.vote) {
           // One line per refused submit, with a static reason string; the
@@ -1196,7 +1196,7 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
       try {
         const auto id = tier::node::parse_asset_id(path.substr(std::string_view("/assets/").size()));
         if (!id) {
-          return {400, "application/json", "{\"error\":\"asset id must be a number\"}\n"};
+          return {400, "application/json", "{\"error\":\"not an asset address\"}\n"};
         }
         const auto inst = tier::modules::assets::read_asset(shard.service->state(), *id);
         if (!inst) {

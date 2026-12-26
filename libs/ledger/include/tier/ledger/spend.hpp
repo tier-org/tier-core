@@ -20,6 +20,7 @@
 // payments-v0-design.md section 4.4.
 namespace tier::ledger {
 
+using tier::codec::AssetId;
 using tier::codec::Certificate;
 using tier::codec::CommitteeVersion;
 using tier::codec::Output;
@@ -88,7 +89,7 @@ class GenesisCoins {
 
 // The value a module marker issues (ModuleAuthority::issued).
 struct IssuedValue {
-  std::uint32_t asset_id = 0;
+  AssetId asset_id{};
   std::uint64_t amount = 0;
 };
 
@@ -162,7 +163,7 @@ struct ValidateResult {
 // `module_authority` may be null when no module coins are expected.
 [[nodiscard]] ValidateResult validate_transfer(
     const Transfer& transfer, const CommitteeSet& committees,
-    const GenesisCoins& genesis, std::uint32_t fee_asset_id,
+    const GenesisCoins& genesis, const AssetId& fee_asset_id,
     const Digest256& expected_network_id,
     const ModuleAuthority* module_authority = nullptr);
 
@@ -206,7 +207,7 @@ struct CommitOutcome {
 [[nodiscard]] VoteOutcome handle_vote(const Transfer& transfer, CoinStore& store,
                                       const CommitteeSet& committees,
                                       const GenesisCoins& genesis,
-                                      std::uint32_t fee_asset_id,
+                                      const AssetId& fee_asset_id,
                                       const Digest256& expected_network_id,
                                       const tier::crypto::Ed25519Signer& our_signer,
                                       const CommitteeVersion& our_committee,

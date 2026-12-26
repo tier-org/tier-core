@@ -82,14 +82,14 @@ std::vector<Approval> get_approvals(Decoder& d) {
 
 void put_output(Encoder& e, const Output& o) {
   tier::codec::encode_owner(e, o.owner);
-  e.u32(o.asset_id);
+  e.fixed(o.asset_id);
   e.u64(o.amount);
 }
 
 Output get_output(Decoder& d) {
   Output o;
   o.owner = tier::codec::decode_owner(d);
-  o.asset_id = d.u32();
+  o.asset_id = d.fixed<tier::crypto::kDigest256Size>();
   o.amount = d.u64();
   if (o.amount == 0) {
     throw CodecError("multisig: zero payment");

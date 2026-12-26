@@ -131,7 +131,7 @@ std::vector<Digest256> transfer_input_ids(const Transfer& transfer) {
 ValidateResult validate_transfer(const Transfer& transfer,
                                  const CommitteeSet& committees,
                                  const GenesisCoins& genesis,
-                                 std::uint32_t fee_asset_id,
+                                 const AssetId& fee_asset_id,
                                  const Digest256& expected_network_id,
                                  const ModuleAuthority* module_authority) {
   const TransferBody& body = transfer.body;
@@ -148,8 +148,8 @@ ValidateResult validate_transfer(const Transfer& transfer,
 
   const Digest256 tx_hash = tier::codec::transfer_tx_hash(body);
 
-  std::map<std::uint32_t, std::uint64_t> in_sum;
-  std::map<std::uint32_t, std::uint64_t> out_sum;
+  std::map<AssetId, std::uint64_t> in_sum;
+  std::map<AssetId, std::uint64_t> out_sum;
   std::set<Digest256> modules;  // module instances the inputs spend from
   std::vector<SpentInput> spent;  // the coin inputs, for the asset rules
   spent.reserve(body.inputs.size());
@@ -312,7 +312,7 @@ ValidateResult validate_transfer(const Transfer& transfer,
 
 VoteOutcome handle_vote(const Transfer& transfer, CoinStore& store,
                         const CommitteeSet& committees, const GenesisCoins& genesis,
-                        std::uint32_t fee_asset_id,
+                        const AssetId& fee_asset_id,
                         const Digest256& expected_network_id,
                         const tier::crypto::Ed25519Signer& our_signer,
                         const CommitteeVersion& our_committee,

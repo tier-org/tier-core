@@ -93,7 +93,8 @@ tier wallet receive alice --wait 5 && tier wallet balance alice
 ```
 
 A payout list goes into one proposal, any length (one
-`<address>,<amount>[,<asset>]` per line, `#` comments); `--keep` also leaves
+`<address>,<amount>[,<asset>]` per line, the asset `BYTE`, `TIER` or an asset
+address and `TIER` when left out, `#` comments); `--keep` also leaves
 the proposal with the keepers, so a signer that was offline finds it with
 `sync`:
 

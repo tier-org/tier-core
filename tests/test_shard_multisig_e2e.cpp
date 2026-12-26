@@ -159,7 +159,7 @@ struct Ledger {
   bool pay(const tier::ledger::Transfer& t) {
     std::vector<tier::codec::Vote> votes;
     for (std::size_t i = 0; i < validators.size(); ++i) {
-      const auto out = tier::ledger::handle_vote(t, validators[i]->store, committees, genesis, 0,
+      const auto out = tier::ledger::handle_vote(t, validators[i]->store, committees, genesis, tier::codec::kByteAsset,
                                                  committee.version.network_id,
                                                  committee.ids[i].signer(), committee.version,
                                                  validators[i].get());
@@ -194,7 +194,7 @@ void test_e2e() {
   const Digest256 mda = tier::codec::compute_module_address(ms::kType, ByteSpan(salt.data(), salt.size()));
   ShardNet net(c, ms::encode_registry_config({ms::GenesisInstance{mda, signers}}));
   const Owner self{tier::codec::kOwnerKindModule, mda};
-  Ledger ledger(c, net, {Output{self, 0, 1'000'000}});
+  Ledger ledger(c, net, {Output{self, tier::codec::kByteAsset, 1'000'000}});
 
   // A multisig registered at run time through the shard.
   const Digest256 salt2 = filled(0x5B);
@@ -217,7 +217,7 @@ void test_e2e() {
   for (int i = 0; i < 20; ++i) {
     payees.push_back(NodeIdentity::generate());
     const auto pk = payees.back().public_key();
-    pays.push_back(Output{Owner{tier::codec::kOwnerKindSingleKey, tier::crypto::sha256(pk)}, 0, 1000});
+    pays.push_back(Output{Owner{tier::codec::kOwnerKindSingleKey, tier::crypto::sha256(pk)}, tier::codec::kByteAsset, 1000});
   }
   const auto parts = ms::split_parts(pays, 15);
   const auto intent = ms::make_intent(mda, 7, parts);
@@ -257,7 +257,7 @@ void test_e2e() {
   g0.coin_id = tier::codec::compute_coin_id(c.version.network_id, 0);
   anchor.body.inputs = {marker_in(ms::slot_marker(7)), g0};
   anchor.body.outputs = parts[0];
-  anchor.body.outputs.push_back(Output{self, 0, 1'000'000 - 15'000});
+  anchor.body.outputs.push_back(Output{self, tier::codec::kByteAsset, 1'000'000 - 15'000});
   anchor.body.memo_hash = ms::anchor_memo(iid);
   ms::SpendAuth aa;
   aa.kind = ms::kAuthAnchor;
@@ -280,7 +280,7 @@ void test_e2e() {
   ch.coin_id = tier::codec::compute_coin_id(anchor_tx, 15);
   part.body.inputs = {marker_in(ms::part_marker(iid, 1)), ch};
   part.body.outputs = parts[1];
-  part.body.outputs.push_back(Output{self, 0, 1'000'000 - 20'000});
+  part.body.outputs.push_back(Output{self, tier::codec::kByteAsset, 1'000'000 - 20'000});
   std::vector<tier::codec::Vote> votes;
   for (std::size_t i = 0; i < c.ids.size(); ++i) {
     votes.push_back(tier::ledger::make_vote(c.ids[i].signer(), c.version, anchor_tx));
@@ -298,7 +298,7 @@ void test_e2e() {
   check(ledger.pay(part), "e2e: the same part again is idempotent (one payment)");
 
   // Another intent in slot 7 can never start: its anchor needs the spent marker.
-  std::vector<Output> other{Output{pays[0].owner, 0, 5}};
+  std::vector<Output> other{Output{pays[0].owner, tier::codec::kByteAsset, 5}};
   const auto oparts = ms::split_parts(other, 15);
   const auto ointent = ms::make_intent(mda, 7, oparts);
   const auto oid = ms::intent_id(ointent);
@@ -310,7 +310,7 @@ void test_e2e() {
   ch2.output_index = 5;
   ch2.coin_id = tier::codec::compute_coin_id(part_tx, 5);
   oanchor.body.inputs = {marker_in(ms::slot_marker(7)), ch2};
-  oanchor.body.outputs = {other[0], Output{self, 0, 1'000'000 - 20'000 - 5}};
+  oanchor.body.outputs = {other[0], Output{self, tier::codec::kByteAsset, 1'000'000 - 20'000 - 5}};
   oanchor.body.memo_hash = ms::anchor_memo(oid);
   votes.clear();
   for (std::size_t i = 0; i < c.ids.size(); ++i) {

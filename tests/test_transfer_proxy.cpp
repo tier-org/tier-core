@@ -76,7 +76,7 @@ tier::ledger::Transfer make_transfer(const Committee& c) {
   in.genesis_index = 0;
   t.body.inputs = {in};
   t.body.outputs = {tier::codec::Output{
-      tier::codec::Owner{1, tier::crypto::sha256(owner.public_key())}, 0, 10}};
+      tier::codec::Owner{1, tier::crypto::sha256(owner.public_key())}, tier::codec::kByteAsset, 10}};
   const auto h = tier::codec::transfer_tx_hash(t.body);
   tier::codec::Signature w{};
   const auto raw = owner.signer().sign(h);

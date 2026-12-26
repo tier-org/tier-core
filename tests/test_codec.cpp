@@ -438,7 +438,7 @@ tier::codec::TransferBody sample_transfer() {
   tier::codec::Output out;
   out.owner.kind = 1;
   out.owner.id.fill(0xCC);
-  out.asset_id = 0;
+  out.asset_id.fill(0xAD);  // all 32 bytes round-trip
   out.amount = 1000;
   body.outputs = {out};
 

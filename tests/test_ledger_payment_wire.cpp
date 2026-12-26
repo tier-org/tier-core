@@ -77,7 +77,7 @@ tier::ledger::Transfer make_transfer(const tier::codec::CommitteeVersion& ver,
   in.source = tier::codec::InputSource::genesis;
   in.genesis_index = 3;
   t.body.inputs = {in};
-  t.body.outputs = {Output{Owner{1, tier::crypto::sha256(to.public_key())}, 0, 500}};
+  t.body.outputs = {Output{Owner{1, tier::crypto::sha256(to.public_key())}, tier::codec::kByteAsset, 500}};
   t.body.fee = 0;
   const Digest256 h = tier::codec::transfer_tx_hash(t.body);
   tier::codec::Signature w{};

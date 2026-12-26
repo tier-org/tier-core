@@ -43,6 +43,7 @@
 #include "tier/core/version.hpp"
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/identity.hpp"
+#include "tier/ledger/asset_name.hpp"
 #include "tier/ledger/genesis.hpp"
 #include "tier/ledger/genesis_json.hpp"
 #include "tier/ledger/payment_client.hpp"
@@ -1246,9 +1247,9 @@ int cmd_genesis_show(const std::vector<std::string_view>& args) {
   for (std::size_t i = 0; i < gen.outputs.size(); ++i) {
     const auto coin_id = tier::codec::compute_coin_id(
         gen.committee.network_id, static_cast<std::uint16_t>(i));
-    std::printf("  coin[%zu] amount=%llu asset=%u owner(kind=%u,id=", i,
+    std::printf("  coin[%zu] amount=%llu asset=%s owner(kind=%u,id=", i,
                 static_cast<unsigned long long>(gen.outputs[i].amount),
-                gen.outputs[i].asset_id,
+                tier::ledger::asset_name(gen.outputs[i].asset_id).c_str(),
                 static_cast<unsigned>(gen.outputs[i].owner.kind));
     print_hex(gen.outputs[i].owner.id);
     std::printf(") coin_id=");
@@ -1426,7 +1427,7 @@ int cmd_wallet_balance(const std::vector<std::string_view>& args) {
   if (!store) {
     return 2;
   }
-  std::map<std::uint32_t, std::uint64_t> by_asset;
+  std::map<tier::codec::AssetId, std::uint64_t> by_asset;
   for (const auto& c : store->spendable(hex_of(owner_id))) {
     by_asset[c.asset_id] += c.amount;
   }
@@ -1435,7 +1436,7 @@ int cmd_wallet_balance(const std::vector<std::string_view>& args) {
     return 0;
   }
   for (const auto& [asset, total] : by_asset) {
-    std::printf("asset %u: %llu\n", asset,
+    std::printf("asset %s: %llu\n", tier::ledger::asset_name(asset).c_str(),
                 static_cast<unsigned long long>(total));
   }
   return 0;
@@ -1457,8 +1458,9 @@ int cmd_wallet_list(const std::vector<std::string_view>& args) {
   const char* const kStatus[] = {"spendable", "?", "spent"};
   for (const auto& c : store->coins()) {
     const char* st = c.status <= 2 ? kStatus[c.status] : "?";
-    std::printf("%s  asset=%u amount=%llu %s %s\n", c.coin_id.c_str(),
-                c.asset_id, static_cast<unsigned long long>(c.amount),
+    std::printf("%s  asset=%s amount=%llu %s %s\n", c.coin_id.c_str(),
+                tier::ledger::asset_name(c.asset_id).c_str(),
+                static_cast<unsigned long long>(c.amount),
                 c.source == 0 ? "genesis" : "tx", st);
   }
   return 0;
@@ -1645,14 +1647,14 @@ int cmd_wallet_pay(const std::string& sock,
   // Select one spendable coin that covers amount + fee (smallest-first).
   std::optional<tier::cli::WalletCoin> chosen;
   for (const auto& c : store->spendable(hex_of(owner_id))) {
-    if (c.asset_id == 0 && c.amount >= need_total) {
+    if (c.asset_id == tier::codec::kTierAsset && c.amount >= need_total) {
       chosen = c;
       break;
     }
   }
   if (!chosen) {
     std::fprintf(stderr,
-                 "wallet pay: no single spendable coin covers %llu (asset 0); "
+                 "wallet pay: no single spendable TIER coin covers %llu; "
                  "multi-input spends are not in v0\n",
                  static_cast<unsigned long long>(need_total));
     return 1;

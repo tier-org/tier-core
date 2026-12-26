@@ -151,17 +151,17 @@ connected_count() {  # $1 = service -> its connected peer count
     | sed -n 's/.*connected=\([0-9]*\).*/\1/p' | head -n1
 }
 
-# Spendable asset-0 of a wallet identity (0 if none).
+# Spendable TIER of a wallet identity (0 if none).
 wallet_balance() {  # $1 = service, $2 = label
   local v
-  v="$(t "$1" wallet balance "$2" 2>/dev/null | sed -n 's/^asset 0: \([0-9]*\).*/\1/p' | head -n1)"
+  v="$(t "$1" wallet balance "$2" 2>/dev/null | sed -n 's/^asset TIER: \([0-9]*\).*/\1/p' | head -n1)"
   echo "${v:-0}"
 }
-# The multisig's spendable asset 0 as the keepers hold it (0 if none).
+# The multisig's spendable TIER as the keepers hold it (0 if none).
 ms_free() {
   local v
   v="$(t val1 wallet multisig balance signer "$ms" 2>/dev/null \
-    | sed -n 's/^asset 0: \([0-9]*\)$/\1/p' | head -n1)"
+    | sed -n 's/^asset TIER: \([0-9]*\)$/\1/p' | head -n1)"
   echo "${v:-0}"
 }
 

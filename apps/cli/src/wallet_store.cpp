@@ -1,5 +1,6 @@
 #include "wallet_store.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <utility>
@@ -18,7 +19,8 @@ const sqlite3_destructor_type kTransient = SQLITE_TRANSIENT;
 #pragma GCC diagnostic pop
 
 // Schema, applied on open (idempotent). amount is an 8-byte big-endian blob so
-// the full u64 range round-trips (SQLite INTEGER is signed 64-bit).
+// the full u64 range round-trips (SQLite INTEGER is signed 64-bit); asset_id
+// is the 32-byte asset id.
 constexpr const char* kSchema =
     "PRAGMA journal_mode=WAL;"
     "CREATE TABLE IF NOT EXISTS meta("
@@ -28,7 +30,7 @@ constexpr const char* kSchema =
     "CREATE TABLE IF NOT EXISTS coins("
     "  coin_id       TEXT PRIMARY KEY,"
     "  owner_id      TEXT NOT NULL,"
-    "  asset_id      INTEGER NOT NULL,"
+    "  asset_id      BLOB NOT NULL,"
     "  amount        BLOB NOT NULL,"
     "  source        INTEGER NOT NULL,"
     "  genesis_index INTEGER,"
@@ -121,7 +123,10 @@ WalletCoin read_coin_row(sqlite3_stmt* st) {
   WalletCoin c;
   c.coin_id = column_text(st, 0);
   c.owner_id = column_text(st, 1);
-  c.asset_id = static_cast<std::uint32_t>(sqlite3_column_int64(st, 2));
+  const auto asset = column_blob(st, 2);
+  if (asset.size() == c.asset_id.size()) {
+    std::copy(asset.begin(), asset.end(), c.asset_id.begin());
+  }
   c.amount = be_to_u64(sqlite3_column_blob(st, 3), sqlite3_column_bytes(st, 3));
   c.source = static_cast<std::uint8_t>(sqlite3_column_int(st, 4));
   if (sqlite3_column_type(st, 5) != SQLITE_NULL) {
@@ -231,7 +236,7 @@ void WalletStore::add_coin(const WalletCoin& c) {
   }
   bind_text(st, 1, c.coin_id);
   bind_text(st, 2, c.owner_id);
-  sqlite3_bind_int64(st, 3, c.asset_id);
+  sqlite3_bind_blob(st, 3, c.asset_id.data(), static_cast<int>(c.asset_id.size()), kTransient);
   const auto amt = u64_to_be(c.amount);
   sqlite3_bind_blob(st, 4, amt.data(), static_cast<int>(amt.size()), kTransient);
   sqlite3_bind_int(st, 5, c.source);

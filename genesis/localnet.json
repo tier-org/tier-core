@@ -7,9 +7,9 @@
     { "key": "3b6055c3671f5ba3ec2b97b6f73de16b86bea86473ab4b673e36f646310fec75", "weight": 1 }
   ],
   "coins": [
-    { "owner": "31adec9345c68f3272d43eb8575a37df0f610d1e2b3e2e88a423226fc4c13d3f", "asset": 0, "amount": 1000000 },
-    { "owner": "31adec9345c68f3272d43eb8575a37df0f610d1e2b3e2e88a423226fc4c13d3f", "asset": 0, "amount": 1000000 },
-    { "owner": "31adec9345c68f3272d43eb8575a37df0f610d1e2b3e2e88a423226fc4c13d3f", "asset": 0, "amount": 1000000 },
-    { "owner": "31adec9345c68f3272d43eb8575a37df0f610d1e2b3e2e88a423226fc4c13d3f", "asset": 0, "amount": 1000000 }
+    { "owner": "31adec9345c68f3272d43eb8575a37df0f610d1e2b3e2e88a423226fc4c13d3f", "asset": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vg", "amount": 1000000 },
+    { "owner": "31adec9345c68f3272d43eb8575a37df0f610d1e2b3e2e88a423226fc4c13d3f", "asset": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vg", "amount": 1000000 },
+    { "owner": "31adec9345c68f3272d43eb8575a37df0f610d1e2b3e2e88a423226fc4c13d3f", "asset": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vg", "amount": 1000000 },
+    { "owner": "31adec9345c68f3272d43eb8575a37df0f610d1e2b3e2e88a423226fc4c13d3f", "asset": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vg", "amount": 1000000 }
   ]
 }

@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include "tier/codec/asset.hpp"  // AssetId
 #include "tier/codec/coin.hpp"  // Owner
 #include "tier/codec/defs.hpp"
 #include "tier/crypto/ed25519.hpp"
@@ -46,7 +47,7 @@ struct InputRef {
 
 struct Output {
   Owner owner;
-  std::uint32_t asset_id = 0;
+  AssetId asset_id{};
   std::uint64_t amount = 0;  // minimal units, must be > 0
 };
 
@@ -63,7 +64,7 @@ struct TransferBody {
 //   [input_count:1] inputs x ( [coin_id:32][owner_pub:32][src:1]
 //       src==0: [genesis_index:2]   src==1: [parent_tx_hash:32][output_index:2]
 //       src==2: [module_id:32][marker:32] )
-//   [output_count:1] outputs x ( [owner.kind:1][owner.id:32][asset_id:4][amount:8] )
+//   [output_count:1] outputs x ( [owner.kind:1][owner.id:32][asset_id:32][amount:8] )
 //   [fee:8][memo_hash:32]
 // encode throws CodecError on an invalid body (empty/oversize input or output
 // list, a zero output amount, or duplicate input coin_ids) so an invalid body is

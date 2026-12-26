@@ -14,6 +14,7 @@
 #include "tier/core/witness.hpp"
 #include "tier/net/http_listener.hpp"
 #include "tier/net/witness_prober.hpp"
+#include "tier/codec/asset.hpp"
 #include "tier/codec/coin.hpp"
 #include "tier/codec/transfer.hpp"
 #include "tier/keeper/keeper.hpp"
@@ -577,8 +578,8 @@ void test_unspent() {
 
   tier::codec::TransferBody body;
   body.inputs.resize(1);
-  body.outputs.push_back(Output{{tier::codec::kOwnerKindModule, m_id}, 0, 7});
-  body.outputs.push_back(Output{{tier::codec::kOwnerKindSingleKey, k_id}, 0, 5});
+  body.outputs.push_back(Output{{tier::codec::kOwnerKindModule, m_id}, tier::codec::kByteAsset, 7});
+  body.outputs.push_back(Output{{tier::codec::kOwnerKindSingleKey, k_id}, tier::codec::kByteAsset, 5});
   const Digest256 tx = tier::codec::transfer_tx_hash(body);
   tier::codec::Certificate cert;
   cert.tx_hash = tx;
@@ -602,7 +603,7 @@ void test_unspent() {
             store->put(rk, {k_coin}, 1000) == kp::Store::PutResult::stored &&
             store->put(rg, {g_coin}, 1000) == kp::Store::PutResult::stored,
         "unspent: records stored");
-  const std::vector<Output> genesis = {Output{{tier::codec::kOwnerKindModule, g_id}, 0, 1000}};
+  const std::vector<Output> genesis = {Output{{tier::codec::kOwnerKindModule, g_id}, tier::codec::kByteAsset, 1000}};
 
   tier::ledger::InMemoryCoinStore coins;
   Digest256 spend_tx{};
@@ -688,16 +689,25 @@ void test_unspent() {
             json.find("\"tx\":null") != std::string::npos,
         "unspent json: genesis coin, locked, no tx");
   check(json.find("\"more\":false}") != std::string::npos, "unspent json: more flag");
+  // These coins carry the zero asset id: BYTE, as its asset address.
+  check(json.find("\"asset\":\"" + tier::core::asset_address_from_id(tier::codec::kByteAsset) +
+                  "\",\"amount\"") != std::string::npos,
+        "unspent json: asset as an asset address");
 }
 
 }  // namespace
 
-// GET /assets/<id>: the id and the asset JSON.
+// GET /assets/<address>: the address and the asset JSON.
 void test_assets() {
   namespace assets = tier::modules::assets;
-  check(tier::node::parse_asset_id("12") == 12U, "asset id: 12");
-  check(!tier::node::parse_asset_id("").has_value(), "asset id: empty refused");
-  check(!tier::node::parse_asset_id("1a").has_value(), "asset id: junk refused");
+  const std::string tier_addr = tier::core::asset_address_from_id(tier::codec::kTierAsset);
+  check(tier::node::parse_asset_id(tier_addr) == tier::codec::kTierAsset, "asset address: TIER");
+  check(tier::node::parse_asset_id("tiera1" + tier_addr) == tier::codec::kTierAsset,
+        "asset address: tiera1 form");
+  check(!tier::node::parse_asset_id("").has_value(), "asset address: empty refused");
+  check(!tier::node::parse_asset_id("12").has_value(), "asset address: number refused");
+  check(!tier::node::parse_asset_id(tier::core::address_from_id(id_of(0x02))).has_value(),
+        "asset address: key address refused");
 
   tier::node::WitnessInfo info;
   info.network = "mainnet";
@@ -705,8 +715,9 @@ void test_assets() {
   const std::string tier_json = tier::node::render_asset(info, 1700000000, assets::tier_asset());
   check(tier_json.rfind("{\"schema\":1,\"network\":\"mainnet\",\"generated_unix\":1700000000,", 0) == 0,
         "asset json: header");
-  check(tier_json.find("\"asset\":{\"id\":0,\"address\":\"0000") != std::string::npos,
-        "asset json: TIER id and address");
+  check(tier_json.find("\"asset\":{\"address\":\"" + tier_addr + "\",\"ticker\"") !=
+            std::string::npos,
+        "asset json: TIER address");
   check(tier_json.find("\"ticker\":\"TIER\"") != std::string::npos &&
             tier_json.find("\"decimals\":9,\"caps\":[],\"max_supply\":\"1000000000000000000\","
                            "\"minted\":\"1000000000000000000\",\"paused\":false") != std::string::npos &&
@@ -715,7 +726,7 @@ void test_assets() {
         "asset json: TIER fields");
 
   assets::Asset i;
-  i.asset_id = 5;
+  i.asset_id = id_of(0x05);
   i.decimals = 6;
   i.caps = assets::kCapFreezable | assets::kCapPausable;
   i.meta.ticker = "USDX";
@@ -727,8 +738,9 @@ void test_assets() {
   i.paused = true;
   i.nonce = 3;
   const std::string json = tier::node::render_asset(info, 1700000000, i);
-  check(json.find("\"asset\":{\"id\":5,\"address\":\"00000005") != std::string::npos,
-        "asset json: id and address");
+  check(json.find("\"asset\":{\"address\":\"" + tier::core::asset_address_from_id(id_of(0x05)) +
+                  "\"") != std::string::npos,
+        "asset json: address");
   check(json.find("\"name\":\"Euro \xE2\x82\xAC \\\"x\\\"\"") != std::string::npos,
         "asset json: UTF-8 name kept, quotes escaped");
   check(json.find("\"caps\":[\"freezable\",\"pausable\"],\"max_supply\":null,"

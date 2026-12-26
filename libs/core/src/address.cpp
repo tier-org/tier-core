@@ -20,6 +20,7 @@ constexpr char kHrp[] = "tier";
 // State-module addresses (a multisig MDA): a different prefix in the checksum,
 // so a module address never verifies as a key address or the other way round.
 constexpr char kModuleHrp[] = "tierm";
+constexpr char kAssetHrp[] = "tiera";
 constexpr std::size_t kDataSymbols = 52;    // ceil(32 bytes * 8 / 5)
 constexpr std::size_t kChecksumSymbols = 6;
 constexpr std::size_t kBodyLen = kDataSymbols + kChecksumSymbols;  // 58
@@ -166,6 +167,14 @@ std::string module_address_from_id(const PeerId& id) {
 
 std::optional<PeerId> module_id_from_address(std::string_view address) {
   return decode_address(address, kModuleHrp);
+}
+
+std::string asset_address_from_id(const PeerId& id) {
+  return encode_body(id, kAssetHrp);
+}
+
+std::optional<PeerId> asset_id_from_address(std::string_view address) {
+  return decode_address(address, kAssetHrp);
 }
 
 }  // namespace tier::core

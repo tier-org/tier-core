@@ -257,7 +257,7 @@ inline constexpr std::uint8_t kKindAssign = 3;  // set / clear the executor
 // The multisig acting as an asset authority (libs/modules/assets):
 // the payload is what the asset registry checks the approvals against.
 inline constexpr std::uint8_t kKindAsset = 4;  // an authority op's signed bytes
-inline constexpr std::uint8_t kKindSeize = 5;  // [asset:4][seizure transfer, submit form]
+inline constexpr std::uint8_t kKindSeize = 5;  // [asset:32][seizure transfer, submit form]
 
 // Payments in one chunk parcel (well under one sealed message).
 inline constexpr std::size_t kChunkPayments = 400;

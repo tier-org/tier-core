@@ -11,6 +11,6 @@
       "members": ["fe45394ff0af1bfc7add28d746b2581091d99b6cd9bd67d10dac34d37c9cb7c1", "c8bf67038b3e36c58e955e286bde3da6fc091e81a28c31c7b20c66e6a0c68d86", "e2a61c42c2c742002d11809e1093c568c58f1a81583fb69e3b558f6217e98b72", "04ba639130f6577764d8dcb98205be49e5764691ede5ca74bd0748cb63942f50"] }
   ],
   "coins": [
-    { "module": 0, "asset": 0, "amount": 1000000000000000000 }
+    { "module": 0, "asset": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vg", "amount": 1000000000000000000 }
   ]
 }

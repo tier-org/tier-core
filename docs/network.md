@@ -70,8 +70,8 @@ shown.
 A witness that is also a keeper serves the unspent coins it holds:
 `GET /coins/unspent`, paged the same way; `owner=<address>` (a key or a
 multisig address) narrows it to one owner's coins. Each entry has the coin, the transfer
-that created it (or its genesis index), the owner's address, the asset, the
-amount (a decimal string) and its state: `unspent`, or `locked` while a vote
+that created it (or its genesis index), the owner's address, the asset's
+address, the amount (a decimal string) and its state: `unspent`, or `locked` while a vote
 holds it for a spend that is not final yet. These are the coins keepers keep:
 multisig coins, payments sent with `--keep` (a payment kept with keepers is
 public, transfers are not zero-knowledge) and unspent genesis coins. A payment
@@ -80,14 +80,20 @@ coin is checked against the node's coin store when the page is read, so a coin
 the validator has seen spent is never listed as unspent.
 
 A witness that runs the registry shard (a committee validator) serves one
-asset by its id: `GET /assets/<id>` (TIER is asset 0). There is no list of all
-assets. Each asset has its ticker, name, uri,
+asset by its address: `GET /assets/<asset address>`. There is no list of all
+assets. An asset's id is 32 bytes and its address is that id in bech32m
+(implicit prefix `tiera`, 58 characters; `tiera1...` is accepted too). A
+created asset's id is the hash of its creator's key and the creator's seed;
+two ids are reserved for the built-in assets: BYTE (all zero bytes) and TIER
+(zero bytes ending in 01). Each asset has its address, ticker, name, uri,
 metadata hash, decimals, capabilities (`freezable`, `seizable`, `pausable`),
 supply cap, minted amount, paused flag, creator and its mint, freeze and update
 authorities (a key or a multisig, or null when renounced). Amounts are decimal
 strings in minimal units; a display amount is the value divided by
-10^decimals. TIER has 9 decimals, a fixed supply of 10^18 minimal units (10^9
-TIER) and no authority. The minted amount does not drop when coins are burned
+10^decimals. BYTE, the asset fees are paid in, has 0 decimals, nothing issued
+at genesis, no supply cap and no authority. TIER has 9 decimals, a fixed
+supply of 10^18 minimal units (10^9 TIER), all issued at genesis, and no
+authority. The minted amount does not drop when coins are burned
 (sent to the burn address, which no one can spend from).
 
 Each witness answers from its own stores; a spend it has not received yet is

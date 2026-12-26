@@ -97,7 +97,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   marker.coin_id = tier::codec::compute_marker_coin_id(mda(), marker.marker);
   body.inputs.push_back(marker);
   body.outputs.push_back(
-      tier::codec::Output{tier::codec::Owner{tier::codec::kOwnerKindModule, mda()}, 0, 1});
+      tier::codec::Output{tier::codec::Owner{tier::codec::kOwnerKindModule, mda()}, tier::codec::kByteAsset, 1});
   const Digest256 tx = tier::codec::transfer_tx_hash(body);
   const ms::LockLookup locks = [&](const Digest256&) -> std::optional<Digest256> { return tx; };
   (void)ms::verify_spend(valid_state(), locks, mda(), body, tx, in);

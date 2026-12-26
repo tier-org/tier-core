@@ -9,6 +9,7 @@ add_library(tier_ledger STATIC
   src/payment_wire.cpp
   src/genesis.cpp
   src/genesis_json.cpp
+  src/asset_name.cpp
   src/payment_client.cpp)
 add_library(tier::ledger ALIAS tier_ledger)
 

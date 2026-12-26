@@ -65,14 +65,14 @@ InputRef decode_input_ref(Decoder& d) {
 
 void encode_output(Encoder& e, const Output& out) {
   encode_owner(e, out.owner);
-  e.u32(out.asset_id);
+  e.fixed(out.asset_id);
   e.u64(out.amount);
 }
 
 Output decode_output(Decoder& d) {
   Output out;
   out.owner = decode_owner(d);
-  out.asset_id = d.u32();
+  out.asset_id = d.fixed<tier::crypto::kDigest256Size>();
   out.amount = d.u64();
   if (out.amount == 0) {
     throw CodecError("transfer: output amount must be > 0");

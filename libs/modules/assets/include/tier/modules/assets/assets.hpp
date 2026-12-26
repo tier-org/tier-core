@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "tier/codec/asset.hpp"
 #include "tier/codec/coin.hpp"
 #include "tier/codec/defs.hpp"
 #include "tier/codec/transfer.hpp"
@@ -18,13 +19,12 @@
 #include "tier/state/module.hpp"
 
 // The asset registry (docs-internal/stateful-modules-shards-design.md 7,
-// 7.1): every asset of the network - TIER and any token anyone creates - as one
-// record of the same shape. It lives in the system registry shard next to the
+// 7.1): every asset of the network - BYTE, TIER and any token anyone creates -
+// as one record of the same shape. It lives in the system registry shard next to the
 // multisig registry (libs/modules/system folds both), with its own ops
 // (0x41..) and keys, so it shares the shard's log and ordering.
 //
-// A record holds what never changes (asset_id, address, decimals, caps, supply
-// cap), what its authorities change (ticker, name, uri, metadata_hash, the
+// A record holds what never changes (asset_id, decimals, caps, supply cap), what its authorities change (ticker, name, uri, metadata_hash, the
 // authorities themselves) and its state (minted, paused, nonce). Authorities
 // are an Ed25519 key or a multisig; a multisig signs with a threshold of its
 // current members, read from the same shard.
@@ -34,6 +34,7 @@
 // authority may seize a frozen coin of a SEIZABLE asset (verify_spend).
 namespace tier::modules::assets {
 
+using tier::codec::AssetId;
 using tier::codec::Byte;
 using tier::codec::ByteSpan;
 using tier::codec::Output;
@@ -47,9 +48,15 @@ using tier::modules::multisig::Approval;
 // The MDA type of the registry's ids (mint markers, seizures, the burn address).
 inline constexpr std::uint16_t kType = 0x0102;
 
-// TIER: asset 0, built into the module (payments-v0-design.md 4: decimals 9,
-// 1e9 whole tokens, all of it issued at genesis, no authority).
-inline constexpr std::uint32_t kTierAsset = 0;
+// The built-in assets, never stored, no authority (tier/codec/asset.hpp has
+// their reserved ids):
+//  - BYTE (kByteAsset): what fees are paid in; decimals 0, nothing issued at
+//    genesis, no supply cap;
+//  - TIER (kTierAsset): decimals 9, 1e9 whole tokens, all of it issued at
+//    genesis.
+using tier::codec::kByteAsset;
+using tier::codec::kTierAsset;
+inline constexpr std::uint8_t kByteDecimals = 0;
 inline constexpr std::uint8_t kTierDecimals = 9;
 inline constexpr std::uint64_t kTierSupply = 1000000000000000000ULL;
 
@@ -99,7 +106,7 @@ struct Metadata {
 
 struct Asset {
   // never change
-  std::uint32_t asset_id = 0;
+  AssetId asset_id{};
   Ed25519PublicKey creator{};
   Digest256 seed{};
   std::uint8_t decimals = 0;
@@ -117,30 +124,33 @@ struct Asset {
   bool operator==(const Asset&) const = default;
 };
 
-// asset_id (4 bytes BE) || tagged_hash("tier-asset-v1", asset_id ||
-// creator || seed)[0:28]: the id reads from the address with no lookup.
-[[nodiscard]] Digest256 asset_address(std::uint32_t asset_id,
-                                           const Ed25519PublicKey& creator,
-                                           const Digest256& seed);
-[[nodiscard]] Digest256 asset_address(const Asset& i);
+// A created asset's id: tagged_hash("tier-asset-v1", creator || seed). It is
+// also its address (tier::core::asset_address_from_id); a built-in id is never
+// one (a hash with 31 leading zero bytes).
+[[nodiscard]] AssetId compute_asset_id(const Ed25519PublicKey& creator,
+                                       const Digest256& seed);
+[[nodiscard]] constexpr bool is_builtin(const AssetId& asset_id) {
+  return asset_id == kByteAsset || asset_id == kTierAsset;
+}
 
-// TIER's record (built in, never stored).
+// The built-in records.
+[[nodiscard]] const Asset& byte_asset();
 [[nodiscard]] const Asset& tier_asset();
 
-// An asset by id (TIER included), or nullopt. The read functions below
+// An asset by id (built-ins included), or nullopt. The read functions below
 // throw tier::codec::CodecError on a corrupt stored record.
 [[nodiscard]] std::optional<Asset> read_asset(const tier::state::StateView& s,
-                                                        std::uint32_t asset_id);
+                                              const AssetId& asset_id);
 // Is `owner` frozen for `asset_id`?
-[[nodiscard]] bool is_frozen(const tier::state::StateView& s, std::uint32_t asset_id,
+[[nodiscard]] bool is_frozen(const tier::state::StateView& s, const AssetId& asset_id,
                              const Owner& owner);
 
 // A mint the registry recorded: the outputs its transfer must carry.
 struct MintRecord {
-  std::uint32_t asset_id = 0;
+  AssetId asset_id{};
   std::vector<Output> outputs;
 };
-[[nodiscard]] Digest256 mint_marker(std::uint32_t asset_id, std::uint64_t nonce);
+[[nodiscard]] Digest256 mint_marker(const AssetId& asset_id, std::uint64_t nonce);
 [[nodiscard]] std::optional<MintRecord> read_mint(const tier::state::StateView& s,
                                                   const Digest256& marker);
 
@@ -164,7 +174,7 @@ inline constexpr std::uint8_t kWhichMint = 1;
 inline constexpr std::uint8_t kWhichFreeze = 2;
 inline constexpr std::uint8_t kWhichUpdate = 3;
 
-// What Create carries; the shard assigns asset_id.
+// What Create carries; the asset's id is compute_asset_id(creator, seed).
 struct CreateParams {
   Ed25519PublicKey creator{};
   Digest256 seed{};  // the creator's pick; one asset per (creator, seed)
@@ -197,18 +207,18 @@ struct AuthProof {
 // request with the proof appended. op_digest is what the authority signs (a
 // multisig approves approve_digest(mda, epoch, op_digest)).
 [[nodiscard]] Digest256 op_digest(ByteSpan signed_bytes);
-[[nodiscard]] Bytes update_meta_signed(std::uint32_t asset_id, std::uint64_t nonce,
+[[nodiscard]] Bytes update_meta_signed(const AssetId& asset_id, std::uint64_t nonce,
                                        const Metadata& meta);
-[[nodiscard]] Bytes mint_signed(std::uint32_t asset_id, std::uint64_t nonce,
+[[nodiscard]] Bytes mint_signed(const AssetId& asset_id, std::uint64_t nonce,
                                 const std::vector<Output>& outputs);
-[[nodiscard]] Bytes set_authority_signed(std::uint32_t asset_id, std::uint64_t nonce,
+[[nodiscard]] Bytes set_authority_signed(const AssetId& asset_id, std::uint64_t nonce,
                                          std::uint8_t which,
                                          const std::optional<Authority>& next);
 // op: kOpFreeze or kOpThaw.
-[[nodiscard]] Bytes freeze_signed(std::uint8_t op, std::uint32_t asset_id,
+[[nodiscard]] Bytes freeze_signed(std::uint8_t op, const AssetId& asset_id,
                                   std::uint64_t nonce, const Owner& owner);
 // op: kOpPause or kOpUnpause.
-[[nodiscard]] Bytes pause_signed(std::uint8_t op, std::uint32_t asset_id,
+[[nodiscard]] Bytes pause_signed(std::uint8_t op, const AssetId& asset_id,
                                  std::uint64_t nonce);
 // `signed_bytes` + the proof in the form `authority` takes.
 [[nodiscard]] Bytes with_proof(const Bytes& signed_bytes, const Authority& authority,
@@ -219,7 +229,7 @@ struct AuthProof {
 // is not exactly one well-formed authority op (Create is not one).
 struct OpView {
   std::uint8_t op = 0;
-  std::uint32_t asset_id = 0;
+  AssetId asset_id{};
   std::uint64_t nonce = 0;
   Metadata meta;                   // UpdateMeta
   std::vector<Output> outputs;     // Mint
@@ -236,18 +246,17 @@ struct OpView {
 
 // ---- Queries ------------------------------------------------------------
 
-// By id or (creator, seed) only: the network gives no list of assets.
-inline constexpr std::uint8_t kQueryAsset = 0x41;  // [asset:4] -> [found][view]
-inline constexpr std::uint8_t kQueryLookup = 0x42;      // [creator:32][seed:32] -> [found][asset:4]
-inline constexpr std::uint8_t kQueryFrozen = 0x43;      // [asset:4][owner:33] -> [frozen]
-inline constexpr std::uint8_t kQueryMint = 0x44;        // [marker:32] -> [found][record]
+// By id only (compute_asset_id gives it from creator and seed): the network
+// gives no list of assets. 0x42 was a (creator, seed) lookup; retired.
+inline constexpr std::uint8_t kQueryAsset = 0x41;   // [asset:32] -> [found][view]
+inline constexpr std::uint8_t kQueryFrozen = 0x43;  // [asset:32][owner:33] -> [frozen]
+inline constexpr std::uint8_t kQueryMint = 0x44;    // [marker:32] -> [found][record]
 [[nodiscard]] constexpr bool is_asset_query(std::uint8_t kind) {
   return kind >= kQueryAsset && kind <= kQueryMint;
 }
 
-[[nodiscard]] Bytes query_asset(std::uint32_t asset_id);
-[[nodiscard]] Bytes query_lookup(const Ed25519PublicKey& creator, const Digest256& seed);
-[[nodiscard]] Bytes query_frozen(std::uint32_t asset_id, const Owner& owner);
+[[nodiscard]] Bytes query_asset(const AssetId& asset_id);
+[[nodiscard]] Bytes query_frozen(const AssetId& asset_id, const Owner& owner);
 [[nodiscard]] Bytes query_mint(const Digest256& marker);
 // nullopt: malformed.
 [[nodiscard]] std::optional<Bytes> answer_query(const tier::state::StateView& s,
@@ -257,7 +266,6 @@ inline constexpr std::uint8_t kQueryMint = 0x44;        // [marker:32] -> [found
 [[nodiscard]] Bytes encode_asset(const Asset& i);
 [[nodiscard]] std::optional<Asset> decode_asset(ByteSpan b);
 [[nodiscard]] std::optional<std::optional<Asset>> decode_asset_answer(ByteSpan b);
-[[nodiscard]] std::optional<std::optional<std::uint32_t>> decode_lookup_answer(ByteSpan b);
 [[nodiscard]] std::optional<bool> decode_frozen_answer(ByteSpan b);
 [[nodiscard]] std::optional<std::optional<MintRecord>> decode_mint_answer(ByteSpan b);
 
@@ -273,9 +281,9 @@ inline constexpr std::uint8_t kSpendSeize = 2;  // seize frozen coins of one ass
 // ModuleAuth.auth of a mint transfer: [kSpendMint].
 [[nodiscard]] Bytes encode_mint_auth();
 // What a freeze authority signs to seize in transfer `tx_hash`.
-[[nodiscard]] Digest256 seize_digest(std::uint32_t asset_id, const Digest256& tx_hash);
-// ModuleAuth.auth of a seizure: [kSpendSeize][asset:4][proof].
-[[nodiscard]] Bytes encode_seize_auth(std::uint32_t asset_id, const Authority& authority,
+[[nodiscard]] Digest256 seize_digest(const AssetId& asset_id, const Digest256& tx_hash);
+// ModuleAuth.auth of a seizure: [kSpendSeize][asset:32][proof].
+[[nodiscard]] Bytes encode_seize_auth(const AssetId& asset_id, const Authority& authority,
                                       const AuthProof& proof);
 
 // Does the registry authorize `body` (ModuleAuth for assets_id())?

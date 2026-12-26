@@ -23,9 +23,9 @@
 //     "modules":   [ { "type": <u16>, "salt": "<64-hex>", "threshold": <u16 > 0>,
 //                      "members": [ "<64-hex pubkey>", ... ] }, ... ],
 //     "coins":     [ { "module": <index into modules>,  // MDA-owned coin
-//                      "asset": <u32>, "amount": <u64 > 0> },
+//                      "asset": "<asset address>", "amount": <u64 > 0> },
 //                    { "owner": "<64-hex>", "kind": <1|3, optional, default 1>,
-//                      "asset": <u32>, "amount": <u64 > 0> }, ... ]
+//                      "asset": "<asset address>", "amount": <u64 > 0> }, ... ]
 //   }
 //
 // committee members are 1..64; the file may list them in any order (the loader

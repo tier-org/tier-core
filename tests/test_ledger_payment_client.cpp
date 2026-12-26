@@ -67,7 +67,7 @@ bool validates(const tier::ledger::Transfer& t, const CommitteeVersion& cv,
   tier::ledger::VectorCommitteeSet committees(std::move(versions));
   tier::ledger::VectorGenesisCoins genesis(std::vector<Output>{coin});
   const auto res = tier::ledger::validate_transfer(t, committees, genesis,
-                                                   /*fee_asset_id=*/0,
+                                                   /*fee_asset_id=*/tier::codec::kByteAsset,
                                                    cv.network_id);
   if (!res.ok) {
     std::fprintf(stderr, "  validate_transfer: %s\n", res.reason);
@@ -79,7 +79,7 @@ void test_spend_with_change() {
   const auto alice = NodeIdentity::generate();
   const auto bob = NodeIdentity::generate();
   const auto cv = make_committee(filled(0x5e));
-  const Output coin{owner_of(alice), 0, 1000};
+  const Output coin{owner_of(alice), tier::codec::kByteAsset, 1000};
 
   const auto t = tier::ledger::build_genesis_spend(cv, alice.signer(), 0, coin,
                                                    owner_of(bob), 600, 10);
@@ -101,7 +101,7 @@ void test_exact_spend_no_change() {
   const auto alice = NodeIdentity::generate();
   const auto bob = NodeIdentity::generate();
   const auto cv = make_committee(filled(0x11));
-  const Output coin{owner_of(alice), 0, 1000};
+  const Output coin{owner_of(alice), tier::codec::kByteAsset, 1000};
 
   const auto t = tier::ledger::build_genesis_spend(cv, alice.signer(), 0, coin,
                                                    owner_of(bob), 990, 10);
@@ -116,7 +116,7 @@ void test_rejections() {
   const auto alice = NodeIdentity::generate();
   const auto bob = NodeIdentity::generate();
   const auto cv = make_committee(filled(0x22));
-  const Output coin{owner_of(alice), 0, 1000};
+  const Output coin{owner_of(alice), tier::codec::kByteAsset, 1000};
 
   check(!tier::ledger::build_genesis_spend(cv, alice.signer(), 0, coin,
                                            owner_of(bob), 0, 0)
@@ -178,7 +178,7 @@ bool validates_full(const tier::ledger::Transfer& t, const CommitteeVersion& cv,
   tier::ledger::VectorCommitteeSet committees(std::move(versions));
   tier::ledger::VectorGenesisCoins genesis(genesis_coins);
   const auto res = tier::ledger::validate_transfer(t, committees, genesis,
-                                                   /*fee_asset_id=*/0,
+                                                   /*fee_asset_id=*/tier::codec::kByteAsset,
                                                    cv.network_id);
   if (!res.ok) {
     std::fprintf(stderr, "  validate_transfer: %s\n", res.reason);
@@ -192,7 +192,7 @@ void test_tx_spend() {
   const auto alice = NodeIdentity::generate();
   const auto bob = NodeIdentity::generate();
   const auto carol = NodeIdentity::generate();
-  const Output coin{owner_of(alice), 0, 1000};
+  const Output coin{owner_of(alice), tier::codec::kByteAsset, 1000};
 
   // Parent: alice spends her genesis coin, 700 to bob, 300 change to alice.
   const auto parent = tier::ledger::build_genesis_spend(
@@ -240,7 +240,7 @@ void test_scan_owned_outputs() {
   const auto& cv = committee.cv;
   const auto alice = NodeIdentity::generate();
   const auto bob = NodeIdentity::generate();
-  const Output coin{owner_of(alice), 0, 1000};
+  const Output coin{owner_of(alice), tier::codec::kByteAsset, 1000};
   const auto parent = tier::ledger::build_genesis_spend(
       cv, alice.signer(), 0, coin, owner_of(bob), 700, 0);
   check(parent.has_value(), "parent built");
@@ -290,7 +290,7 @@ void test_module_spend() {
   const auto cv = make_committee(filled(0x3a));
   // A module(MDA)-owned genesis coin: keyless owner, id is the instance's MDA.
   const Owner mda{tier::codec::kOwnerKindModule, filled(0xab)};
-  const Output coin{mda, 0, 1000};
+  const Output coin{mda, tier::codec::kByteAsset, 1000};
 
   const auto t = tier::ledger::build_genesis_module_spend(cv, 0, coin,
                                                           owner_of(bob), 600, 10);
@@ -321,28 +321,28 @@ void test_module_spend() {
   authed.module_auths.push_back(tier::ledger::ModuleAuth{mda.id, {0x01}});
 
   // With no module authority, a module coin cannot be spent.
-  check(!tier::ledger::validate_transfer(authed, committees, genesis, 0,
+  check(!tier::ledger::validate_transfer(authed, committees, genesis, tier::codec::kByteAsset,
                                          cv.network_id, nullptr)
              .ok,
         "module spend rejected without authority");
   // An authority that attests the wrong tx_hash does not authorize it.
   StubAuthority wrong(mda, filled(0x00));
-  check(!tier::ledger::validate_transfer(authed, committees, genesis, 0,
+  check(!tier::ledger::validate_transfer(authed, committees, genesis, tier::codec::kByteAsset,
                                          cv.network_id, &wrong)
              .ok,
         "module spend rejected under wrong tx_hash");
   // The module attests this tx_hash: the spend validates.
   StubAuthority right(mda, tx);
-  check(tier::ledger::validate_transfer(authed, committees, genesis, 0,
+  check(tier::ledger::validate_transfer(authed, committees, genesis, tier::codec::kByteAsset,
                                         cv.network_id, &right)
             .ok,
         "module spend validates with authority");
   // Without its authorization entry (or with one for another module) it does not.
-  check(!tier::ledger::validate_transfer(*t, committees, genesis, 0, cv.network_id, &right).ok,
+  check(!tier::ledger::validate_transfer(*t, committees, genesis, tier::codec::kByteAsset, cv.network_id, &right).ok,
         "module spend rejected without its authorization");
   auto other = *t;
   other.module_auths.push_back(tier::ledger::ModuleAuth{filled(0xcd), {0x01}});
-  check(!tier::ledger::validate_transfer(other, committees, genesis, 0, cv.network_id, &right).ok,
+  check(!tier::ledger::validate_transfer(other, committees, genesis, tier::codec::kByteAsset, cv.network_id, &right).ok,
         "module spend rejected with another module's authorization");
   // The authorization survives the wire.
   const auto wire = tier::ledger::encode_transfer(authed);
@@ -357,7 +357,7 @@ void test_module_spend() {
              .has_value(),
         "module spend rejects over-spend");
   // A key-owned coin cannot be spent through the module path.
-  const Output key_coin{owner_of(bob), 0, 1000};
+  const Output key_coin{owner_of(bob), tier::codec::kByteAsset, 1000};
   check(!tier::ledger::build_genesis_module_spend(cv, 0, key_coin,
                                                   owner_of(bob), 10, 0)
              .has_value(),
@@ -373,9 +373,9 @@ void test_multi_input() {
   const auto& cv = committee.cv;
   const auto alice = NodeIdentity::generate();
   const auto bob = NodeIdentity::generate();
-  const std::vector<Output> gen{Output{owner_of(alice), 0, 500},
-                                Output{owner_of(alice), 0, 500},
-                                Output{owner_of(bob), 0, 500}};
+  const std::vector<Output> gen{Output{owner_of(alice), tier::codec::kByteAsset, 500},
+                                Output{owner_of(alice), tier::codec::kByteAsset, 500},
+                                Output{owner_of(bob), tier::codec::kByteAsset, 500}};
 
   // Alice's genesis coin 1 pays 300 to herself: a transaction coin of 300.
   const auto parent = tier::ledger::build_genesis_spend(
@@ -428,7 +428,7 @@ void test_multi_input() {
              .has_value(),
         "a coin of another owner refused");
   tier::ledger::SpendCoin other_asset = g0;
-  other_asset.coin.asset_id = 7;
+  other_asset.coin.asset_id = tier::codec::AssetId{7};
   other_asset.genesis_index = 5;
   check(!tier::ledger::build_spend(cv, &alice.signer(), {g0, other_asset},
                                    owner_of(bob), 10, 0)
@@ -446,7 +446,7 @@ void test_multi_input() {
 
   // Module coins: keyless, the shard authorizes the tx_hash.
   const Owner mda{tier::codec::kOwnerKindModule, filled(0xab)};
-  const std::vector<Output> mgen{Output{mda, 0, 400}, Output{mda, 0, 400}};
+  const std::vector<Output> mgen{Output{mda, tier::codec::kByteAsset, 400}, Output{mda, tier::codec::kByteAsset, 400}};
   tier::ledger::SpendCoin m0;
   m0.coin = mgen[0];
   m0.genesis_index = 0;
@@ -468,7 +468,7 @@ void test_multi_input() {
     StubAuthority right(mda, tier::ledger::transfer_hash(*mt));
     auto authed = *mt;
     authed.module_auths.push_back(tier::ledger::ModuleAuth{mda.id, {0x01}});
-    check(tier::ledger::validate_transfer(authed, committees, genesis, 0,
+    check(tier::ledger::validate_transfer(authed, committees, genesis, tier::codec::kByteAsset,
                                           cv.network_id, &right)
               .ok,
           "two-input module spend validates with one authorization");

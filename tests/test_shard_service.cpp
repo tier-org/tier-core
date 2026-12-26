@@ -195,7 +195,7 @@ void test_consensus_and_authority() {
     in.coin_id = tier::codec::compute_coin_id(body.network_id, i);
     body.inputs.push_back(in);
   }
-  body.outputs = {Output{self, 0, 30}};
+  body.outputs = {Output{self, tier::codec::kByteAsset, 30}};
   const Digest256 tx = tier::codec::transfer_tx_hash(body);
   ms::SpendAuth a;
   a.kind = ms::kAuthConsolidate;

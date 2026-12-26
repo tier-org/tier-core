@@ -45,5 +45,11 @@ namespace tier::core {
 // "tierm1"-prefixed form.
 [[nodiscard]] std::string module_address_from_id(const PeerId& id);
 [[nodiscard]] std::optional<PeerId> module_id_from_address(std::string_view address);
+// Asset addresses: the same bech32m over the 32-byte asset id, under the
+// implicit prefix "tiera", so an asset address fails verification as a key or a
+// module address (an asset is not something anyone can be paid at). Printed
+// without a visible prefix (58 chars); parsing also accepts "tiera1...".
+[[nodiscard]] std::string asset_address_from_id(const PeerId& id);
+[[nodiscard]] std::optional<PeerId> asset_id_from_address(std::string_view address);
 
 }  // namespace tier::core

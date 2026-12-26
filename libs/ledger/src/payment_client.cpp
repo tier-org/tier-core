@@ -47,7 +47,7 @@ std::optional<Transfer> build_spend(const CommitteeVersion& committee,
       return std::nullopt;
     }
   }
-  const std::uint32_t asset = coins.front().coin.asset_id;
+  const tier::codec::AssetId asset = coins.front().coin.asset_id;
   std::uint64_t sum = 0;
   Transfer t;
   t.body.network_id = committee.network_id;

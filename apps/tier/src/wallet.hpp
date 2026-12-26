@@ -72,9 +72,9 @@ struct PlannedSpend {
 // than one transfer takes (consolidate first).
 std::optional<std::vector<tier::cli::WalletCoin>> select_coins(
     std::vector<tier::cli::WalletCoin> candidates, std::uint64_t need,
-    std::string& err, std::uint32_t asset_id = 0);
+    std::string& err, const tier::codec::AssetId& asset_id = tier::codec::kTierAsset);
 
-// Choose spendable asset-0 coins covering amount + fee (select_coins) and
+// Choose spendable TIER coins covering amount + fee (select_coins) and
 // build the transfer paying `amount` to `to_owner`, change back to us.
 // nullopt with `err` set.
 std::optional<PlannedSpend> plan_payment(const Wallet& w,
@@ -84,14 +84,16 @@ std::optional<PlannedSpend> plan_payment(const Wallet& w,
                                          std::string& err);
 
 // The same, to any owner: a key (kind 1, sha256(pubkey)) or a module (kind 3,
-// its MDA - paying into a multisig), in any asset. The fee is paid in TIER
-// from the same coins, so a payment of another asset takes fee 0.
+// its MDA - paying into a multisig), in any asset (TIER by default). The fee
+// is paid in BYTE from the same coins, so a payment of another asset takes
+// fee 0.
 std::optional<PlannedSpend> plan_payment_to(const Wallet& w,
                                             const tier::crypto::NodeIdentity& id,
                                             const tier::ledger::Owner& recipient,
                                             std::uint64_t amount,
                                             std::uint64_t fee, std::string& err,
-                                            std::uint32_t asset_id = 0);
+                                            const tier::codec::AssetId& asset_id =
+                                                tier::codec::kTierAsset);
 
 // A payment parcel is an encoded transfer_commit (a wallet's own transfer),
 // or a bare commit (keeper::encode_bare_commit: body + certificate) - what a
@@ -109,7 +111,7 @@ std::optional<PlannedSpend> plan_payment_to(const Wallet& w,
 std::optional<tier::ledger::CommitMessage> verify_parcel(
     const tier::ledger::GenesisFile& genesis, tier::crypto::ByteSpan parcel);
 
-// Merge up to kMaxTransferInputs of our smallest spendable asset-0 coins into
+// Merge up to kMaxTransferInputs of our smallest spendable TIER coins into
 // one (a payment to ourselves, `fee` off the total). nullopt with `err` if
 // there are fewer than two.
 std::optional<PlannedSpend> plan_consolidation(const Wallet& w,
@@ -162,10 +164,12 @@ void register_genesis_multisig(tier::cli::WalletStore& store,
 // A payment to a tier address (a person: the key is the hint) or a multisig
 // address. nullopt for a bad address or a zero amount.
 [[nodiscard]] std::optional<tier::modules::multisig::Payment> payment_to(
-    const std::string& address, std::uint64_t amount, std::uint32_t asset_id = 0);
+    const std::string& address, std::uint64_t amount,
+    const tier::codec::AssetId& asset_id = tier::codec::kTierAsset);
 
-// A payout list: one "<tier address>,<amount>[,<asset>]" per line; blank lines
-// and lines starting with '#' are skipped. nullopt with `err` naming the first
+// A payout list: one "<tier address>,<amount>[,<asset>]" per line (asset:
+// BYTE, TIER or an asset address; TIER when left out); blank lines and lines
+// starting with '#' are skipped. nullopt with `err` naming the first
 // bad line (or an empty list).
 [[nodiscard]] std::optional<std::vector<tier::modules::multisig::Payment>> parse_payments(
     const std::string& text, std::string& err);
@@ -211,7 +215,8 @@ std::optional<PlannedSpend> plan_multisig_part(
 // coins of one asset into one coin of the multisig (no approvals needed: the
 // value stays with it). nullopt with `err`.
 std::optional<PlannedSpend> plan_multisig_consolidation(
-    const Wallet& w, const tier::modules::multisig::ConfigView& cfg, std::uint32_t asset_id,
+    const Wallet& w, const tier::modules::multisig::ConfigView& cfg,
+    const tier::codec::AssetId& asset_id,
     const tier::crypto::NodeIdentity& executor, std::string& err);
 
 // The executor committed a part of a payout: record it (and the anchor).
@@ -252,7 +257,7 @@ struct FullProposal {
 // skipped), 1..kMaxMintOutputs recipients, as payments of `asset_id` (a
 // person's hint is its key, for the parcel). nullopt with `err`.
 [[nodiscard]] std::optional<std::vector<tier::modules::multisig::Payment>> parse_mint_list(
-    const std::string& text, std::uint32_t asset_id, std::string& err);
+    const std::string& text, const tier::codec::AssetId& asset_id, std::string& err);
 
 // The transfer that delivers mint record `r` of nonce `nonce`: the registry's
 // mint marker in, exactly the record's outputs out, fee 0, the registry's mint
@@ -281,20 +286,20 @@ struct FullProposal {
     const tier::ledger::Owner& to, std::string& err);
 
 // Attach the registry's seizure authorization to `t`.
-void add_seize_auth(tier::ledger::Transfer& t, std::uint32_t asset_id,
+void add_seize_auth(tier::ledger::Transfer& t, const tier::codec::AssetId& asset_id,
                     const tier::modules::assets::Authority& authority,
                     const tier::modules::assets::AuthProof& proof);
 
 // A multisig acting as an asset authority proposes, as payload:
 //  - asset: an authority op's signed bytes (assets::*_signed), approvals
 //    over approve_digest(mda, epoch, op_digest(payload));
-//  - seize: [asset:4][the seizure transfer, submit form, no authorization],
+//  - seize: [asset:32][the seizure transfer, submit form, no authorization],
 //    approvals over approve_digest(mda, epoch, seize_digest(asset, tx_hash)).
 struct SeizePayload {
-  std::uint32_t asset_id = 0;
+  tier::codec::AssetId asset_id{};
   tier::ledger::Transfer transfer;
 };
-[[nodiscard]] std::vector<std::uint8_t> encode_seize_payload(std::uint32_t asset_id,
+[[nodiscard]] std::vector<std::uint8_t> encode_seize_payload(const tier::codec::AssetId& asset_id,
                                                              const tier::ledger::Transfer& t);
 [[nodiscard]] std::optional<SeizePayload> decode_seize_payload(tier::crypto::ByteSpan b);
 // The digest an asset / seize proposal's approvals are for (its `inner`), from

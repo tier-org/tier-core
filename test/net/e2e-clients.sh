@@ -135,9 +135,9 @@ retry_until() {  # $1 = pattern, $2 = timeout s, rest = t args
   done
 }
 
-wallet_balance() {  # $1 = service, $2 = label -> asset-0 spendable (0 if none)
+wallet_balance() {  # $1 = service, $2 = label -> TIER spendable (0 if none)
   local v
-  v="$(t "$1" wallet balance "$2" 2>/dev/null | sed -n 's/^asset 0: \([0-9]*\)/\1/p' | head -n1)"
+  v="$(t "$1" wallet balance "$2" 2>/dev/null | sed -n 's/^asset TIER: \([0-9]*\)/\1/p' | head -n1)"
   echo "${v:-0}"
 }
 

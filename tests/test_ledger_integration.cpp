@@ -118,7 +118,7 @@ tier::ledger::Transfer build_genesis_spend(const Committee& c, const NodeIdentit
   in.source = tier::codec::InputSource::genesis;
   in.genesis_index = gidx;
   t.body.inputs = {in};
-  t.body.outputs = {Output{owner_of(to), 0, amount}};
+  t.body.outputs = {Output{owner_of(to), tier::codec::kByteAsset, amount}};
   t.body.fee = 0;
   const Digest256 h = tier::codec::transfer_tx_hash(t.body);
   tier::codec::Signature w{};
@@ -170,7 +170,7 @@ std::vector<tier::codec::Vote> collect_votes(const Committee& c,
   std::vector<tier::codec::Vote> votes;
   for (const std::size_t i : who) {
     const auto vo =
-        tier::ledger::handle_vote(t, *vals[i].store, committees, genesis, 0,
+        tier::ledger::handle_vote(t, *vals[i].store, committees, genesis, tier::codec::kByteAsset,
                                   c.version.network_id, c.ids[i].signer(), c.version);
     if (vo.vote) {
       votes.push_back(*vo.vote);
@@ -190,7 +190,7 @@ void test_quorum_commit_across_validators() {
   OneCommittee committees(c.version);
   MapGenesis genesis;
   const std::uint16_t gidx = 1;
-  genesis.set(gidx, Output{owner_of(alice), 0, 1000});
+  genesis.set(gidx, Output{owner_of(alice), tier::codec::kByteAsset, 1000});
   auto vals = make_validators("tier_ledger_int_s1_val");
 
   const auto t = build_genesis_spend(c, alice, bob, gidx, 1000);
@@ -239,7 +239,7 @@ void test_equivocation_is_safe() {
   OneCommittee committees(c.version);
   MapGenesis genesis;
   const std::uint16_t gidx = 2;
-  genesis.set(gidx, Output{owner_of(alice), 0, 1000});
+  genesis.set(gidx, Output{owner_of(alice), tier::codec::kByteAsset, 1000});
   auto vals = make_validators("tier_ledger_int_s2_val");
 
   const auto a = build_genesis_spend(c, alice, bob, gidx, 1000);

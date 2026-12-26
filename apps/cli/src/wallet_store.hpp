@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -17,7 +18,7 @@ namespace tier::cli {
 struct WalletCoin {
   std::string coin_id;   // 64 hex
   std::string owner_id;  // 64 hex (sha256 of the owner pubkey)
-  std::uint32_t asset_id = 0;
+  std::array<std::uint8_t, 32> asset_id{};  // tier::codec::AssetId
   std::uint64_t amount = 0;
   std::uint8_t source = 0;  // 0 genesis, 1 transaction
   std::optional<std::uint16_t> genesis_index;  // when source == genesis

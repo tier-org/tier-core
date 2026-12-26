@@ -453,7 +453,7 @@ inline std::string render_spent_page(const WitnessInfo& info, std::uint64_t now_
 //     "schema": 1, "network": "mainnet", "generated_unix": ..., "witness": "<64 hex>",
 //     "unspent": [{"coin": "<64 hex>", "tx": "<64 hex>" | null,
 //                  "genesis": <index> | null, "owner": "<address>",
-//                  "owner_kind": "key" | "module" | "other", "asset": 0,
+//                  "owner_kind": "key" | "module" | "other", "asset": "<asset address>",
 //                  "amount": "1000", "state": "unspent" | "locked"}, ...],
 //     "more": false
 //   }
@@ -513,9 +513,9 @@ inline std::string render_unspent_page(const WitnessInfo& info, std::uint64_t no
       out += hex_id(owner.id);
       out += "\",\"owner_kind\":\"other\"";
     }
-    out += ",\"asset\":";
-    append_uint(out, c.output.asset_id);
-    out += ",\"amount\":\"";
+    out += ",\"asset\":\"";
+    out += tier::core::asset_address_from_id(c.output.asset_id);
+    out += "\",\"amount\":\"";
     append_uint(out, c.output.amount);
     out += "\",\"state\":\"";
     out += c.locked ? "locked" : "unspent";
@@ -527,18 +527,19 @@ inline std::string render_unspent_page(const WitnessInfo& info, std::uint64_t no
   return out;
 }
 
-// ---- Assets (GET /assets/<id>) ----
+// ---- Assets (GET /assets/<address>) ----
 //
 // One asset as this node's registry shard replica has it
-// (docs-internal/stateful-modules-shards-design.md 7.1), by id. There is no
+// (docs-internal/stateful-modules-shards-design.md 7.1), by its asset address
+// (tier::core::asset_address_from_id; "tiera1..." also accepted). There is no
 // list of all assets on purpose.
 //
-//   GET /assets/<asset id>
+//   GET /assets/<asset address>
 //
 //   {"schema": 1, "network": "mainnet", "generated_unix": ..., "witness": "<64 hex>",
 //    "asset": <asset>}
 //
-//   <asset> = {"id": 1, "address": "<64 hex>", "ticker": "USDX", "name": "...",
+//   <asset> = {"address": "<asset address>", "ticker": "USDX", "name": "...",
 //              "uri": "...", "metadata_hash": "<64 hex>" | null, "decimals": 6,
 //              "caps": ["freezable", "seizable", "pausable"], "max_supply": "..." | null,
 //              "minted": "...", "paused": false, "creator": "<64 hex key>",
@@ -549,28 +550,10 @@ inline std::string render_unspent_page(const WitnessInfo& info, std::uint64_t no
 //
 // Amounts (max_supply, minted) are decimal strings in minimal units; a display
 // amount is the value / 10^decimals. "minted" does not drop when coins are
-// burned (sent to the burn address). Errors: 400 for a bad query or id, 404
+// burned (sent to the burn address). Errors: 400 for a bad address, 404
 // for an unknown asset or a node that does not run the registry shard.
 
 namespace witness_json_detail {
-
-// A decimal u32 (no sign, no leading '+', at most 10 digits).
-inline std::optional<std::uint32_t> parse_u32(std::string_view s) {
-  if (s.empty() || s.size() > 10) {
-    return std::nullopt;
-  }
-  std::uint64_t n = 0;
-  for (const char c : s) {
-    if (c < '0' || c > '9') {
-      return std::nullopt;
-    }
-    n = (n * 10) + static_cast<std::uint64_t>(c - '0');
-  }
-  if (n > 0xFFFFFFFFULL) {
-    return std::nullopt;
-  }
-  return static_cast<std::uint32_t>(n);
-}
 
 // A string the registry checked is UTF-8 without control characters: its
 // non-ASCII bytes go out as they are (append_escaped would split them).
@@ -610,10 +593,8 @@ inline void append_authority(std::string& out,
 inline void append_asset(std::string& out,
                               const tier::modules::assets::Asset& i) {
   namespace assets = tier::modules::assets;
-  out += "{\"id\":";
-  append_uint(out, i.asset_id);
-  out += ",\"address\":\"";
-  out += hex_id(assets::asset_address(i));
+  out += "{\"address\":\"";
+  out += tier::core::asset_address_from_id(i.asset_id);
   out += "\",\"ticker\":";
   append_escaped(out, i.meta.ticker);
   out += ",\"name\":";
@@ -680,9 +661,9 @@ inline void append_head(std::string& out, const WitnessInfo& info, std::uint64_t
 
 }  // namespace witness_json_detail
 
-// The id in a GET /assets/<id> path tail, or nullopt.
-inline std::optional<std::uint32_t> parse_asset_id(std::string_view tail) {
-  return witness_json_detail::parse_u32(tail);
+// The asset id in a GET /assets/<address> path tail, or nullopt.
+inline std::optional<tier::codec::AssetId> parse_asset_id(std::string_view tail) {
+  return tier::core::asset_id_from_address(tail);
 }
 
 inline std::string render_asset(const WitnessInfo& info, std::uint64_t now_unix,

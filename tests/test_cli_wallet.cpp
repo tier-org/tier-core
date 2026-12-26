@@ -30,7 +30,7 @@ WalletCoin genesis_coin(const std::string& id, std::uint64_t amount,
   WalletCoin c;
   c.coin_id = id;
   c.owner_id = "aa";
-  c.asset_id = 0;
+  c.asset_id[31] = 1;  // TIER
   c.amount = amount;
   c.source = 0;
   c.genesis_index = gidx;
@@ -66,6 +66,8 @@ int main() {
 
     const auto c1 = store->coin("c1");
     check(c1.has_value() && c1->amount == big, "u64 amount round-trips, ignore dup");
+    check(c1.has_value() && c1->asset_id == genesis_coin("x", 1, 0).asset_id,
+          "32-byte asset id round-trips");
 
     const auto sp = store->spendable("aa");
     check(sp.size() == 3, "three spendable coins");

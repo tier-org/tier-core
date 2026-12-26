@@ -12,10 +12,12 @@
 #include <string>
 #include <vector>
 
+#include "tier/codec/asset.hpp"      // kTierAsset, kByteAsset
 #include "tier/codec/coin.hpp"       // compute_coin_id, Owner
 #include "tier/codec/committee.hpp"  // committee_version_hash
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/primitives.hpp"
+#include "tier/ledger/asset_name.hpp"
 #include "tier/ledger/genesis.hpp"
 #include "tier/ledger/genesis_json.hpp"
 
@@ -73,9 +75,9 @@ std::string sample_json() {
     ],
     "coins": [
       { "owner": ")" +
-         kOwner + R"(", "asset": 0, "amount": 1000 },
+         kOwner + R"(", "asset": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vg", "amount": 1000 },
       { "owner": ")" +
-         kOwner + R"(", "asset": 7, "amount": 42 }
+         kOwner + R"(", "asset": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzdllem", "amount": 42 }
     ]
   })";
 }
@@ -105,9 +107,9 @@ void test_valid() {
   }
   check(ascending, "members sorted ascending by key");
   check(g->outputs.size() == 2, "two genesis coins");
-  check(g->outputs[0].amount == 1000 && g->outputs[0].asset_id == 0,
+  check(g->outputs[0].amount == 1000 && g->outputs[0].asset_id == tier::codec::kTierAsset,
         "coin 0 fields preserved");
-  check(g->outputs[1].amount == 42 && g->outputs[1].asset_id == 7,
+  check(g->outputs[1].amount == 42 && g->outputs[1].asset_id == tier::codec::kByteAsset,
         "coin 1 fields preserved");
   // Owner kind 1, id = sha256(owner pubkey).
   check(g->outputs[0].owner.kind == 1, "owner kind is single-key");
@@ -181,7 +183,7 @@ void test_module_coin() {
                          kKeyA + R"(", "weight": 1 } ],
     "coins": [
       { "owner": ")" +
-                         kOwner + R"(", "asset": 0, "amount": 1000000000000000000, "kind": 3 }
+                         kOwner + R"(", "asset": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vg", "amount": 1000000000000000000, "kind": 3 }
     ]
   })";
   std::string err;
@@ -219,7 +221,7 @@ void test_module_instance() {
                          kKeyA + R"(", ")" + kKeyB + R"(", ")" + kKeyC + R"(" ] }
     ],
     "coins": [
-      { "module": 0, "asset": 0, "amount": 1000000000000000000 }
+      { "module": 0, "asset": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vg", "amount": 1000000000000000000 }
     ]
   })";
   std::string err;
@@ -247,11 +249,11 @@ void test_module_instance() {
       kKeyA + R"(","weight":1}],"modules":[{"type":1,"salt":")" + kSalt +
       R"(","threshold":1,"members":[")" + kKeyA +
       R"("]}],"coins":[{"module":0,"owner":")" + kOwner +
-      R"(","asset":0,"amount":1}]})";
+      R"(","asset":"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vg","amount":1}]})";
   check(!load_ok(both, "n"), "coin with both module and owner rejected");
   const std::string bad_idx =
       std::string(R"({"network":"n","committee":[{"key":")") + kKeyA +
-      R"(","weight":1}],"coins":[{"module":0,"asset":0,"amount":1}]})";
+      R"(","weight":1}],"coins":[{"module":0,"asset":"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vg","amount":1}]})";
   check(!load_ok(bad_idx, "n"), "coin module index out of range rejected");
 }
 
@@ -297,14 +299,23 @@ void test_rejections() {
   {
     std::string j = std::string(R"({"network":"n","committee":[{"key":")") +
                     kKeyA + R"(","weight":1}],"coins":[{"owner":")" + kOwner +
-                    R"(","asset":0,"amount":1,"kind":2}]})";
+                    R"(","asset":"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vg","amount":1,"kind":2}]})";
     check(!load_ok(j, "n"), "reserved owner kind 2 rejected");
   }
   {
     std::string j = std::string(R"({"network":"n","committee":[{"key":")") +
                     kKeyA + R"(","weight":1}],"coins":[{"owner":")" + kOwner +
-                    R"(","asset":0,"amount":1,"kind":9}]})";
+                    R"(","asset":"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vg","amount":1,"kind":9}]})";
     check(!load_ok(j, "n"), "unknown owner kind rejected");
+  }
+  // "asset" is an asset address: a number, a key address or a typo is refused.
+  for (const std::string bad : {std::string("0"), std::string(R"("0")"),
+                                std::string(R"("qh9x9j807gxfdfjtxurzqqyqdlage5rtrpte3kujkd0alazaj38snd9pcx")"),
+                                std::string(R"("qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vq")")}) {
+    std::string j = std::string(R"({"network":"n","committee":[{"key":")") +
+                    kKeyA + R"(","weight":1}],"coins":[{"owner":")" + kOwner +
+                    R"(","asset":)" + bad + R"(,"amount":1}]})";
+    check(!load_ok(j, "n"), "asset that is not an asset address rejected");
   }
 }
 
@@ -337,10 +348,10 @@ void test_mainnet_pinned() {
   }
   check(g->committee.members.size() == 4, "mainnet: 4 committee members");
   check(hex_of(tier::codec::committee_version_hash(g->committee)) ==
-            "29ce6ee7166b841bd72a9f346d52c1805c66e4bab9f3e0d6cfe44838545f1593",
+            "f5215e13973578d8c6d881261427863a6f2a47dcc4d8e80f6160fc3fc52a62a4",
         "mainnet: committee_hash pinned");
   check(hex_of(g->committee.network_id) ==
-            "ff587f4ea5a63ef450810135e70107e1f2617db3b7a00035268c18f525ec9a79",
+            "9feaa34c052443fcf15f4f7ca0078e8d099886c5c422eb8ed050f943f8d08a2b",
         "mainnet: network_id pinned");
   check(g->modules.size() == 1 && g->modules[0].threshold == 2 &&
             g->modules[0].members.size() == 4 &&
@@ -349,9 +360,32 @@ void test_mainnet_pinned() {
         "mainnet: foundation multisig 2-of-4, MDA pinned");
   check(g->outputs.size() == 1 &&
             g->outputs[0].amount == 1000000000000000000ULL &&
-            g->outputs[0].asset_id == 0 &&
+            g->outputs[0].asset_id == tier::codec::kTierAsset &&
             g->outputs[0].owner.id == g->modules[0].mda,
         "mainnet: single 1e18 emission coin owned by the multisig");
+}
+
+// The built-in assets by name, any other by its asset address.
+void test_asset_name() {
+  using tier::codec::kByteAsset;
+  using tier::codec::kTierAsset;
+  using tier::ledger::asset_name;
+  using tier::ledger::parse_asset_name;
+  const std::string tier_addr = "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vg";
+  check(asset_name(kByteAsset) == "BYTE" && asset_name(kTierAsset) == "TIER",
+        "asset name: built-ins by name");
+  check(parse_asset_name("BYTE") == kByteAsset && parse_asset_name("TIER") == kTierAsset,
+        "asset name: built-in names parse");
+  check(parse_asset_name(tier_addr) == kTierAsset &&
+            parse_asset_name("tiera1" + tier_addr) == kTierAsset,
+        "asset name: TIER's address (both forms) parses");
+  tier::codec::AssetId other{};
+  other.fill(0x5A);
+  check(asset_name(other).size() == 58 && parse_asset_name(asset_name(other)) == other,
+        "asset name: another asset by its address, round trip");
+  check(!parse_asset_name("tier") && !parse_asset_name("0") && !parse_asset_name("") &&
+            !parse_asset_name("qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vq"),
+        "asset name: junk, a number, lower case and a bad checksum refused");
 }
 
 int main() {
@@ -362,6 +396,7 @@ int main() {
   test_module_instance();
   test_rejections();
   test_mainnet_pinned();
+  test_asset_name();
   if (g_failures == 0) {
     std::puts("ledger_genesis: all checks passed");
   }

@@ -66,8 +66,14 @@ void fold(tier::state::MemStore& st, const Bytes& req) {
   st.apply(r.writes);
 }
 
-// The registry with asset 1 (freezable, seizable, pausable; every authority
-// the fixed key), one mint recorded and the holder frozen.
+// The asset the harness creates: the fixed key's, seed zero.
+const tier::codec::AssetId& fuzz_asset() {
+  static const tier::codec::AssetId id = assets::compute_asset_id(authority().public_key(), Digest256{});
+  return id;
+}
+
+// The registry with the harness asset (freezable, seizable, pausable; every
+// authority the fixed key), one mint recorded and the holder frozen.
 const tier::state::MemStore& valid_state() {
   static const tier::state::MemStore s = [] {
     tier::state::MemStore st;
@@ -81,8 +87,8 @@ const tier::state::MemStore& valid_state() {
     p.freeze_authority = key();
     p.update_authority = key();
     fold(st, assets::encode_create(p, sign(assets::create_digest(span(assets::create_signed(p))))));
-    fold(st, by_key(assets::mint_signed(1, 0, {Output{holder(), 1, 10}})));
-    fold(st, by_key(assets::freeze_signed(assets::kOpFreeze, 1, 1, holder())));
+    fold(st, by_key(assets::mint_signed(fuzz_asset(), 0, {Output{holder(), fuzz_asset(), 10}})));
+    fold(st, by_key(assets::freeze_signed(assets::kOpFreeze, fuzz_asset(), 1, holder())));
     return st;
   }();
   return s;
@@ -99,27 +105,23 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   const Bytes raw(in.begin(), in.end());
   (void)assets::decode_asset(in);
   (void)assets::decode_asset_answer(in);
-  (void)assets::decode_lookup_answer(in);
   (void)assets::decode_frozen_answer(in);
   (void)assets::decode_mint_answer(in);
   (void)assets::decode_op_signed(in);
 
   // Fuzzed requests and queries against a valid registry; then each authority
-  // op with a valid head (asset 1, its nonce) and a valid key signature over
+  // op with a valid head (the harness asset, its nonce) and a valid key signature over
   // the fuzzed fields, so the checks past the signature are reached.
   const auto& st = valid_state();
   (void)module().apply(st, in);
   (void)tier::modules::system::answer_query(st, in);
-  const auto inst = assets::read_asset(st, 1);
+  const auto inst = assets::read_asset(st, fuzz_asset());
   if (!inst) {
     return 0;  // the harness state is broken: nothing to reach
   }
   for (std::uint8_t op = assets::kOpUpdateMeta; op <= assets::kOpUnpause; ++op) {
     Bytes signed_bytes{op};
-    const std::uint32_t asset = 1;
-    for (int s = 24; s >= 0; s -= 8) {
-      signed_bytes.push_back(static_cast<std::uint8_t>(asset >> s));
-    }
+    signed_bytes.insert(signed_bytes.end(), fuzz_asset().begin(), fuzz_asset().end());
     for (int s = 56; s >= 0; s -= 8) {
       signed_bytes.push_back(static_cast<std::uint8_t>(inst->nonce >> s));
     }
@@ -133,10 +135,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   tier::codec::InputRef marker;
   marker.source = tier::codec::InputSource::marker;
   marker.module_id = assets::assets_id();
-  marker.marker = assets::mint_marker(1, 0);
+  marker.marker = assets::mint_marker(fuzz_asset(), 0);
   marker.coin_id = tier::codec::compute_marker_coin_id(marker.module_id, marker.marker);
   body.inputs.push_back(marker);
-  body.outputs.push_back(Output{holder(), 1, 10});
+  body.outputs.push_back(Output{holder(), fuzz_asset(), 10});
   const Digest256 tx = tier::codec::transfer_tx_hash(body);
   (void)assets::verify_spend(st, body, tx, in);
   (void)assets::issued(st, assets::assets_id(), marker.marker);
@@ -151,30 +153,32 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     (void)assets::verify_spend(st, t->body, tier::codec::transfer_tx_hash(t->body), in);
   }
 
-  // A fuzzed record for asset 1 and a fuzzed mint record; then requests,
+  // A fuzzed record for the harness asset and a fuzzed mint record; then requests,
   // queries and the rules read them.
   if (size == 0) {
     return 0;
   }
   tier::state::MemStore bad = st;
   tier::state::WriteSet ws;
-  ws[Bytes{'I', 0, 0, 0, 1}] = Bytes(in.begin() + 1, in.end());
+  Bytes asset_key{'I'};
+  asset_key.insert(asset_key.end(), fuzz_asset().begin(), fuzz_asset().end());
+  ws[asset_key] = Bytes(in.begin() + 1, in.end());
   Bytes mint_key{'N'};
   mint_key.insert(mint_key.end(), marker.marker.begin(), marker.marker.end());
   ws[mint_key] = Bytes(in.begin() + 1, in.end());
   bad.apply(ws);
   try {
-    (void)assets::read_asset(bad, 1);
+    (void)assets::read_asset(bad, fuzz_asset());
   } catch (const tier::codec::CodecError&) {
     // a corrupt record is reported by throwing: expected here
   }
-  (void)module().apply(bad, span(by_key(assets::pause_signed(assets::kOpPause, 1, data[0]))));
-  (void)tier::modules::system::answer_query(bad, span(assets::query_asset(1)));
+  (void)module().apply(bad, span(by_key(assets::pause_signed(assets::kOpPause, fuzz_asset(), data[0]))));
+  (void)tier::modules::system::answer_query(bad, span(assets::query_asset(fuzz_asset())));
   (void)tier::modules::system::answer_query(bad, span(assets::query_mint(marker.marker)));
   (void)assets::issued(bad, assets::assets_id(), marker.marker);
   (void)assets::verify_spend(bad, body, tx, span(assets::encode_mint_auth()));
   tier::ledger::Transfer t;
   t.body = body;
-  (void)assets::check_assets(bad, t, {tier::ledger::SpentInput{Output{holder(), 1, 10}, true}});
+  (void)assets::check_assets(bad, t, {tier::ledger::SpentInput{Output{holder(), fuzz_asset(), 10}, true}});
   return 0;
 }

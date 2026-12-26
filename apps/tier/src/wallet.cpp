@@ -25,6 +25,7 @@
 #include "tier/ledger/genesis_json.hpp"
 #include "tier/ledger/payment_client.hpp"
 #include "tier/ledger/quorum.hpp"
+#include "tier/ledger/asset_name.hpp"
 #include "tier/modules/assets/assets.hpp"
 #include "tier/modules/multisig/multisig.hpp"
 
@@ -209,7 +210,7 @@ std::optional<PlannedSpend> plan_payment(const Wallet& w,
 
 std::optional<std::vector<tier::cli::WalletCoin>> select_coins(
     std::vector<tier::cli::WalletCoin> candidates, std::uint64_t need,
-    std::string& err, std::uint32_t asset_id) {
+    std::string& err, const tier::codec::AssetId& asset_id) {
   std::sort(candidates.begin(), candidates.end(), coin_less);
   for (const auto& c : candidates) {
     if (c.amount >= need) {
@@ -232,8 +233,8 @@ std::optional<std::vector<tier::cli::WalletCoin>> select_coins(
   }
   if (sum < need) {
     if (total < need) {
-      err = "not enough funds: " + std::to_string(total) + " spendable (asset " +
-            std::to_string(asset_id) + "), " + std::to_string(need) + " needed";
+      err = "not enough funds: " + std::to_string(total) + " spendable (" +
+            tier::ledger::asset_name(asset_id) + "), " + std::to_string(need) + " needed";
     } else {
       err = "paying " + std::to_string(need) + " takes more than " +
             std::to_string(tier::codec::kMaxTransferInputs) +
@@ -255,13 +256,13 @@ std::optional<PlannedSpend> plan_payment_to(const Wallet& w,
                                             const tier::ledger::Owner& recipient,
                                             std::uint64_t amount,
                                             std::uint64_t fee, std::string& err,
-                                            std::uint32_t asset_id) {
+                                            const tier::codec::AssetId& asset_id) {
   if (amount == 0) {
     err = "amount must be positive";
     return std::nullopt;
   }
-  if (asset_id != 0 && fee != 0) {
-    err = "the fee is paid in TIER (asset 0): a payment of asset " + std::to_string(asset_id) +
+  if (asset_id != tier::codec::kByteAsset && fee != 0) {
+    err = "the fee is paid in BYTE: a payment of " + tier::ledger::asset_name(asset_id) +
           " takes fee 0";
     return std::nullopt;
   }
@@ -296,7 +297,7 @@ std::optional<PlannedSpend> plan_consolidation(const Wallet& w,
   }
   std::vector<tier::cli::WalletCoin> coins;
   for (auto& c : w.store.spendable(w.owner_hex)) {  // smallest first
-    if (c.asset_id == 0 && coins.size() < tier::codec::kMaxTransferInputs) {
+    if (c.asset_id == tier::codec::kTierAsset && coins.size() < tier::codec::kMaxTransferInputs) {
       coins.push_back(std::move(c));
     }
   }
@@ -605,7 +606,7 @@ std::optional<std::uint16_t> member_index(
 }
 
 std::optional<ms::Payment> payment_to(const std::string& address, std::uint64_t amount,
-                                      std::uint32_t asset_id) {
+                                      const tier::codec::AssetId& asset_id) {
   const auto r = parse_recipient(address);
   if (!r || amount == 0) {
     return std::nullopt;
@@ -651,14 +652,14 @@ std::optional<std::vector<ms::Payment>> parse_payments(const std::string& text,
       from = comma + 1;
     }
     const auto amount = fields.size() >= 2 ? parse_amount(fields[1]) : std::nullopt;
-    const auto asset = fields.size() == 3 ? parse_amount(fields[2]) : std::optional<std::uint64_t>(0);
+    const auto asset = fields.size() == 3 ? tier::ledger::parse_asset_name(fields[2])
+                                          : std::optional<tier::codec::AssetId>(tier::codec::kTierAsset);
     const bool shape = fields.size() == 2 || fields.size() == 3;
-    const auto p = shape && amount && asset && *asset <= 0xffffffffULL
-                       ? payment_to(fields[0], *amount, static_cast<std::uint32_t>(*asset))
-                       : std::nullopt;
+    const auto p = shape && amount && asset ? payment_to(fields[0], *amount, *asset) : std::nullopt;
     if (!p) {
       err = "line " + std::to_string(line_no) +
-            ": expected <tier address>,<amount>[,<asset>] with a positive whole amount";
+            ": expected <tier address>,<amount>[,<asset>] with a positive whole amount and an "
+            "asset BYTE, TIER or an asset address";
       return std::nullopt;
     }
     out.push_back(*p);
@@ -680,7 +681,7 @@ std::vector<tier::codec::Output> outputs_of(const std::vector<ms::Payment>& paym
 }
 
 std::uint32_t part_size_for(const std::vector<ms::Payment>& payments) {
-  std::set<std::uint32_t> assets;
+  std::set<tier::codec::AssetId> assets;
   for (const auto& p : payments) {
     assets.insert(p.output.asset_id);
   }
@@ -793,7 +794,7 @@ std::optional<PlannedSpend> plan_multisig_part(const Wallet& w, const ms::Config
   // one coin through unchanged (a transfer has at least one output).
   auto pool = w.store.spendable(mda_hex);
   std::vector<tier::cli::WalletCoin> chosen;
-  std::map<std::uint32_t, std::uint64_t> need;
+  std::map<tier::codec::AssetId, std::uint64_t> need;
   for (const auto& o : mine) {
     auto& n = need[o.asset_id];
     if (o.amount > std::numeric_limits<std::uint64_t>::max() - n) {
@@ -818,9 +819,9 @@ std::optional<PlannedSpend> plan_multisig_part(const Wallet& w, const ms::Config
       }
     }
     std::string why;
-    auto sel = select_coins(std::move(cands), amount, why);
+    auto sel = select_coins(std::move(cands), amount, why, asset);
     if (!sel) {
-      err = "asset " + std::to_string(asset) + ": " + why;
+      err = tier::ledger::asset_name(asset) + ": " + why;
       return std::nullopt;
     }
     chosen.insert(chosen.end(), sel->begin(), sel->end());
@@ -840,7 +841,7 @@ std::optional<PlannedSpend> plan_multisig_part(const Wallet& w, const ms::Config
   marker.marker = index == 0 ? ms::slot_marker(p.slot) : ms::part_marker(iid, index);
   marker.coin_id = tier::codec::compute_marker_coin_id(cfg.mda, marker.marker);
   t.body.inputs.push_back(marker);
-  std::map<std::uint32_t, std::uint64_t> have;
+  std::map<tier::codec::AssetId, std::uint64_t> have;
   for (const auto& c : chosen) {
     if (!add_module_input(t, c, self, t.body.network_id, err)) {
       return std::nullopt;
@@ -891,7 +892,7 @@ std::optional<PlannedSpend> plan_multisig_part(const Wallet& w, const ms::Config
 
 std::optional<PlannedSpend> plan_multisig_consolidation(const Wallet& w,
                                                         const ms::ConfigView& cfg,
-                                                        std::uint32_t asset_id,
+                                                        const tier::codec::AssetId& asset_id,
                                                         const tier::crypto::NodeIdentity& executor,
                                                         std::string& err) {
   if (!executor_check(cfg, executor, err)) {
@@ -1114,7 +1115,7 @@ std::optional<FullProposal> load_proposal(const tier::cli::WalletStore& store,
 namespace assets = tier::modules::assets;
 
 std::optional<std::vector<ms::Payment>> parse_mint_list(const std::string& text,
-                                                        std::uint32_t asset_id,
+                                                        const tier::codec::AssetId& asset_id,
                                                         std::string& err) {
   auto list = parse_payments(text, err);
   if (!list) {
@@ -1126,7 +1127,7 @@ std::optional<std::vector<ms::Payment>> parse_mint_list(const std::string& text,
     return std::nullopt;
   }
   for (auto& p : *list) {
-    if (p.output.asset_id != 0) {
+    if (p.output.asset_id != tier::codec::kTierAsset) {  // an asset column given
       err = "a mint list is \"<tier address>,<amount>\" per line (no asset column)";
       return std::nullopt;
     }
@@ -1202,7 +1203,7 @@ std::optional<tier::ledger::Transfer> seize_transfer(
   tier::ledger::Transfer t;
   t.body.network_id = genesis.committee.network_id;
   t.body.committee_hash = tier::codec::committee_version_hash(genesis.committee);
-  const std::uint32_t asset = coins.front().coin.asset_id;
+  const tier::codec::AssetId asset = coins.front().coin.asset_id;
   std::uint64_t sum = 0;
   for (const auto& c : coins) {
     if (c.source != tier::codec::InputSource::transaction ||
@@ -1236,29 +1237,28 @@ std::optional<tier::ledger::Transfer> seize_transfer(
   return t;
 }
 
-void add_seize_auth(tier::ledger::Transfer& t, std::uint32_t asset_id,
+void add_seize_auth(tier::ledger::Transfer& t, const tier::codec::AssetId& asset_id,
                     const assets::Authority& authority, const assets::AuthProof& proof) {
   t.module_auths.push_back(tier::ledger::ModuleAuth{
       assets::assets_id(), assets::encode_seize_auth(asset_id, authority, proof)});
 }
 
-std::vector<std::uint8_t> encode_seize_payload(std::uint32_t asset_id,
+std::vector<std::uint8_t> encode_seize_payload(const tier::codec::AssetId& asset_id,
                                                const tier::ledger::Transfer& t) {
   tier::codec::Encoder e;
-  e.u32(asset_id);
+  e.fixed(asset_id);
   const auto bytes = tier::ledger::encode_transfer_submit(t);
   e.fixed(tier::crypto::ByteSpan(bytes.data(), bytes.size()));
   return e.take();
 }
 
 std::optional<SeizePayload> decode_seize_payload(tier::crypto::ByteSpan b) {
-  if (b.size() <= 4) {
+  SeizePayload p;
+  if (b.size() <= p.asset_id.size()) {
     return std::nullopt;
   }
-  SeizePayload p;
-  p.asset_id = (std::uint32_t{b[0]} << 24) | (std::uint32_t{b[1]} << 16) |
-               (std::uint32_t{b[2]} << 8) | std::uint32_t{b[3]};
-  auto t = tier::ledger::decode_transfer_submit(b.subspan(4));
+  std::copy_n(b.begin(), p.asset_id.size(), p.asset_id.begin());
+  auto t = tier::ledger::decode_transfer_submit(b.subspan(p.asset_id.size()));
   if (!t || !t->module_auths.empty()) {
     return std::nullopt;
   }

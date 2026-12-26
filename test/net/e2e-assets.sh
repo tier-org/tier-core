@@ -6,7 +6,7 @@
 #   1. an issuer creates an asset (freezable, seizable, pausable, capped);
 #      `show` reads it back from the registry.
 #   2. the first mint to bob: recorded in the registry, delivered by a transfer.
-#   3. bob pays part of it on (--asset; a fee is refused: fees are TIER).
+#   3. bob pays part of it on (--asset; a fee is refused: fees are BYTE).
 #   4. an additional mint from a CSV list; a mint over the cap is refused.
 #   5. freeze: bob's payment is refused; thaw: the held spend commits.
 #   6. pause: bob's payment is refused; only the freeze authority may pause;
@@ -225,9 +225,9 @@ step "create and show"
 asset=""
 if run t val1 wallet asset create issuer USDX --decimals 6 --name "X Dollar" \
      --uri https://example.org/usdx.json --max-supply "$cap" --freezable --seizable --pausable; then
-  asset="$(sed -n 's/^asset USDX created: asset \([0-9]*\)$/\1/p' <<<"$out")"
+  asset="$(sed -n 's/^asset USDX created: \([02-9ac-hj-np-z]\{58\}\)$/\1/p' <<<"$out")"
 fi
-if [ -n "$asset" ] && [ "$asset" -ge 1 ]; then
+if [ -n "$asset" ]; then
   ok "the issuer created USDX: asset $asset"
 else
   bad "the asset was not created"
@@ -260,7 +260,7 @@ fi
 echo
 step "bob pays 100 of it to the issuer"
 if run t bob wallet pay bob "$issuer_addr" 1 --asset "$asset" --fee 1; then
-  bad "a payment of the asset with a TIER fee was accepted"
+  bad "a payment of the asset with a BYTE fee was accepted"
 elif has "fee 0"; then
   ok "a fee on an asset payment is refused"
 else

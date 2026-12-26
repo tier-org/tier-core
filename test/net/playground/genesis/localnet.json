@@ -16,6 +16,6 @@
       ] }
   ],
   "coins": [
-    { "module": 0, "asset": 0, "amount": 1000000000000000000 }
+    { "module": 0, "asset": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vg", "amount": 1000000000000000000 }
   ]
 }
