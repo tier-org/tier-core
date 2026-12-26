@@ -483,9 +483,9 @@ void run_multisig(const fs::path& dir) {
   }
 
   // Consolidation by the executor.
-  const auto merged = tier::client::plan_multisig_consolidation(*w1, *cfg, 0, m1, err);
+  const auto merged = tier::client::plan_multisig_consolidation(*w1, *cfg, tier::codec::kTierAsset, m1, err);
   check(merged && valid(merged->transfer), "consolidation passes the ledger");
-  check(!tier::client::plan_multisig_consolidation(*w1, *cfg, 0, m2, err),
+  check(!tier::client::plan_multisig_consolidation(*w1, *cfg, tier::codec::kTierAsset, m2, err),
         "a non-executor cannot consolidate");
 
   // Bob takes in the anchor (it pays him) and spends with it as the proof.
