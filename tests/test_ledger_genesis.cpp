@@ -309,7 +309,7 @@ void test_rejections() {
     check(!load_ok(j, "n"), "unknown owner kind rejected");
   }
   // "asset" is an asset address: a number, a key address or a typo is refused.
-  for (const std::string bad : {std::string("0"), std::string(R"("0")"),
+  for (const std::string& bad : {std::string("0"), std::string(R"("0")"),
                                 std::string(R"("qh9x9j807gxfdfjtxurzqqyqdlage5rtrpte3kujkd0alazaj38snd9pcx")"),
                                 std::string(R"("qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqshvh8vq")")}) {
     std::string j = std::string(R"({"network":"n","committee":[{"key":")") +
