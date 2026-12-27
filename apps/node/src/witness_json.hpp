@@ -540,8 +540,8 @@ inline std::string render_unspent_page(const WitnessInfo& info, std::uint64_t no
 //
 // One asset as this node's registry shard replica has it
 // (docs-internal/stateful-modules-shards-design.md 7.1), by its asset address
-// (tier::core::asset_address_from_id; "tiera1..." also accepted). There is no
-// list of all assets on purpose.
+// (tier::core::asset_address_from_id; "tiera1..." also accepted). The list of
+// all assets is GET /assets (below).
 //
 //   GET /assets/<asset address>
 //
