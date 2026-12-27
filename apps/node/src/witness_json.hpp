@@ -359,6 +359,22 @@ inline std::optional<tier::ledger::Digest256> parse_digest(std::string_view s) {
   return d;
 }
 
+// A page size 1..kPageMax in decimal, or nullopt.
+inline std::optional<std::size_t> parse_limit(std::string_view value) {
+  std::size_t n = 0;
+  bool ok = !value.empty() && value.size() <= 4;
+  for (const char c : value) {
+    ok = ok && c >= '0' && c <= '9';
+    if (ok) {
+      n = (n * 10) + static_cast<std::size_t>(c - '0');
+    }
+  }
+  if (!ok || n == 0 || n > kPageMax) {
+    return std::nullopt;
+  }
+  return n;
+}
+
 }  // namespace witness_json_detail
 
 // Parse the query string of a paged view (GET /coins/spent, /coins/unspent).
@@ -382,19 +398,12 @@ inline PageQuery parse_page_query(std::string_view query) {
       }
       (key == "after" ? q.after : q.before) = d;
     } else if (key == "limit") {
-      std::size_t n = 0;
-      bool ok = !value.empty() && value.size() <= 4;
-      for (const char c : value) {
-        ok = ok && c >= '0' && c <= '9';
-        if (ok) {
-          n = (n * 10) + static_cast<std::size_t>(c - '0');
-        }
-      }
-      if (!ok || n == 0 || n > kPageMax) {
+      const auto n = parse_limit(value);
+      if (!n) {
         q.error = "limit must be 1.." + std::to_string(kPageMax);
         return q;
       }
-      q.limit = n;
+      q.limit = *n;
     } else if (key == "owner") {
       // A key address or a multisig (module) address, either form.
       auto id = tier::core::id_from_address(value);
@@ -543,9 +552,10 @@ inline std::string render_unspent_page(const WitnessInfo& info, std::uint64_t no
 //              "uri": "...", "metadata_hash": "<64 hex>" | null, "decimals": 6,
 //              "caps": ["freezable", "seizable", "pausable"], "max_supply": "..." | null,
 //              "minted": "...", "paused": false, "creator": "<64 hex key>",
+//              "creator_address": "<tier address>" | null (the built-ins),
 //              "mint_authority": <authority> | null, "freeze_authority": ...,
 //              "update_authority": ..., "nonce": 3}
-//   <authority> = {"kind": "key", "key": "<64 hex>"}
+//   <authority> = {"kind": "key", "key": "<64 hex>", "address": "<tier address>"}
 //               | {"kind": "multisig", "address": "<tier module address>"}
 //
 // Amounts (max_supply, minted) are decimal strings in minimal units; a display
@@ -583,6 +593,8 @@ inline void append_authority(std::string& out,
   if (a->kind == tier::modules::assets::kAuthorityKey) {
     out += "{\"kind\":\"key\",\"key\":\"";
     out += hex_id(a->id);
+    out += "\",\"address\":\"";
+    out += tier::core::address_from_id(a->id);
   } else {
     out += "{\"kind\":\"multisig\",\"address\":\"";
     out += tier::core::module_address_from_id(a->id);
@@ -638,7 +650,15 @@ inline void append_asset(std::string& out,
   out += i.paused ? "true" : "false";
   out += ",\"creator\":\"";
   out += hex_id(i.creator);
-  out += "\",\"mint_authority\":";
+  // The built-ins have no creator (an all-zero key): no address.
+  if (i.creator == decltype(i.creator){}) {
+    out += "\",\"creator_address\":null";
+  } else {
+    out += "\",\"creator_address\":\"";
+    out += tier::core::address_from_id(i.creator);
+    out += '"';
+  }
+  out += ",\"mint_authority\":";
   append_authority(out, i.mint_authority);
   out += ",\"freeze_authority\":";
   append_authority(out, i.freeze_authority);
@@ -674,6 +694,73 @@ inline std::string render_asset(const WitnessInfo& info, std::uint64_t now_unix,
   append_head(out, info, now_unix);
   out += ",\"asset\":";
   append_asset(out, i);
+  out += "}\n";
+  return out;
+}
+
+// ---- Asset list (GET /assets) ----
+//
+// The network's assets from this node's registry shard replica, in asset id
+// order, the built-ins (BYTE, TIER) first; each entry is the object of
+// GET /assets/<address>. Paged forward only: `after=<asset address>` (the
+// last asset of the previous page) and `limit` (1..1000, 100 by default);
+// `more` says whether another asset lies beyond the page:
+//   { "schema": 1, "network": "...", "generated_unix": N, "witness": "<hex>",
+//     "assets": [ { "address": "...", "ticker": "...", ... }, ... ],
+//     "more": false }
+// Errors: 400 for a bad query, 404 for a node that does not run the registry
+// shard, 500 for a corrupt registry record.
+struct AssetPageQuery {
+  std::optional<tier::codec::AssetId> after;
+  std::size_t limit = kPageDefault;
+  std::string error;  // non-empty = a bad request
+};
+
+// Parse the query string of GET /assets. Unknown keys are ignored.
+inline AssetPageQuery parse_asset_page_query(std::string_view query) {
+  using namespace witness_json_detail;  // NOLINT(google-build-using-namespace)
+  AssetPageQuery q;
+  while (!query.empty()) {
+    const std::size_t amp = query.find('&');
+    const std::string_view pair = query.substr(0, amp);
+    query = amp == std::string_view::npos ? std::string_view() : query.substr(amp + 1);
+    const std::size_t eq = pair.find('=');
+    const std::string_view key = pair.substr(0, eq);
+    const std::string_view value =
+        eq == std::string_view::npos ? std::string_view() : pair.substr(eq + 1);
+    if (key == "after") {
+      q.after = parse_asset_id(value);
+      if (!q.after) {
+        q.error = "after must be an asset address";
+        return q;
+      }
+    } else if (key == "limit") {
+      const auto n = parse_limit(value);
+      if (!n) {
+        q.error = "limit must be 1.." + std::to_string(kPageMax);
+        return q;
+      }
+      q.limit = *n;
+    }
+  }
+  return q;
+}
+
+inline std::string render_asset_page(const WitnessInfo& info, std::uint64_t now_unix,
+                                     const tier::modules::assets::AssetPage& page) {
+  using namespace witness_json_detail;  // NOLINT(google-build-using-namespace)
+  std::string out;
+  out.reserve(160 + (page.assets.size() * 760));
+  append_head(out, info, now_unix);
+  out += ",\"assets\":[";
+  bool first = true;
+  for (const auto& a : page.assets) {
+    out += first ? "" : ",";
+    first = false;
+    append_asset(out, a);
+  }
+  out += "],\"more\":";
+  out += page.more ? "true" : "false";
   out += "}\n";
   return out;
 }

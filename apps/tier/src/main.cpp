@@ -3495,6 +3495,7 @@ int cmd_asset_show(const Keyring& ring, const std::vector<std::string>& args) {
     }
   }
   std::printf("asset %s: %s\n", asset_text(i->asset_id).c_str(), i->meta.ticker.c_str());
+  std::printf("  address: %s\n", tier::core::asset_address_from_id(i->asset_id).c_str());
   std::printf("  name: %s\n  uri: %s\n  metadata hash: %s\n", i->meta.name.c_str(),
               i->meta.uri.c_str(),
               i->meta.metadata_hash == tier::crypto::Digest256{}

@@ -724,6 +724,8 @@ void test_assets() {
             tier_json.find("\"mint_authority\":null,\"freeze_authority\":null,"
                            "\"update_authority\":null,\"nonce\":0}}") != std::string::npos,
         "asset json: TIER fields");
+  check(tier_json.find("\"creator_address\":null,") != std::string::npos,
+        "asset json: a built-in has no creator address");
 
   assets::Asset i;
   i.asset_id = id_of(0x05);
@@ -737,7 +739,14 @@ void test_assets() {
   i.minted = 42;
   i.paused = true;
   i.nonce = 3;
+  i.creator = id_of(0x04);
   const std::string json = tier::node::render_asset(info, 1700000000, i);
+  check(json.find("\"creator_address\":\"" + tier::core::address_from_id(id_of(0x04)) + "\"") !=
+            std::string::npos,
+        "asset json: creator address");
+  check(json.find("\",\"address\":\"" + tier::core::address_from_id(id_of(0x02)) + "\"}") !=
+            std::string::npos,
+        "asset json: a key authority has its address");
   check(json.find("\"asset\":{\"address\":\"" + tier::core::asset_address_from_id(id_of(0x05)) +
                   "\"") != std::string::npos,
         "asset json: address");
@@ -754,6 +763,48 @@ void test_assets() {
   check(json.find("\"nonce\":3}}") != std::string::npos, "asset json: closed");
 }
 
+// GET /assets: the query and the page JSON.
+void test_asset_page() {
+  namespace assets = tier::modules::assets;
+  const std::string tier_addr = tier::core::asset_address_from_id(tier::codec::kTierAsset);
+  const auto q0 = tier::node::parse_asset_page_query("");
+  check(q0.error.empty() && !q0.after && q0.limit == tier::node::kPageDefault,
+        "asset page: defaults");
+  const auto q1 = tier::node::parse_asset_page_query("after=" + tier_addr + "&limit=5&x=1");
+  check(q1.error.empty() && q1.after == tier::codec::kTierAsset && q1.limit == 5,
+        "asset page: after and limit, unknown key ignored");
+  check(!tier::node::parse_asset_page_query("after=12").error.empty(),
+        "asset page: bad after refused");
+  check(!tier::node::parse_asset_page_query(
+             "after=" + tier::core::address_from_id(id_of(0x02))).error.empty(),
+        "asset page: key address as after refused");
+  check(!tier::node::parse_asset_page_query("limit=0").error.empty() &&
+            !tier::node::parse_asset_page_query("limit=1001").error.empty() &&
+            !tier::node::parse_asset_page_query("limit=x").error.empty(),
+        "asset page: bad limit refused");
+
+  tier::node::WitnessInfo info;
+  info.network = "mainnet";
+  info.self = id_of(0x01);
+  assets::AssetPage page;
+  page.assets = {assets::byte_asset(), assets::tier_asset()};
+  page.more = true;
+  const std::string json = tier::node::render_asset_page(info, 1700000000, page);
+  check(json.rfind("{\"schema\":1,\"network\":\"mainnet\",\"generated_unix\":1700000000,", 0) == 0,
+        "asset page json: header");
+  const auto byte_at = json.find("\"assets\":[{\"address\":\"" +
+                                 tier::core::asset_address_from_id(tier::codec::kByteAsset) + "\"");
+  const auto tier_at = json.find("},{\"address\":\"" + tier_addr + "\"");
+  check(byte_at != std::string::npos && tier_at != std::string::npos && byte_at < tier_at,
+        "asset page json: BYTE then TIER");
+  const std::string tail = "}],\"more\":true}\n";
+  check(json.size() > tail.size() && json.compare(json.size() - tail.size(), tail.size(), tail) == 0,
+        "asset page json: closed with more");
+  const std::string empty = tier::node::render_asset_page(info, 1700000000, assets::AssetPage{});
+  check(empty.find("\"assets\":[],\"more\":false}\n") != std::string::npos,
+        "asset page json: empty page");
+}
+
 int main() {
   test_allowlist();
   test_activation();
@@ -766,6 +817,7 @@ int main() {
   test_spent_json();
   test_unspent();
   test_assets();
+  test_asset_page();
   if (g_failures == 0) {
     std::printf("witness: all checks passed\n");
   }

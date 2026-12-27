@@ -141,6 +141,15 @@ struct Asset {
 // throw tier::codec::CodecError on a corrupt stored record.
 [[nodiscard]] std::optional<Asset> read_asset(const tier::state::StateView& s,
                                               const AssetId& asset_id);
+// A page of the network's assets in id order, built-ins first (their ids
+// are the smallest): the assets after `after` (from the first when nullopt),
+// at most `limit` of them; `more` says whether another lies beyond the page.
+struct AssetPage {
+  std::vector<Asset> assets;
+  bool more = false;
+};
+[[nodiscard]] AssetPage list_assets(const tier::state::StateView& s,
+                                    const std::optional<AssetId>& after, std::size_t limit);
 // Is `owner` frozen for `asset_id`?
 [[nodiscard]] bool is_frozen(const tier::state::StateView& s, const AssetId& asset_id,
                              const Owner& owner);

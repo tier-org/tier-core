@@ -1186,6 +1186,29 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
       [&node, &witness_info, &payments, &keeper_store, &shard](
           std::string_view path,
           std::string_view query) -> tier::net::HttpListener::Response {
+    if (path == "/assets") {
+      // A page of the network's assets, from this node's registry shard replica.
+      if (!shard.service) {
+        return {404, "application/json",
+                "{\"error\":\"this node does not run the registry shard\"}\n"};
+      }
+      const auto q = tier::node::parse_asset_page_query(query);
+      if (!q.error.empty()) {
+        std::string body = "{\"error\":";
+        tier::node::witness_json_detail::append_escaped(body, q.error);
+        body += "}\n";
+        return {400, "application/json", body};
+      }
+      const auto now = static_cast<std::uint64_t>(std::time(nullptr));
+      try {
+        return {200, "application/json",
+                tier::node::render_asset_page(
+                    witness_info, now,
+                    tier::modules::assets::list_assets(shard.service->state(), q.after, q.limit))};
+      } catch (const tier::codec::CodecError&) {
+        return {500, "application/json", "{\"error\":\"corrupt registry record\"}\n"};
+      }
+    }
     if (path.starts_with("/assets/")) {
       // One asset, from this node's registry shard replica.
       if (!shard.service) {

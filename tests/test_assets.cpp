@@ -678,6 +678,48 @@ void test_decode_op() {
 
 }  // namespace
 
+// ---- List ----
+
+void test_list() {
+  World w;
+  std::vector<AssetId> ids;
+  for (Byte k = 1; k <= 3; ++k) {
+    check(w.submit(w.create(w.params(k))), "list: create");
+    ids.push_back(w.id(k));
+  }
+  std::sort(ids.begin(), ids.end());
+  const auto ids_of = [](const assets::AssetPage& p) {
+    std::vector<AssetId> v;
+    for (const auto& a : p.assets) {
+      v.push_back(a.asset_id);
+    }
+    return v;
+  };
+  const auto all = assets::list_assets(w.state(), std::nullopt, 100);
+  check(ids_of(all) == std::vector<AssetId>{assets::kByteAsset, assets::kTierAsset, ids[0], ids[1],
+                                            ids[2]} &&
+            !all.more,
+        "list: built-ins first, then by id");
+  check(all.assets.size() == 5 && all.assets[1].meta.ticker == "TIER" &&
+            all.assets[2] == *assets::read_asset(w.state(), ids[0]),
+        "list: the records as read_asset gives them");
+  const auto p1 = assets::list_assets(w.state(), std::nullopt, 2);
+  check(ids_of(p1) == std::vector<AssetId>{assets::kByteAsset, assets::kTierAsset} && p1.more,
+        "list: a page of the built-ins, more");
+  const auto p2 = assets::list_assets(w.state(), assets::kTierAsset, 2);
+  check(ids_of(p2) == std::vector<AssetId>{ids[0], ids[1]} && p2.more,
+        "list: after TIER, the stored ones");
+  const auto p3 = assets::list_assets(w.state(), ids[1], 2);
+  check(ids_of(p3) == std::vector<AssetId>{ids[2]} && !p3.more, "list: the last page");
+  const auto p4 = assets::list_assets(w.state(), ids[2], 2);
+  check(p4.assets.empty() && !p4.more, "list: after the last, nothing");
+  const auto p5 = assets::list_assets(w.state(), assets::kByteAsset, 1);
+  check(ids_of(p5) == std::vector<AssetId>{assets::kTierAsset} && p5.more,
+        "list: after BYTE, TIER");
+  const auto p6 = assets::list_assets(w.state(), std::nullopt, 0);
+  check(p6.assets.empty() && !p6.more, "list: limit 0");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   const std::vector<std::pair<const char*, void (*)()>> tests{
@@ -688,6 +730,7 @@ int main() {
       {"mint", test_mint},
       {"freeze, pause, seize, burn", test_freeze_pause_seize},
       {"queries", test_queries},
+      {"list", test_list},
       {"decode op", test_decode_op},
   };
   for (std::size_t k = 0; k < tests.size(); ++k) {

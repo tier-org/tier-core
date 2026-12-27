@@ -80,15 +80,19 @@ coin is checked against the node's coin store when the page is read, so a coin
 the validator has seen spent is never listed as unspent.
 
 A witness that runs the registry shard (a committee validator) serves one
-asset by its address: `GET /assets/<asset address>`. There is no list of all
-assets. An asset's id is 32 bytes and its address is that id in bech32m
+asset by its address: `GET /assets/<asset address>`, and the list of all
+assets: `GET /assets`, a page of the same asset objects in asset id order, the
+built-ins first. Page with `after=<asset address>` (the last asset of the
+previous page); `limit` is 1 to 1000, 100 by default; `more` says whether
+another asset lies beyond the page. An asset's id is 32 bytes and its address is that id in bech32m
 (implicit prefix `tiera`, 58 characters; `tiera1...` is accepted too). A
 created asset's id is the hash of its creator's key and the creator's seed;
 two ids are reserved for the built-in assets: BYTE (all zero bytes) and TIER
 (zero bytes ending in 01). Each asset has its address, ticker, name, uri,
 metadata hash, decimals, capabilities (`freezable`, `seizable`, `pausable`),
-supply cap, minted amount, paused flag, creator and its mint, freeze and update
-authorities (a key or a multisig, or null when renounced). Amounts are decimal
+supply cap, minted amount, paused flag, creator (with its tier address; none
+for the built-ins) and its mint, freeze and update authorities (a key with its
+tier address or a multisig address, or null when renounced). Amounts are decimal
 strings in minimal units; a display amount is the value divided by
 10^decimals. BYTE, the asset fees are paid in, has 0 decimals, nothing issued
 at genesis, no supply cap and no authority. TIER has 9 decimals, a fixed

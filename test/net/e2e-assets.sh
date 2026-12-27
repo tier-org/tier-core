@@ -234,7 +234,7 @@ else
   echo "FAIL: cannot go on without the asset"; exit 1
 fi
 run t bob wallet asset show "$asset" || true
-if has "^asset $asset: USDX$" && has "^  name: X Dollar$" && has "^  decimals: 6 " \
+if has "^asset $asset: USDX$" && has "^  address: $asset$" && has "^  name: X Dollar$" && has "^  decimals: 6 " \
    && has "^  capabilities: freezable, seizable, pausable$" && has "^  max supply: $cap$" \
    && has "^  minted: 0$" && has "^  mint authority: $issuer_addr$" \
    && has "^  freeze authority: $issuer_addr$" && has "^  update authority: $issuer_addr$"; then

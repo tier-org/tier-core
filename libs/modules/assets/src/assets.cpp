@@ -640,6 +640,38 @@ std::optional<Asset> read_asset(const StateView& s, const AssetId& asset_id) {
   return i;
 }
 
+AssetPage list_assets(const StateView& s, const std::optional<AssetId>& after,
+                      std::size_t limit) {
+  AssetPage page;
+  if (limit == 0) {
+    return page;
+  }
+  // One entry past the page tells whether there is more.
+  const std::size_t want =
+      limit == std::numeric_limits<std::size_t>::max() ? limit : limit + 1;
+  for (const Asset* b : {&byte_asset(), &tier_asset()}) {
+    if (page.assets.size() < want && (!after || *after < b->asset_id)) {
+      page.assets.push_back(*b);
+    }
+  }
+  if (page.assets.size() < want) {
+    // Stored assets never have a built-in id, so after a built-in the scan
+    // starts at the first stored one.
+    const Bytes from = after ? tier::state::key_after(span(asset_key(*after))) : Bytes{};
+    const Bytes prefix{kKeyAsset};
+    for (const auto& kv : s.scan(span(prefix), span(from), want - page.assets.size())) {
+      Decoder d(span(kv.value));
+      page.assets.push_back(get_asset(d));
+      d.expect_end();
+    }
+  }
+  if (page.assets.size() > limit) {
+    page.assets.resize(limit);
+    page.more = true;
+  }
+  return page;
+}
+
 bool is_frozen(const StateView& s, const AssetId& asset_id, const Owner& owner) {
   return s.get(span(frozen_key(asset_id, owner))).has_value();
 }
