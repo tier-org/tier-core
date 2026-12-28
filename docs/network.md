@@ -4,6 +4,19 @@ Tier is a peer-to-peer network used by applications such as `tier messenger`
 and `tier-agent`. This document describes the network that is implemented
 today; it is not a specification for planned payment or storage services.
 
+Two terms recur below. An **asset** is a kind of token: BYTE, TIER or an asset
+someone created, with its ticker, decimals and authorities. A **coin** is one
+output of a transfer: one owner, one asset, one amount. A coin is spent once
+and in full (change goes to a new coin); it is the same thing other systems call
+an unspent transaction output (UTXO). A balance is the sum of an owner's
+unspent coins of one asset.
+
+Two assets are built in. BYTE is the asset fees are paid in. A transfer's fee
+is optional and validators require none. No BYTE is issued yet, so every fee
+is 0 today.
+TIER is the network's token, meant for validator staking and governance;
+neither is implemented yet.
+
 ## Nodes and roles
 
 Every running node is a `tierd` process. By default it is a **client** (an edge
