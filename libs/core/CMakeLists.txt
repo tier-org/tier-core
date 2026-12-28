@@ -4,6 +4,9 @@
 set(TIER_NETWORKS_DIR "${CMAKE_SOURCE_DIR}/networks")
 file(GLOB TIER_NETWORK_FILES CONFIGURE_DEPENDS "${TIER_NETWORKS_DIR}/*")
 set(TIER_NETWORK_ENTRIES "")
+# file(STRINGS) does not make CMake watch a file: without this an edit to a
+# policy file (not an add or remove) left the generated table stale.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${TIER_NETWORK_FILES})
 foreach(_net_file ${TIER_NETWORK_FILES})
   get_filename_component(_net_name "${_net_file}" NAME)
   # Only policy files are network names; skip the directory's own README.

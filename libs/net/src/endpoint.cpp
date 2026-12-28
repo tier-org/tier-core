@@ -377,6 +377,11 @@ void rand_cb(std::uint8_t* dest, std::size_t destlen, const ngtcp2_rand_ctx*) {
 
 // Grant enough stream/flow-control budget that a peer can open an application
 // stream and send frames; defaults leave these at zero.
+// See set_stream_limits: a connection with no traffic for kIdleTimeout is
+// reaped, so a quiet but live one sends a PING every kKeepAlive.
+constexpr ngtcp2_duration kIdleTimeout = 30 * NGTCP2_SECONDS;
+constexpr ngtcp2_duration kKeepAlive = 10 * NGTCP2_SECONDS;
+
 void set_stream_limits(ngtcp2_transport_params& params) noexcept {
   params.initial_max_streams_bidi = 8;
   params.initial_max_streams_uni = 8;
@@ -385,11 +390,12 @@ void set_stream_limits(ngtcp2_transport_params& params) noexcept {
   params.initial_max_stream_data_uni = 256 * 1024ULL;
   params.initial_max_data = 1024 * 1024ULL;
   // Reap a connection with no traffic for this long. The effective timeout is
-  // the min of both peers' advertised values. A live peer is never idle (we
-  // gossip every ~100ms), so this only fires on a dead/unreachable peer,
-  // dropping its lingering connection instead of holding it open forever
-  // (ngtcp2's default of 0 disables the timeout).
-  params.max_idle_timeout = 30 * NGTCP2_SECONDS;
+  // the min of both peers' advertised values. A live peer is never idle: gossip
+  // is infrequent, so each side sends a keep-alive PING (kKeepAlive) well inside
+  // this window. It only fires on a dead/unreachable peer, dropping its
+  // lingering connection instead of holding it open forever (ngtcp2's default
+  // of 0 disables the timeout).
+  params.max_idle_timeout = kIdleTimeout;
 }
 
 // Build an IPv6 sockaddr for the dual-stack socket. Accepts native IPv6, the
@@ -732,6 +738,7 @@ ConnId Endpoint::Impl::connect(const std::string& ip, std::uint16_t port,
     throw std::runtime_error(std::string("ngtcp2_conn_client_new: ") +
                              ngtcp2_strerror(rv));
   }
+  ngtcp2_conn_set_keep_alive_timeout(c->conn, kKeepAlive);
 
   setup_tls(*c, false);
   // Peers address their reply packets to our SCID; index it so they route back.
@@ -843,6 +850,7 @@ Endpoint::Impl::Connection* Endpoint::Impl::accept_server(
                              &settings, &params, nullptr, c.get()) != 0) {
     return nullptr;
   }
+  ngtcp2_conn_set_keep_alive_timeout(c->conn, kKeepAlive);
 
   setup_tls(*c, true);
   // Index both our SCID (which the client uses once it sees our reply) and the

@@ -10,6 +10,12 @@ FailureDetector::FailureDetector(PeerId self, Membership& membership,
                                  SwimConfig cfg, SendFn send)
     : self_(self), m_(membership), cfg_(cfg), send_(std::move(send)) {}
 
+void FailureDetector::applied(const PeerInfo& p) {
+  if (m_.apply(p) && on_update_) {
+    on_update_(p);
+  }
+}
+
 void FailureDetector::tick(Clock::time_point now,
                            const std::vector<PeerId>& neighbors) {
   refute_if_accused();
@@ -47,7 +53,7 @@ void FailureDetector::refute_if_accused() {
   if (self_sealer_) {
     me = self_sealer_(me);  // re-sign: incarnation is a signed field
   }
-  m_.apply(me);
+  applied(me);
   suspects_.erase(self_);
   dead_since_.erase(self_);
 }
@@ -130,7 +136,7 @@ void FailureDetector::suspect(const PeerId& id, Clock::time_point now) {
   }
   PeerInfo s = *cur;
   s.liveness = Liveness::suspect;  // same incarnation: suspect supersedes alive
-  m_.apply(s);
+  applied(s);
   suspects_[id] = Suspicion{now, s.incarnation};
 }
 
@@ -151,7 +157,7 @@ void FailureDetector::advance_suspicions(Clock::time_point now) {
     if (now - it->second.since >= cfg_.suspicion_timeout) {
       PeerInfo dead = *cur;
       dead.liveness = Liveness::dead;  // same incarnation: dead supersedes suspect
-      m_.apply(dead);
+      applied(dead);
       dead_since_[id] = now;
       it = suspects_.erase(it);
       continue;

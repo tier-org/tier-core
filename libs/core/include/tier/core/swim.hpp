@@ -24,14 +24,20 @@ struct SwimConfig {
   // a live peer's refutation always arrives first.
   std::chrono::milliseconds suspicion_timeout{5000};
   // A dead peer is kept (and gossiped) this long before being removed, so the
-  // death disseminates before the entry disappears.
-  std::chrono::milliseconds dead_cleanup{30000};
+  // death disseminates before the entry disappears. Covers several rounds of
+  // full_sync_interval, the backstop for a node that missed the rumor.
+  std::chrono::milliseconds dead_cleanup{120000};
   // After a dead peer is removed, its id is tombstoned for this long so that
   // gossip still in flight naming it cannot resurrect it. Must comfortably
   // outlast the time a death takes to reach every node; generous by default.
-  std::chrono::milliseconds tombstone_ttl{120000};
+  std::chrono::milliseconds tombstone_ttl{600000};
   // Number of relays asked to probe a target indirectly.
   std::size_t indirect_probes{3};
+  // Membership anti-entropy (used by the network layer, not this detector):
+  // every this long a node sends its whole propagated table to one random
+  // backbone neighbor. Changes travel at once as rumors; this only heals a
+  // record some node missed.
+  std::chrono::milliseconds full_sync_interval{30000};
 };
 
 // SWIM/Lifeguard failure detector. Transport-agnostic: it reads and mutates a
@@ -40,9 +46,9 @@ struct SwimConfig {
 // messages. The clock is injected (every call takes `now`) so the whole state
 // machine is deterministic under test.
 //
-// Suspicion and death are disseminated by the caller's existing anti-entropy
-// gossip of the Membership table, not by this detector: it only writes the
-// suspect/dead/alive transitions into the table. A node refutes a suspicion of
+// The detector writes the suspect/dead/alive transitions into the table and
+// reports each record it changed through the update hook (set_on_update); the
+// caller disseminates them (as rumors, at once). A node refutes a suspicion of
 // itself by incrementing its own incarnation (which supersedes the suspicion
 // everywhere once gossiped).
 class FailureDetector {
@@ -78,6 +84,14 @@ class FailureDetector {
   using SelfSealer = std::function<PeerInfo(const PeerInfo&)>;
   void set_self_sealer(SelfSealer sealer) { self_sealer_ = std::move(sealer); }
 
+  // Install a hook called with every record the detector itself changed in the
+  // table: a peer it marked suspect or dead, or our own record re-asserted alive
+  // at a higher incarnation. The caller gossips them at once; without it a
+  // suspicion would wait for the next anti-entropy round, which may come after
+  // the suspicion timeout and so declare a live peer dead.
+  using UpdateFn = std::function<void(const PeerInfo&)>;
+  void set_on_update(UpdateFn fn) { on_update_ = std::move(fn); }
+
  private:
   void refute_if_accused();
   void scan_membership(Clock::time_point now);
@@ -96,6 +110,8 @@ class FailureDetector {
   SwimConfig cfg_;
   SendFn send_;
   SelfSealer self_sealer_;  // re-signs our record on refutation; may be empty
+  UpdateFn on_update_;      // reports records the detector changed; may be empty
+  void applied(const PeerInfo& p);  // apply p to the table, report it if stored
 
   std::uint64_t next_seq_ = 1;
 

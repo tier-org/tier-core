@@ -276,6 +276,40 @@ int main() {
     check(h.m.apply(alive_peer(z, 1)), "ttl: id learnable again after the lift");
   }
 
+  // 10. The update hook reports every record the detector changes, so the caller
+  //     can gossip it at once: the suspect mark, the dead mark, and our own
+  //     refutation of a suspicion of us. Nothing is reported when nothing
+  //     changed.
+  {
+    Harness h;
+    std::vector<PeerInfo> updates;
+    h.fd.set_on_update([&updates](const PeerInfo& p) { updates.push_back(p); });
+    const PeerId p = mk(0x02);
+    h.m.apply(alive_peer(p, 4));
+
+    h.fd.tick(h.at(0), {p});  // ping p; it never answers
+    check(updates.empty(), "update hook: nothing changed, nothing reported");
+    h.fd.tick(h.at(110), {p});  // past probe_period: suspect
+    check(updates.size() == 1 && updates[0].id == p &&
+              updates[0].liveness == Liveness::suspect && updates[0].incarnation == 4,
+          "update hook: the suspect mark is reported");
+    h.fd.tick(h.at(120), {p});
+    check(updates.size() == 1, "update hook: a standing suspicion is not re-reported");
+    h.fd.tick(h.at(400), {p});  // past suspicion_timeout (200ms): dead
+    check(updates.size() == 2 && updates[1].id == p &&
+              updates[1].liveness == Liveness::dead,
+          "update hook: the dead mark is reported");
+
+    updates.clear();
+    PeerInfo accused = alive_peer(h.self, 7);
+    accused.liveness = Liveness::suspect;
+    h.m.apply(accused);  // gossip says we are suspect
+    h.fd.tick(h.at(450), {});
+    check(updates.size() == 1 && updates[0].id == h.self &&
+              updates[0].liveness == Liveness::alive && updates[0].incarnation == 8,
+          "update hook: our refutation is reported");
+  }
+
   if (g_failures == 0) {
     std::puts("ok");
     return 0;

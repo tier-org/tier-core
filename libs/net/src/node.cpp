@@ -146,17 +146,19 @@ constexpr std::size_t kClientFanout = 3;
 // being gossiped network-wide (docs/network.md, A6). The scoping filter would
 // otherwise stop forwarding the record the moment it becomes a client, so the
 // revocation would reach only the owner's immediate neighbor. Holding it in
-// anti-entropy for a window comfortably larger than convergence (full sync runs
-// every second) lets the demotion reach every node and heals a dropped rumor.
-// Assumes a node is not partitioned away for longer than this window across a
-// role downgrade; a longer outage falls back to the record going client-local.
-constexpr auto kDemotionGossipWindow = std::chrono::seconds(30);
+// anti-entropy for a window comfortably larger than convergence (several
+// rounds of the full sync, SwimConfig::full_sync_interval, 30 s by default) lets
+// the demotion reach every node and heals a dropped rumor. Assumes a node is
+// not partitioned away for longer than this window across a role downgrade; a
+// longer outage falls back to the record going client-local.
+constexpr auto kDemotionGossipWindow = std::chrono::minutes(5);
 // Bound of the verified-signature cache (Node::verify_cached). A record version
 // is ~200 bytes of signed content; a few thousand covers several versions of
 // every peer a node holds, for 32 bytes each.
 constexpr std::size_t kVerifiedCacheSize = 8192;
 // Minimum spacing of pushbacks of our newer copy of a record per id
-// (Node::pushback_due). Anti-entropy resends it every second anyway.
+// (Node::pushback_due). The first pushback always goes out; a sender that
+// missed it gets the record again from the periodic full sync.
 constexpr auto kPushbackInterval = std::chrono::seconds(1);
 
 // Split a dialable "ip:port" (IPv6 bracketed as "[::1]:443") into host and
@@ -250,6 +252,17 @@ Node::Node(tier::crypto::NodeIdentity identity, tier::core::RoleSet roles,
     seal_self(sealed);
     return sealed;
   });
+  // A suspect or dead mark the detector writes (or its refutation of a
+  // suspicion of us) goes out as a rumor at once, like a change learned from
+  // gossip: the accused peer must hear it within the suspicion timeout to
+  // refute it, far sooner than the next full sync.
+  fd_.set_on_update([this](const tier::core::PeerInfo& p) {
+    queue_rumor(p);
+    if (on_change_) {
+      on_change_(p);
+    }
+  });
+  full_sync_interval_ = swim.full_sync_interval;
 
   endpoint_.on_handshake([this](ConnId conn, bool, const PeerId&) {
     push_membership(conn);
@@ -503,7 +516,8 @@ void Node::poll(int timeout_ms) {
 
   // Dissemination (docs/network.md, Phase 3b). Timely propagation is driven by
   // rumor-push: records changed during this poll (new peers, incarnation bumps,
-  // liveness and address changes the detector or merge produced) are flushed now
+  // liveness and address changes the detector (set_on_update) or merge
+  // produced) are flushed now
   // as one small message to every neighbor. Each node forwards a given version
   // once (apply() reports only genuinely newer records), so a change floods the
   // backbone in O(log N) rounds without resending the whole table every tick.
@@ -519,15 +533,31 @@ void Node::poll(int timeout_ms) {
   }
 
   // Periodic full anti-entropy: the infrequent backstop that heals anything a
-  // rumor missed (a dropped frame, a peer that joined mid-flood). Only the
-  // propagated (backbone + self) records are sent; edge-client records stay
-  // local to the backbone they attach to. A snapshot too large for one frame is
-  // split into several self-contained messages.
-  constexpr auto kFullSyncInterval = std::chrono::seconds(1);
-  if (now - last_full_sync_ >= kFullSyncInterval) {
-    for (const auto& msg :
-         tier::core::encode_membership_messages(gossip_records())) {
-      endpoint_.broadcast(msg);
+  // rumor missed (a peer that was unreachable during the flood). Every
+  // full_sync_interval_ the propagated (backbone + self) records go to ONE
+  // random backbone neighbor, not to every connection: each node still gets a
+  // full table about once an interval from its neighbors, at a cost that does
+  // not grow with the number of connections. Edge clients are not sent it: a
+  // client gets the table on connect (push_membership) and changes as rumors,
+  // and a lost connection is re-established with a fresh push. Edge-client
+  // records stay local to the backbone they attach to. A snapshot too large for
+  // one frame is split into several self-contained messages.
+  if (now - last_full_sync_ >= full_sync_interval_) {
+    std::vector<ConnId> backbone;
+    for (const auto& [conn, key] : endpoint_.connections()) {
+      const auto peer = membership_.find(tier::crypto::sha256(key));
+      if (peer && peer->id != self_id_ &&
+          tier::core::is_infrastructure(peer->roles)) {
+        backbone.push_back(conn);
+      }
+    }
+    if (!backbone.empty()) {
+      std::uniform_int_distribution<std::size_t> pick(0, backbone.size() - 1);
+      const ConnId to = backbone[pick(rng_)];
+      for (const auto& msg :
+           tier::core::encode_membership_messages(gossip_records())) {
+        endpoint_.send(to, msg);
+      }
     }
     last_full_sync_ = now;
   }

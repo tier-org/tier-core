@@ -608,6 +608,8 @@ class Node {
   // driven by rumor-push on change; this full resync is the infrequent safety
   // net that heals anything a rumor missed.
   std::chrono::steady_clock::time_point last_full_sync_{};
+  // How often that full resync runs (SwimConfig::full_sync_interval).
+  std::chrono::milliseconds full_sync_interval_{30000};
   // Counted in verify_owner (const), hence mutable.
   mutable std::uint64_t signature_checks_ = 0;
   // Digests of signed record contents already verified (see verify_cached),

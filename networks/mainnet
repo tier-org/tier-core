@@ -19,4 +19,4 @@ version_range =
 # the backbone and publish its status. A node outside this list never runs the
 # witness, and every node ignores the witness bit in an unlisted node's record.
 # Empty means no witness on this network. Changing it needs a new release.
-witnesses = e2154277bd8c48d9be35698bb3685a38c8c0fb57669eb9f0fb12f15d859068e8,8bfa6d5eee45d45fb38405efcff88ab9703b6b1618ad34d455e74a4fba68d477,eed357cc7b045653225040a4be8027fccd4db52aa0559e070143602577e802e7
+witnesses = e2154277bd8c48d9be35698bb3685a38c8c0fb57669eb9f0fb12f15d859068e8,8bfa6d5eee45d45fb38405efcff88ab9703b6b1618ad34d455e74a4fba68d477,eed357cc7b045653225040a4be8027fccd4db52aa0559e070143602577e802e7,c004ac2dd72462ae366b8ff112c57520d8e13ab060d2d2c4659a119126ee930c
