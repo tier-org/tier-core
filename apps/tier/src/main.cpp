@@ -2508,8 +2508,9 @@ int cmd_multisig_show(const Keyring& ring, const std::vector<std::string>& args)
   if (!net) {
     return 1;
   }
+  const tier::crypto::Digest256 network_id = *net;
   for (const auto& it : items) {
-    print_proposal_line(*net, *store, mda, it, &*cfg);
+    print_proposal_line(network_id, *store, mda, it, &*cfg);
   }
   return 0;
 }
