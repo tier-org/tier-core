@@ -129,6 +129,22 @@ std::optional<Store> Store::open(const std::string& path) {
                "ALTER TABLE contacts ADD COLUMN verified INTEGER NOT NULL "
                "DEFAULT 0",
                nullptr, nullptr, nullptr);
+  // One row per (account, peer, direction, msg_id): a message delivered again
+  // (a replayed or re-sent copy) is not stored twice. A store from an older
+  // build may already hold duplicates; they are removed, keeping the first row,
+  // before the unique index is built. A no-op once the index exists.
+  if (sqlite3_exec(db,
+                   "BEGIN;"
+                   "DELETE FROM messages WHERE id NOT IN ("
+                   "  SELECT MIN(id) FROM messages"
+                   "  GROUP BY account, peer, direction, msg_id);"
+                   "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_once"
+                   "  ON messages(account, peer, direction, msg_id);"
+                   "COMMIT;",
+                   nullptr, nullptr, nullptr) != SQLITE_OK) {
+    sqlite3_close(db);
+    return std::nullopt;
+  }
   return Store(db);
 }
 
@@ -322,7 +338,7 @@ std::int64_t Store::add_message(const ChatMessage& m) {
   sqlite3_stmt* st = nullptr;
   if (sqlite3_prepare_v2(
           db_,
-          "INSERT INTO messages(account, peer, direction, msg_id, suite, body, "
+          "INSERT OR IGNORE INTO messages(account, peer, direction, msg_id, suite, body, "
           "ts, delivered) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
           -1, &st, nullptr) != SQLITE_OK) {
     return 0;
@@ -338,8 +354,8 @@ std::int64_t Store::add_message(const ChatMessage& m) {
   sqlite3_bind_int(st, 8, m.delivered ? 1 : 0);
   const int rc = sqlite3_step(st);
   sqlite3_finalize(st);
-  if (rc != SQLITE_DONE) {
-    return 0;
+  if (rc != SQLITE_DONE || sqlite3_changes(db_) == 0) {
+    return 0;  // failed, or this message is already stored
   }
   return sqlite3_last_insert_rowid(db_);
 }

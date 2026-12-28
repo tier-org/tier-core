@@ -97,7 +97,9 @@ class Store {
   [[nodiscard]] bool verify_password(const std::string& plaintext) const;
 
   // --- messages ----------------------------------------------------------
-  // Append a message; returns its row id.
+  // Append a message; returns its row id, or 0 if it was not stored: a failure,
+  // or a message with the same (account, peer, direction, msg_id) is already
+  // there (a replayed or re-sent copy is stored once).
   std::int64_t add_message(const ChatMessage& m);
   // Mark the outgoing message with this (account, msg_id) delivered. Returns the
   // number of rows updated (0 if none matched).
