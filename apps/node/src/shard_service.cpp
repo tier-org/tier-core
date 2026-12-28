@@ -35,7 +35,8 @@ ShardService::ShardService(const tier::codec::CommitteeVersion& committee,
                            const tier::crypto::NodeIdentity& identity,
                            std::uint16_t self_index, std::vector<Byte> config,
                            std::optional<tier::consensus::ShardLog> log, SendFn send)
-    : identity_(identity),
+    : module_(committee.network_id),
+      identity_(identity),
       committee_(committee),
       self_index_(self_index),
       config_(std::move(config)),
@@ -104,7 +105,7 @@ std::unique_ptr<ShardService> ShardService::create(
     return fail(std::string("shard: ") + e.what());
   }
   svc->authority_ = std::make_unique<tier::modules::system::SystemAuthority>(
-      [raw]() -> const tier::state::StateView& { return raw->shard_->state(); },
+      committee.network_id, [raw]() -> const tier::state::StateView& { return raw->shard_->state(); },
       std::move(locks));
   return svc;
 }

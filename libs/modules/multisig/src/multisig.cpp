@@ -34,8 +34,11 @@ Digest256 tagged(std::string_view domain, const Encoder& e) {
   return tier::codec::tagged_hash(domain, e.bytes());
 }
 
-bool verify(const Ed25519PublicKey& key, const Digest256& digest, const Signature& sig) {
-  return tier::crypto::ed25519_verify_strict(key, digest, sig);
+// Every user signature the module checks is over the network-bound digest.
+bool verify(const Digest256& network_id, const Ed25519PublicKey& key, const Digest256& digest,
+            const Signature& sig) {
+  return tier::crypto::ed25519_verify_strict(
+      key, tier::codec::network_bound(network_id, digest), sig);
 }
 
 // ---- Signer sets ----
@@ -194,7 +197,7 @@ bool op_register(Overlay& o, Decoder& d) {
   return true;
 }
 
-bool op_rotate(Overlay& o, Decoder& d) {
+bool op_rotate(const Digest256& net, Overlay& o, Decoder& d) {
   const Digest256 mda = d.fixed<kKeyLen>();
   const std::uint64_t epoch = d.u64();
   const SignerConfig next = get_signers(d);
@@ -202,7 +205,7 @@ bool op_rotate(Overlay& o, Decoder& d) {
   d.expect_end();
   auto r = get_record(o, mda);
   if (!r || r->epoch != epoch ||
-      !approved(r->signers, rotate_digest(mda, epoch, next), approvals)) {
+      !approved(net, r->signers, rotate_digest(mda, epoch, next), approvals)) {
     return false;
   }
   Record n;
@@ -214,7 +217,7 @@ bool op_rotate(Overlay& o, Decoder& d) {
   return true;
 }
 
-bool op_claim(Overlay& o, Decoder& d) {
+bool op_claim(const Digest256& net, Overlay& o, Decoder& d) {
   const Digest256 mda = d.fixed<kKeyLen>();
   const std::uint64_t epoch = d.u64();
   const std::uint64_t lease = d.u64();
@@ -224,7 +227,7 @@ bool op_claim(Overlay& o, Decoder& d) {
   auto r = get_record(o, mda);
   if (!r || r->epoch != epoch || r->lease != lease || r->executor ||
       member >= r->signers.members.size() ||
-      !verify(r->signers.members[member], claim_digest(mda, epoch, lease, member), sig)) {
+      !verify(net, r->signers.members[member], claim_digest(mda, epoch, lease, member), sig)) {
     return false;
   }
   r->executor = member;
@@ -233,7 +236,7 @@ bool op_claim(Overlay& o, Decoder& d) {
   return true;
 }
 
-bool op_release(Overlay& o, Decoder& d) {
+bool op_release(const Digest256& net, Overlay& o, Decoder& d) {
   const Digest256 mda = d.fixed<kKeyLen>();
   const std::uint64_t epoch = d.u64();
   const std::uint64_t lease = d.u64();
@@ -242,7 +245,7 @@ bool op_release(Overlay& o, Decoder& d) {
   auto r = get_record(o, mda);
   if (!r || r->epoch != epoch || r->lease != lease || !r->executor ||
       *r->executor >= r->signers.members.size() ||
-      !verify(r->signers.members[*r->executor], release_digest(mda, epoch, lease), sig)) {
+      !verify(net, r->signers.members[*r->executor], release_digest(mda, epoch, lease), sig)) {
     return false;
   }
   r->executor.reset();
@@ -251,7 +254,7 @@ bool op_release(Overlay& o, Decoder& d) {
   return true;
 }
 
-bool op_assign(Overlay& o, Decoder& d) {
+bool op_assign(const Digest256& net, Overlay& o, Decoder& d) {
   const Digest256 mda = d.fixed<kKeyLen>();
   const std::uint64_t epoch = d.u64();
   const std::uint64_t lease = d.u64();
@@ -261,7 +264,7 @@ bool op_assign(Overlay& o, Decoder& d) {
   auto r = get_record(o, mda);
   if (!r || r->epoch != epoch || r->lease != lease ||
       (executor && *executor >= r->signers.members.size()) ||
-      !approved(r->signers, assign_digest(mda, epoch, lease, executor), approvals)) {
+      !approved(net, r->signers, assign_digest(mda, epoch, lease, executor), approvals)) {
     return false;
   }
   r->executor = executor;
@@ -367,14 +370,17 @@ Bytes encode_registry_config(const std::vector<GenesisInstance>& genesis) {
   return e.take();
 }
 
-bool approved(const SignerConfig& c, const Digest256& digest,
+bool approved(const Digest256& network_id, const SignerConfig& c, const Digest256& digest,
               const std::vector<Approval>& approvals) {
+  // Each member index is checked at most once, pass or fail, so a request
+  // repeating a bad index costs one signature check, not one per repeat.
+  std::set<std::uint16_t> tried;
   std::set<std::uint16_t> ok;
   for (const auto& a : approvals) {
-    if (a.member >= c.members.size() || ok.count(a.member) != 0) {
+    if (a.member >= c.members.size() || !tried.insert(a.member).second) {
       continue;
     }
-    if (verify(c.members[a.member], digest, a.sig)) {
+    if (verify(network_id, c.members[a.member], digest, a.sig)) {
       ok.insert(a.member);
     }
   }
@@ -506,16 +512,16 @@ tier::state::ApplyResult RegistryModule::apply(const StateView& state,
         ok = op_register(o, d);
         break;
       case kOpRotate:
-        ok = op_rotate(o, d);
+        ok = op_rotate(network_id_, o, d);
         break;
       case kOpClaim:
-        ok = op_claim(o, d);
+        ok = op_claim(network_id_, o, d);
         break;
       case kOpRelease:
-        ok = op_release(o, d);
+        ok = op_release(network_id_, o, d);
         break;
       case kOpAssign:
-        ok = op_assign(o, d);
+        ok = op_assign(network_id_, o, d);
         break;
       default:
         break;
@@ -808,7 +814,8 @@ std::optional<SpendAuth> decode_spend_auth(ByteSpan b) {
   }
 }
 
-bool verify_spend(const StateView& registry, const LockLookup& locks, const Digest256& mda,
+bool verify_spend(const Digest256& network_id, const StateView& registry,
+                  const LockLookup& locks, const Digest256& mda,
                   const tier::codec::TransferBody& body, const Digest256& tx_hash,
                   ByteSpan auth) {
   const auto cfg = read_config(registry, mda);
@@ -817,7 +824,7 @@ bool verify_spend(const StateView& registry, const LockLookup& locks, const Dige
       *cfg->executor >= cfg->signers.members.size() || body.fee != 0) {
     return false;
   }
-  if (!verify(cfg->signers.members[*cfg->executor], executor_digest(tx_hash),
+  if (!verify(network_id, cfg->signers.members[*cfg->executor], executor_digest(tx_hash),
               a->executor_sig)) {
     return false;
   }
@@ -849,7 +856,8 @@ bool verify_spend(const StateView& registry, const LockLookup& locks, const Dige
     return false;
   }
   const Digest256 intent = intent_id(Intent{mda, a->slot, a->root, a->parts});
-  if (!approved(cfg->signers, approve_digest(mda, cfg->epoch, intent), a->approvals)) {
+  if (!approved(network_id, cfg->signers, approve_digest(mda, cfg->epoch, intent),
+                a->approvals)) {
     return false;
   }
   if (a->kind == kAuthAnchor) {
@@ -946,7 +954,7 @@ Bytes encode_proposal(const Proposal& p) {
   return e.take();
 }
 
-std::optional<Proposal> decode_proposal(ByteSpan b) {
+std::optional<Proposal> decode_proposal(const Digest256& network_id, ByteSpan b) {
   try {
     Decoder d(b);
     if (d.u8() != kTagProposal) {
@@ -997,7 +1005,7 @@ std::optional<Proposal> decode_proposal(ByteSpan b) {
     }
     p.sig = d.fixed<kSigLen>();
     d.expect_end();
-    if (!verify(p.creator, proposal_digest(p), p.sig)) {
+    if (!verify(network_id, p.creator, proposal_digest(p), p.sig)) {
       return std::nullopt;
     }
     return p;
@@ -1067,11 +1075,12 @@ std::optional<Vote> decode_vote(ByteSpan b) {
   }
 }
 
-bool vote_valid(const Vote& v, const SignerConfig& c) {
+bool vote_valid(const Digest256& network_id, const Vote& v, const SignerConfig& c) {
   if (v.member >= c.members.size()) {
     return false;
   }
-  return verify(c.members[v.member], v.approve ? v.subject : reject_digest(v.subject), v.sig);
+  return verify(network_id, c.members[v.member],
+                v.approve ? v.subject : reject_digest(v.subject), v.sig);
 }
 
 Digest256 withdraw_digest(const Digest256& subject) {
@@ -1089,7 +1098,7 @@ Bytes encode_withdraw(const Withdraw& w) {
   return e.take();
 }
 
-std::optional<Withdraw> decode_withdraw(ByteSpan b) {
+std::optional<Withdraw> decode_withdraw(const Digest256& network_id, ByteSpan b) {
   try {
     Decoder d(b);
     if (d.u8() != kTagWithdraw) {
@@ -1100,7 +1109,7 @@ std::optional<Withdraw> decode_withdraw(ByteSpan b) {
     w.creator = d.fixed<kKeyLen>();
     w.sig = d.fixed<kSigLen>();
     d.expect_end();
-    if (!verify(w.creator, withdraw_digest(w.subject), w.sig)) {
+    if (!verify(network_id, w.creator, withdraw_digest(w.subject), w.sig)) {
       return std::nullopt;
     }
     return w;

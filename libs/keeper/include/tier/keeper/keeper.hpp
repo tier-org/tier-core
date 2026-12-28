@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "tier/codec/certificate.hpp"
@@ -105,11 +106,16 @@ struct Access {
   Ed25519PublicKey key{};
   Signature sig{};
 };
-[[nodiscard]] Digest256 access_digest(const Access& a);
-[[nodiscard]] Access sign_access(Access a, const tier::crypto::NodeIdentity& id);
+// The digest covers the network name, so an access signed for one network is
+// refused on another. (The name, not the genesis network_id: a messenger
+// client signs access without holding a genesis.)
+[[nodiscard]] Digest256 access_digest(std::string_view network, const Access& a);
+[[nodiscard]] Access sign_access(std::string_view network, Access a,
+                                 const tier::crypto::NodeIdentity& id);
 [[nodiscard]] Bytes encode_access(const Access& a);
-// Decodes and checks the signature (not who may read: the keeper's job).
-[[nodiscard]] std::optional<Access> decode_access(ByteSpan b);
+// Decodes and checks the signature for `network` (not who may read: the
+// keeper's job).
+[[nodiscard]] std::optional<Access> decode_access(std::string_view network, ByteSpan b);
 
 // A page of a recipient's records from one keeper.
 struct Page {

@@ -17,6 +17,7 @@
 #include "tier/codec/committee.hpp"
 #include "tier/codec/transfer.hpp"
 #include "tier/crypto/hash.hpp"
+#include "tier/codec/hash.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/ledger/genesis.hpp"
 #include "tier/ledger/spend.hpp"
@@ -47,12 +48,19 @@ Digest256 filled(Byte b) {
   return h;
 }
 
-ms::Signature sign(const NodeIdentity& id, const Digest256& d) {
+// The network the tests run on: module signatures are bound to it.
+Digest256 net() { return filled(0x4E); }
+
+// A member's signature as the module checks it: over network_bound(net(), d).
+ms::Signature sign_on(const Digest256& network, const NodeIdentity& id, const Digest256& digest) {
+  const auto d = tier::codec::network_bound(network, digest);
   const auto s = id.signer().sign(ByteSpan(d.data(), d.size()));
   ms::Signature out{};
   std::copy_n(s.begin(), out.size(), out.begin());
   return out;
 }
+
+ms::Signature sign(const NodeIdentity& id, const Digest256& d) { return sign_on(net(), id, d); }
 
 Owner key_owner(Byte b) {
   const Digest256 k = filled(b);
@@ -84,7 +92,7 @@ struct Signers {
 void test_registry() {
   Signers g(3, 2);
   const Digest256 genesis_mda = filled(0x6D);
-  ms::RegistryModule module;
+  ms::RegistryModule module{net()};
   const auto config = ms::encode_registry_config({ms::GenesisInstance{genesis_mda, g.cfg}});
   tier::state::Instance inst(module, ByteSpan(config.data(), config.size()));
 
@@ -113,6 +121,20 @@ void test_registry() {
     return inst.submit(ByteSpan(req.data(), req.size())).ok;
   };
   check(!claim(1, 0, n.ids[2]), "claim signed by another member refused");
+  {
+    // The same member's claim signed for another network: a replay from there.
+    const auto other_net = ms::encode_claim(
+        mda, 0, 0, 1, sign_on(filled(0x11), n.ids[1], ms::claim_digest(mda, 0, 0, 1)));
+    check(!inst.submit(ByteSpan(other_net.data(), other_net.size())).ok,
+          "claim signed for another network refused");
+    const auto raw = ms::claim_digest(mda, 0, 0, 1);
+    const auto rs = n.ids[1].signer().sign(ByteSpan(raw.data(), raw.size()));
+    ms::Signature bare{};
+    std::copy_n(rs.begin(), bare.size(), bare.begin());
+    const auto unbound = ms::encode_claim(mda, 0, 0, 1, bare);
+    check(!inst.submit(ByteSpan(unbound.data(), unbound.size())).ok,
+          "claim signed over the bare (network-free) digest refused");
+  }
   check(claim(1, 0, n.ids[1]), "member 1 claims the executor");
   c = ms::read_config(inst.state(), mda);
   check(c && c->executor == std::optional<std::uint16_t>(1) && c->lease == 1,
@@ -242,7 +264,7 @@ struct Authority final : tier::ledger::ModuleAuthority {
   ms::LockLookup locks;
   [[nodiscard]] bool authorizes(const Digest256& module_id, const tier::codec::TransferBody& body,
                                 const Digest256& tx_hash, ByteSpan auth) const override {
-    return ms::verify_spend(*state, locks, module_id, body, tx_hash, auth);
+    return ms::verify_spend(net(), *state, locks, module_id, body, tx_hash, auth);
   }
 };
 
@@ -250,7 +272,7 @@ struct SpendWorld {
   Committee committee;
   Signers s{3, 2};
   Digest256 mda = filled(0x6D);
-  ms::RegistryModule module;
+  ms::RegistryModule module{net()};
   std::optional<tier::state::Instance> inst;
   std::vector<Output> genesis;
   std::optional<tier::ledger::VectorCommitteeSet> committees;
@@ -486,12 +508,12 @@ void test_coordination() {
   p.parts = intent.parts;
   p.sig = sign(s.ids[0], ms::proposal_digest(p));
   const auto enc = ms::encode_proposal(p);
-  const auto dec = ms::decode_proposal(ByteSpan(enc.data(), enc.size()));
+  const auto dec = ms::decode_proposal(net(), ByteSpan(enc.data(), enc.size()));
   check(dec && dec->memo == "salaries" && dec->parts == 2 && ms::payments_match(*dec, pays),
         "proposal round-trips and its payments match");
   auto forged = enc;
   forged[forged.size() - 70] ^= 1;
-  check(!ms::decode_proposal(ByteSpan(forged.data(), forged.size())), "tampered proposal refused");
+  check(!ms::decode_proposal(net(), ByteSpan(forged.data(), forged.size())), "tampered proposal refused");
   auto other = pays;
   other[3].output.amount = 6;
   check(!ms::payments_match(p, other), "other payments do not match the root");
@@ -507,16 +529,19 @@ void test_coordination() {
   const ms::Vote v{subject, 1, true, sign(s.ids[1], subject)};
   const auto venc = ms::encode_vote(v);
   const auto vdec = ms::decode_vote(ByteSpan(venc.data(), venc.size()));
-  check(vdec && ms::vote_valid(*vdec, s.cfg), "vote round-trips and verifies");
+  check(vdec && ms::vote_valid(net(), *vdec, s.cfg), "vote round-trips and verifies");
   const ms::Vote r{subject, 2, false, sign(s.ids[2], ms::reject_digest(subject))};
-  check(ms::vote_valid(r, s.cfg), "rejection verifies");
+  check(ms::vote_valid(net(), r, s.cfg), "rejection verifies");
   const ms::Vote wrong{subject, 2, true, sign(s.ids[1], subject)};
-  check(!ms::vote_valid(wrong, s.cfg), "vote signed by another member refused");
+  check(!ms::vote_valid(net(), wrong, s.cfg), "vote signed by another member refused");
+  check(!ms::vote_valid(filled(0x11), v, s.cfg), "vote checked for another network refused");
+  check(!ms::decode_proposal(filled(0x11), ByteSpan(enc.data(), enc.size())),
+        "proposal checked for another network refused");
 
   const ms::Withdraw x{subject, s.ids[0].public_key(),
                        sign(s.ids[0], ms::withdraw_digest(subject))};
   const auto xenc = ms::encode_withdraw(x);
-  check(ms::decode_withdraw(ByteSpan(xenc.data(), xenc.size())).has_value(),
+  check(ms::decode_withdraw(net(), ByteSpan(xenc.data(), xenc.size())).has_value(),
         "withdraw round-trips");
 
   ms::Proposal rot;
@@ -526,7 +551,7 @@ void test_coordination() {
   rot.next = s.cfg;
   rot.sig = sign(s.ids[1], ms::proposal_digest(rot));
   const auto renc = ms::encode_proposal(rot);
-  const auto rdec = ms::decode_proposal(ByteSpan(renc.data(), renc.size()));
+  const auto rdec = ms::decode_proposal(net(), ByteSpan(renc.data(), renc.size()));
   check(rdec && ms::proposal_subject(*rdec) == ms::rotate_digest(mda, 0, s.cfg),
         "rotation proposal: its subject is the registry's rotate digest");
 }

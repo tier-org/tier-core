@@ -249,8 +249,10 @@ struct OpView {
 [[nodiscard]] std::optional<OpView> decode_op_signed(ByteSpan signed_bytes);
 
 // Apply one registry request (an op above) to the state. Pure; a malformed
-// request or a rule violation is a reject (ok == false).
-[[nodiscard]] tier::state::ApplyResult apply(const tier::state::StateView& state,
+// request or a rule violation is a reject (ok == false). Every signature is
+// checked over tier::codec::network_bound(network_id, digest).
+[[nodiscard]] tier::state::ApplyResult apply(const Digest256& network_id,
+                                             const tier::state::StateView& state,
                                              ByteSpan request);
 
 // ---- Queries ------------------------------------------------------------
@@ -301,7 +303,8 @@ inline constexpr std::uint8_t kSpendSeize = 2;  // seize frozen coins of one ass
 //  - seize: no registry marker is spent, the asset is SEIZABLE and its
 //    freeze authority signed seize_digest(asset, tx_hash) (check_assets checks
 //    the coins).
-[[nodiscard]] bool verify_spend(const tier::state::StateView& s,
+[[nodiscard]] bool verify_spend(const Digest256& network_id,
+                                const tier::state::StateView& s,
                                 const tier::codec::TransferBody& body,
                                 const Digest256& tx_hash, ByteSpan auth);
 

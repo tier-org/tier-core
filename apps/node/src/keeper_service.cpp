@@ -131,7 +131,7 @@ void KeeperService::request(const gateway::KeeperRequest& req, Done done) {
     }
     recipient = r->recipient;
   } else {
-    const auto a = kp::decode_access(req.body);
+    const auto a = kp::decode_access(node_.network(), req.body);
     const std::uint8_t want = req.op == gateway::kKeeperGet ? kp::kAccessGet : kp::kAccessAck;
     if (!a || a->op != want) {
       refuse("malformed or unsigned keeper access");
@@ -391,7 +391,7 @@ std::vector<std::uint8_t> KeeperService::serve(kp::Kind kind, std::span<const By
       return kp::encode_result(why.empty(), why.empty() ? "stored" : why);
     }
     case kp::Kind::kGet: {
-      const auto a = kp::decode_access(body);
+      const auto a = kp::decode_access(node_.network(), body);
       if (!a || a->op != kp::kAccessGet || !may_access(*a)) {
         return page_body(false, text_bytes("access denied"));
       }
@@ -399,7 +399,7 @@ std::vector<std::uint8_t> KeeperService::serve(kp::Kind kind, std::span<const By
       return page_body(true, page);
     }
     case kp::Kind::kAck: {
-      const auto a = kp::decode_access(body);
+      const auto a = kp::decode_access(node_.network(), body);
       if (!a || a->op != kp::kAccessAck || !may_access(*a)) {
         return kp::encode_result(false, "access denied");
       }

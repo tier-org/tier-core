@@ -353,7 +353,7 @@ std::optional<std::vector<std::vector<std::uint8_t>>> Session::keeper_fetch(
       a.recipient = recipient;
       a.from = from;
       a.ts = static_cast<std::uint64_t>(std::time(nullptr));
-      a = tier::keeper::sign_access(a, self_);
+      a = tier::keeper::sign_access(network_, a, self_);
       const auto r = keeper_call(gateway::kKeeperGet, static_cast<std::uint8_t>(i),
                                  tier::keeper::encode_access(a), timeout_ms);
       if (!r) {
@@ -404,7 +404,7 @@ std::optional<Session::KeeperOutcome> Session::keeper_ack(
   a.recipient = recipient;
   a.ids = ids;
   a.ts = static_cast<std::uint64_t>(std::time(nullptr));
-  a = tier::keeper::sign_access(a, self_);
+  a = tier::keeper::sign_access(network_, a, self_);
   const auto r =
       keeper_call(gateway::kKeeperAck, 0, tier::keeper::encode_access(a), timeout_ms);
   if (!r) {

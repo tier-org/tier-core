@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "tier/codec/coin.hpp"
+#include "tier/codec/hash.hpp"
 #include "tier/codec/transfer.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/crypto/primitives.hpp"
@@ -28,8 +29,18 @@ const tier::crypto::NodeIdentity& member() {
   return id;
 }
 
+// The network the harness's module and signatures are bound to.
+const Digest256& net() {
+  static const Digest256 n = [] {
+    Digest256 x{};
+    x.fill(0x4E);
+    return x;
+  }();
+  return n;
+}
+
 const ms::RegistryModule& module() {
-  static const ms::RegistryModule m;
+  static const ms::RegistryModule m{net()};
   return m;
 }
 
@@ -42,7 +53,8 @@ const Digest256& mda() {
   return a;
 }
 
-ms::Signature sign(const Digest256& d) {
+ms::Signature sign(const Digest256& digest) {
+  const auto d = tier::codec::network_bound(net(), digest);
   const auto s = member().signer().sign(ByteSpan(d.data(), d.size()));
   ms::Signature out{};
   std::copy_n(s.begin(), out.size(), out.begin());
@@ -79,10 +91,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   (void)ms::decode_signers(in);
   (void)ms::decode_config_view(in);
   (void)ms::decode_spend_auth(in);
-  (void)ms::decode_proposal(in);
+  (void)ms::decode_proposal(net(), in);
   (void)ms::decode_chunk(in);
   (void)ms::decode_vote(in);
-  (void)ms::decode_withdraw(in);
+  (void)ms::decode_withdraw(net(), in);
 
   // A fuzzed request and query against a valid registry.
   (void)module().apply(valid_state(), in);
@@ -100,14 +112,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
       tier::codec::Output{tier::codec::Owner{tier::codec::kOwnerKindModule, mda()}, tier::codec::kByteAsset, 1});
   const Digest256 tx = tier::codec::transfer_tx_hash(body);
   const ms::LockLookup locks = [&](const Digest256&) -> std::optional<Digest256> { return tx; };
-  (void)ms::verify_spend(valid_state(), locks, mda(), body, tx, in);
+  (void)ms::verify_spend(net(), valid_state(), locks, mda(), body, tx, in);
   // The same with a valid executor signature over the fuzzed rest, so the
   // checks past the signature are reached.
   if (auto a = ms::decode_spend_auth(in)) {
     a->executor_sig = sign(ms::executor_digest(tx));
     a->epoch = 0;
     const Bytes enc = ms::encode_spend_auth(*a);
-    (void)ms::verify_spend(valid_state(), locks, mda(), body, tx,
+    (void)ms::verify_spend(net(), valid_state(), locks, mda(), body, tx,
                            ByteSpan(enc.data(), enc.size()));
   }
   if (size == 0) {
@@ -129,6 +141,6 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   const Bytes q = ms::query_config(mda());
   (void)ms::answer_query(st, ByteSpan(q.data(), q.size()));
   (void)ms::read_config(st, mda());
-  (void)ms::verify_spend(st, locks, mda(), body, tx, in);
+  (void)ms::verify_spend(net(), st, locks, mda(), body, tx, in);
   return 0;
 }

@@ -343,14 +343,15 @@ void put_proof(Encoder& e, const Authority& a, const AuthProof& p) {
 
 // Did `a` sign `digest`? A multisig: a threshold of its current members
 // approved approve_digest(mda, epoch, digest) under its current epoch.
-bool signed_by(const StateView& s, const Authority& a, const Digest256& digest,
-               const AuthProof& p) {
+bool signed_by(const Digest256& net, const StateView& s, const Authority& a,
+               const Digest256& digest, const AuthProof& p) {
   if (a.kind == kAuthorityKey) {
-    return tier::crypto::ed25519_verify_strict(a.id, digest, p.sig);
+    return tier::crypto::ed25519_verify_strict(
+        a.id, tier::codec::network_bound(net, digest), p.sig);
   }
   const auto cfg = ms::read_config(s, a.id);
   return cfg && p.epoch == cfg->epoch &&
-         ms::approved(cfg->signers, ms::approve_digest(a.id, cfg->epoch, digest),
+         ms::approved(net, cfg->signers, ms::approve_digest(a.id, cfg->epoch, digest),
                       p.approvals);
 }
 
@@ -366,12 +367,12 @@ ByteSpan signed_part(ByteSpan request, const Decoder& d) {
   return request.subspan(0, request.size() - d.remaining());
 }
 
-bool op_create(Overlay& o, Decoder& d, ByteSpan request) {
+bool op_create(const Digest256& net, Overlay& o, Decoder& d, ByteSpan request) {
   const CreateParams p = get_params(d);
   const Digest256 digest = create_digest(signed_part(request, d));
   const Signature sig = d.fixed<kSigLen>();
   d.expect_end();
-  if (!valid_params(p) || !tier::crypto::ed25519_verify_strict(p.creator, digest, sig) ||
+  if (!valid_params(p) || !tier::crypto::ed25519_verify_strict(p.creator, tier::codec::network_bound(net, digest), sig) ||
       !authority_exists(o, p.mint_authority) || !authority_exists(o, p.freeze_authority) ||
       !authority_exists(o, p.update_authority)) {
     return false;
@@ -412,7 +413,7 @@ std::optional<Asset> head(const StateView& s, Decoder& d) {
 
 // Read the proof for `a` and check it signs the request so far; the request
 // must end there.
-bool authorized(const StateView& s, Decoder& d, ByteSpan request,
+bool authorized(const Digest256& net, const StateView& s, Decoder& d, ByteSpan request,
                 const std::optional<Authority>& a) {
   if (!a) {
     return false;
@@ -420,7 +421,7 @@ bool authorized(const StateView& s, Decoder& d, ByteSpan request,
   const Digest256 digest = op_digest(signed_part(request, d));
   const AuthProof p = get_proof(d, *a);
   d.expect_end();
-  return signed_by(s, *a, digest, p);
+  return signed_by(net, s, *a, digest, p);
 }
 
 void bump(Overlay& o, Asset& inst) {
@@ -428,13 +429,13 @@ void bump(Overlay& o, Asset& inst) {
   put_record(o, inst);
 }
 
-bool op_update_meta(Overlay& o, Decoder& d, ByteSpan request) {
+bool op_update_meta(const Digest256& net, Overlay& o, Decoder& d, ByteSpan request) {
   auto inst = head(o, d);
   if (!inst) {
     return false;
   }
   Metadata meta = get_meta(d);
-  if (!authorized(o, d, request, inst->update_authority)) {
+  if (!authorized(net, o, d, request, inst->update_authority)) {
     return false;
   }
   inst->meta = std::move(meta);
@@ -442,13 +443,13 @@ bool op_update_meta(Overlay& o, Decoder& d, ByteSpan request) {
   return true;
 }
 
-bool op_mint(Overlay& o, Decoder& d, ByteSpan request) {
+bool op_mint(const Digest256& net, Overlay& o, Decoder& d, ByteSpan request) {
   auto inst = head(o, d);
   if (!inst) {
     return false;
   }
   const std::vector<Output> outs = get_mint_outputs(d, inst->asset_id);
-  if (!authorized(o, d, request, inst->mint_authority)) {
+  if (!authorized(net, o, d, request, inst->mint_authority)) {
     return false;
   }
   const auto sum = total(outs);
@@ -477,7 +478,7 @@ bool op_mint(Overlay& o, Decoder& d, ByteSpan request) {
   return true;
 }
 
-bool op_set_authority(Overlay& o, Decoder& d, ByteSpan request) {
+bool op_set_authority(const Digest256& net, Overlay& o, Decoder& d, ByteSpan request) {
   auto inst = head(o, d);
   if (!inst) {
     return false;
@@ -498,7 +499,7 @@ bool op_set_authority(Overlay& o, Decoder& d, ByteSpan request) {
     default:
       return false;
   }
-  if (!authorized(o, d, request, *field) || !authority_exists(o, next)) {
+  if (!authorized(net, o, d, request, *field) || !authority_exists(o, next)) {
     return false;
   }
   *field = next;
@@ -506,14 +507,14 @@ bool op_set_authority(Overlay& o, Decoder& d, ByteSpan request) {
   return true;
 }
 
-bool op_freeze(Overlay& o, Decoder& d, ByteSpan request, bool freeze) {
+bool op_freeze(const Digest256& net, Overlay& o, Decoder& d, ByteSpan request, bool freeze) {
   auto inst = head(o, d);
   if (!inst) {
     return false;
   }
   const Owner owner = tier::codec::decode_owner(d);
   if ((inst->caps & kCapFreezable) == 0 ||
-      !authorized(o, d, request, inst->freeze_authority)) {
+      !authorized(net, o, d, request, inst->freeze_authority)) {
     return false;
   }
   const Bytes k = frozen_key(inst->asset_id, owner);
@@ -531,13 +532,13 @@ bool op_freeze(Overlay& o, Decoder& d, ByteSpan request, bool freeze) {
   return true;
 }
 
-bool op_pause(Overlay& o, Decoder& d, ByteSpan request, bool pause) {
+bool op_pause(const Digest256& net, Overlay& o, Decoder& d, ByteSpan request, bool pause) {
   auto inst = head(o, d);
   if (!inst) {
     return false;
   }
   if ((inst->caps & kCapPausable) == 0 ||
-      !authorized(o, d, request, inst->freeze_authority) || inst->paused == pause) {
+      !authorized(net, o, d, request, inst->freeze_authority) || inst->paused == pause) {
     return false;
   }
   inst->paused = pause;
@@ -820,7 +821,8 @@ std::optional<OpView> decode_op_signed(ByteSpan signed_bytes) {
   }
 }
 
-tier::state::ApplyResult apply(const StateView& state, ByteSpan request) {
+tier::state::ApplyResult apply(const Digest256& network_id, const StateView& state,
+                               ByteSpan request) {
   tier::state::ApplyResult res;
   try {
     Overlay o(state);
@@ -828,28 +830,28 @@ tier::state::ApplyResult apply(const StateView& state, ByteSpan request) {
     bool ok = false;
     switch (d.u8()) {
       case kOpCreate:
-        ok = op_create(o, d, request);
+        ok = op_create(network_id, o, d, request);
         break;
       case kOpUpdateMeta:
-        ok = op_update_meta(o, d, request);
+        ok = op_update_meta(network_id, o, d, request);
         break;
       case kOpMint:
-        ok = op_mint(o, d, request);
+        ok = op_mint(network_id, o, d, request);
         break;
       case kOpSetAuthority:
-        ok = op_set_authority(o, d, request);
+        ok = op_set_authority(network_id, o, d, request);
         break;
       case kOpFreeze:
-        ok = op_freeze(o, d, request, true);
+        ok = op_freeze(network_id, o, d, request, true);
         break;
       case kOpThaw:
-        ok = op_freeze(o, d, request, false);
+        ok = op_freeze(network_id, o, d, request, false);
         break;
       case kOpPause:
-        ok = op_pause(o, d, request, true);
+        ok = op_pause(network_id, o, d, request, true);
         break;
       case kOpUnpause:
-        ok = op_pause(o, d, request, false);
+        ok = op_pause(network_id, o, d, request, false);
         break;
       default:
         break;
@@ -1030,8 +1032,9 @@ Bytes encode_seize_auth(const AssetId& asset_id, const Authority& authority,
   return e.take();
 }
 
-bool verify_spend(const StateView& s, const tier::codec::TransferBody& body,
-                  const Digest256& tx_hash, ByteSpan auth) {
+bool verify_spend(const Digest256& network_id, const StateView& s,
+                  const tier::codec::TransferBody& body, const Digest256& tx_hash,
+                  ByteSpan auth) {
   try {
     Decoder d(auth);
     const std::uint8_t kind = d.u8();
@@ -1076,7 +1079,8 @@ bool verify_spend(const StateView& s, const tier::codec::TransferBody& body,
       }
       const AuthProof p = get_proof(d, *inst->freeze_authority);
       d.expect_end();
-      return signed_by(s, *inst->freeze_authority, seize_digest(asset_id, tx_hash), p);
+      return signed_by(network_id, s, *inst->freeze_authority,
+                       seize_digest(asset_id, tx_hash), p);
     }
     return false;
   } catch (const CodecError&) {

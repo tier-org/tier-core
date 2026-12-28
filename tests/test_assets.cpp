@@ -19,6 +19,7 @@
 #include "tier/codec/coin.hpp"
 #include "tier/codec/transfer.hpp"
 #include "tier/crypto/hash.hpp"
+#include "tier/codec/hash.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/ledger/spend.hpp"
 #include "tier/modules/assets/assets.hpp"
@@ -68,12 +69,19 @@ const Digest256& net() {
   return n;
 }
 
-assets::Signature sign(const NodeIdentity& id, const Digest256& d) {
+assets::Signature sign_raw(const NodeIdentity& id, const Digest256& d) {
   const auto s = id.signer().sign(ByteSpan(d.data(), d.size()));
   assets::Signature out{};
   std::copy_n(s.begin(), out.size(), out.begin());
   return out;
 }
+
+// A module (asset / multisig) signature: over network_bound(network, d).
+assets::Signature sign_on(const Digest256& network, const NodeIdentity& id, const Digest256& d) {
+  return sign_raw(id, tier::codec::network_bound(network, d));
+}
+
+assets::Signature sign(const NodeIdentity& id, const Digest256& d) { return sign_on(net(), id, d); }
 
 assets::Authority key_of(const NodeIdentity& id) {
   return assets::Authority{assets::kAuthorityKey, id.public_key()};
@@ -124,7 +132,7 @@ struct World {
   NodeIdentity bob = NodeIdentity::generate();
   std::vector<NodeIdentity> members = make_members();
   Digest256 msig = filled(0x6D);
-  sys::SystemModule module;
+  sys::SystemModule module{net()};
   Bytes config;
   tier::state::Instance inst;
   sys::SystemAuthority authority;
@@ -150,7 +158,7 @@ struct World {
   World()
       : config(make_config(msig, members)),
         inst(module, span(config)),
-        authority([this]() -> const tier::state::StateView& { return inst.state(); },
+        authority(net(), [this]() -> const tier::state::StateView& { return inst.state(); },
                   [](const Digest256&) -> std::optional<Digest256> { return std::nullopt; }) {}
   World(const World&) = delete;
   World& operator=(const World&) = delete;
@@ -235,7 +243,7 @@ tier::ledger::Transfer genesis_spend(const NodeIdentity& from, std::uint16_t ind
   t.body.outputs = outs;
   t.witnesses = {tier::codec::Signature{}};
   if (!seize) {
-    t.witnesses[0] = sign(from, tier::codec::transfer_tx_hash(t.body));
+    t.witnesses[0] = sign_raw(from, tier::codec::transfer_tx_hash(t.body));  // coin witness
   }
   return t;
 }
@@ -311,6 +319,15 @@ void test_create() {
     auto q = w.params(3);
     const Bytes req = assets::encode_create(q, sign(w.alice, assets::create_digest(span(assets::create_signed(q)))));
     check(!w.submit(req), "create: bad creator signature refused");
+  }
+  // The creator's own signature, made for another network: a replay from there.
+  {
+    auto q = w.params(3);
+    const Digest256 d = assets::create_digest(span(assets::create_signed(q)));
+    check(!w.submit(assets::encode_create(q, sign_on(filled(0x11), w.creator, d))),
+          "create: signed for another network refused");
+    check(!w.submit(assets::encode_create(q, sign_raw(w.creator, d))),
+          "create: signed over the bare (network-free) digest refused");
   }
   // The rules.
   const auto refused = [&](const char* what, const std::function<void(assets::CreateParams&)>& f) {

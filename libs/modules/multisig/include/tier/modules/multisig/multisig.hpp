@@ -95,8 +95,9 @@ struct Approval {
   Signature sig{};
 };
 // True when `approvals` hold at least `c.threshold` valid signatures of
-// distinct members over `digest`.
-[[nodiscard]] bool approved(const SignerConfig& c, const Digest256& digest,
+// distinct members over network_bound(network_id, digest).
+[[nodiscard]] bool approved(const Digest256& network_id, const SignerConfig& c,
+                            const Digest256& digest,
                             const std::vector<Approval>& approvals);
 
 // ---- Registry requests (shard ops) ---------------------------------------
@@ -137,12 +138,17 @@ inline constexpr std::uint8_t kOpAssign = 5;    // t approvals set (or clear) th
                                    const Signature& sig);
 
 // The registry module (shard state: one record per multisig).
+// Every signature it checks is over network_bound(network_id, digest).
 class RegistryModule final : public tier::state::Module {
  public:
+  explicit RegistryModule(const Digest256& network_id) : network_id_(network_id) {}
   [[nodiscard]] std::uint16_t type_tag() const noexcept override { return kRegistryType; }
   [[nodiscard]] tier::state::WriteSet init(ByteSpan config) const override;
   [[nodiscard]] tier::state::ApplyResult apply(const tier::state::StateView& state,
                                                ByteSpan request) const override;
+
+ private:
+  Digest256 network_id_;
 };
 
 // Queries answered from the registry (gateway ModuleQuery): [kind:1][args].
@@ -235,7 +241,8 @@ using LockLookup = std::function<std::optional<Digest256>(const Digest256& coin_
 //    also carries its anchor body, whose memo names the intent, which spent the
 //    slot marker, and to which the validator's lock table binds that marker;
 //  - consolidate: no markers, every output to the multisig.
-[[nodiscard]] bool verify_spend(const tier::state::StateView& registry,
+[[nodiscard]] bool verify_spend(const Digest256& network_id,
+                                const tier::state::StateView& registry,
                                 const LockLookup& locks, const Digest256& mda,
                                 const tier::codec::TransferBody& body,
                                 const Digest256& tx_hash, ByteSpan auth);
@@ -299,7 +306,9 @@ struct Proposal {
 // too).
 [[nodiscard]] Digest256 proposal_digest(const Proposal& p);
 [[nodiscard]] Bytes encode_proposal(const Proposal& p);  // starts with kTagProposal
-[[nodiscard]] std::optional<Proposal> decode_proposal(ByteSpan b);
+// Checks the creator's signature over network_bound(network_id, proposal_digest).
+[[nodiscard]] std::optional<Proposal> decode_proposal(const Digest256& network_id,
+                                                      ByteSpan b);
 
 struct Chunk {
   Digest256 subject{};
@@ -317,7 +326,9 @@ struct Vote {
 };
 [[nodiscard]] Bytes encode_vote(const Vote& v);  // starts with kTagVote
 [[nodiscard]] std::optional<Vote> decode_vote(ByteSpan b);
-[[nodiscard]] bool vote_valid(const Vote& v, const SignerConfig& c);
+// The member's signature, network-bound like every other.
+[[nodiscard]] bool vote_valid(const Digest256& network_id, const Vote& v,
+                              const SignerConfig& c);
 
 struct Withdraw {
   Digest256 subject{};
@@ -326,7 +337,8 @@ struct Withdraw {
 };
 [[nodiscard]] Digest256 withdraw_digest(const Digest256& subject);
 [[nodiscard]] Bytes encode_withdraw(const Withdraw& w);  // starts with kTagWithdraw
-[[nodiscard]] std::optional<Withdraw> decode_withdraw(ByteSpan b);
+[[nodiscard]] std::optional<Withdraw> decode_withdraw(const Digest256& network_id,
+                                                      ByteSpan b);
 
 // The payments of a pay proposal give its root and part count, and every hint
 // matches its owner.

@@ -17,7 +17,7 @@ tier::state::WriteSet SystemModule::init(ByteSpan config) const {
 tier::state::ApplyResult SystemModule::apply(const tier::state::StateView& state,
                                              ByteSpan request) const {
   if (!request.empty() && assets::is_asset_op(request[0])) {
-    return assets::apply(state, request);
+    return assets::apply(network_id_, state, request);
   }
   return multisig_.apply(state, request);
 }
@@ -33,9 +33,9 @@ bool SystemAuthority::authorizes(const Digest256& module_id,
                                  const tier::codec::TransferBody& body,
                                  const Digest256& tx_hash, ByteSpan auth) const {
   if (module_id == assets::assets_id()) {
-    return assets::verify_spend(state_(), body, tx_hash, auth);
+    return assets::verify_spend(network_id_, state_(), body, tx_hash, auth);
   }
-  return ms::verify_spend(state_(), locks_, module_id, body, tx_hash, auth);
+  return ms::verify_spend(network_id_, state_(), locks_, module_id, body, tx_hash, auth);
 }
 
 std::optional<tier::ledger::IssuedValue> SystemAuthority::issued(

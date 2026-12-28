@@ -29,8 +29,12 @@ using tier::codec::ByteSpan;
 using tier::crypto::Digest256;
 using Bytes = std::vector<Byte>;
 
+// Signatures in both registries are checked bound to `network_id`
+// (tier::codec::network_bound).
 class SystemModule final : public tier::state::Module {
  public:
+  explicit SystemModule(const Digest256& network_id)
+      : network_id_(network_id), multisig_(network_id) {}
   [[nodiscard]] std::uint16_t type_tag() const noexcept override {
     return tier::modules::multisig::kRegistryType;
   }
@@ -40,6 +44,7 @@ class SystemModule final : public tier::state::Module {
                                                ByteSpan request) const override;
 
  private:
+  Digest256 network_id_;
   tier::modules::multisig::RegistryModule multisig_;
 };
 
@@ -54,8 +59,9 @@ class SystemModule final : public tier::state::Module {
 class SystemAuthority final : public tier::ledger::ModuleAuthority {
  public:
   using StateFn = std::function<const tier::state::StateView&()>;
-  SystemAuthority(StateFn state, tier::modules::multisig::LockLookup locks)
-      : state_(std::move(state)), locks_(std::move(locks)) {}
+  SystemAuthority(const Digest256& network_id, StateFn state,
+                  tier::modules::multisig::LockLookup locks)
+      : network_id_(network_id), state_(std::move(state)), locks_(std::move(locks)) {}
 
   [[nodiscard]] bool authorizes(const Digest256& module_id,
                                 const tier::codec::TransferBody& body,
@@ -68,6 +74,7 @@ class SystemAuthority final : public tier::ledger::ModuleAuthority {
       const std::vector<tier::ledger::SpentInput>& inputs) const override;
 
  private:
+  Digest256 network_id_;
   StateFn state_;
   tier::modules::multisig::LockLookup locks_;
 };

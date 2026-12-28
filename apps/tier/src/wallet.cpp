@@ -15,6 +15,7 @@
 #include "tier/codec/coin.hpp"
 #include "tier/codec/certificate.hpp"
 #include "tier/codec/committee.hpp"
+#include "tier/codec/hash.hpp"
 #include "tier/codec/decoder.hpp"
 #include "tier/codec/encoder.hpp"
 #include "tier/codec/transfer.hpp"
@@ -477,7 +478,11 @@ bool add_module_input(tier::ledger::Transfer& t, const tier::cli::WalletCoin& c,
   return true;
 }
 
-ms::Signature sign_digest(const tier::crypto::NodeIdentity& id, const tier::crypto::Digest256& d) {
+// Module signatures are over the network-bound digest (tier::codec::network_bound).
+ms::Signature sign_digest(const tier::crypto::NodeIdentity& id,
+                          const tier::crypto::Digest256& network_id,
+                          const tier::crypto::Digest256& digest) {
+  const auto d = tier::codec::network_bound(network_id, digest);
   const auto sig = id.signer().sign(tier::crypto::ByteSpan(d.data(), d.size()));
   ms::Signature out{};
   std::copy_n(sig.begin(), std::min(sig.size(), out.size()), out.begin());
@@ -500,7 +505,8 @@ std::optional<std::uint16_t> executor_check(const ms::ConfigView& cfg,
 // of its payouts the wallet knows: record the part as done ("D") and, for the
 // first part, keep the transfer as the payout's anchor ("A"). Returns whether
 // it was one.
-bool note_parts(tier::cli::WalletStore& store, const std::string& mda_hex,
+bool note_parts(const tier::crypto::Digest256& network_id, tier::cli::WalletStore& store,
+                const std::string& mda_hex,
                 const tier::ledger::TransferBody& body, const std::vector<std::uint8_t>& bare) {
   std::vector<tier::crypto::Digest256> markers;
   for (const auto& in : body.inputs) {
@@ -514,7 +520,7 @@ bool note_parts(tier::cli::WalletStore& store, const std::string& mda_hex,
   const auto tx = hex_of(tier::codec::transfer_tx_hash(body));
   const auto now = static_cast<std::int64_t>(std::time(nullptr));
   for (const auto& pi : store.ms_items(mda_hex, "P")) {
-    const auto decoded = ms::decode_proposal(pi.data);
+    const auto decoded = ms::decode_proposal(network_id, pi.data);
     if (!decoded || decoded->kind != ms::kKindPay) {
       continue;
     }
@@ -545,7 +551,8 @@ bool note_parts(tier::cli::WalletStore& store, const std::string& mda_hex,
 
 void note_executed_part(Wallet& w, const tier::crypto::Digest256& mda,
                         const tier::ledger::TransferBody& body, const tier::codec::Certificate& cert) {
-  (void)note_parts(w.store, hex_of(mda), body, encode_bare_commit(body, cert));
+  (void)note_parts(w.genesis.committee.network_id, w.store, hex_of(mda), body,
+                   encode_bare_commit(body, cert));
 }
 
 std::vector<tier::ledger::GenesisModule> genesis_multisigs(
@@ -711,7 +718,7 @@ MultisigIntake ingest_multisig_records(Wallet& w, const tier::crypto::Digest256&
           for (const auto& o : owned_outputs(body, self)) {
             held.insert(hex_of(o.coin_id));
           }
-          (void)note_parts(w.store, mda_hex, body, bare);
+          (void)note_parts(w.genesis.committee.network_id, w.store, mda_hex, body, bare);
         }
         break;
       }
@@ -871,7 +878,7 @@ std::optional<PlannedSpend> plan_multisig_part(const Wallet& w, const ms::Config
     ms::SpendAuth a;
     a.kind = index == 0 ? ms::kAuthAnchor : ms::kAuthPart;
     a.epoch = cfg.epoch;
-    a.executor_sig = sign_digest(executor, ms::executor_digest(tx));
+    a.executor_sig = sign_digest(executor, w.genesis.committee.network_id, ms::executor_digest(tx));
     a.slot = p.slot;
     a.root = p.root;
     a.parts = p.parts;
@@ -933,7 +940,7 @@ std::optional<PlannedSpend> plan_multisig_consolidation(const Wallet& w,
     ms::SpendAuth a;
     a.kind = ms::kAuthConsolidate;
     a.epoch = cfg.epoch;
-    a.executor_sig = sign_digest(executor, ms::executor_digest(tier::codec::transfer_tx_hash(t.body)));
+    a.executor_sig = sign_digest(executor, w.genesis.committee.network_id, ms::executor_digest(tier::codec::transfer_tx_hash(t.body)));
     t.module_auths.push_back(tier::ledger::ModuleAuth{cfg.mda, ms::encode_spend_auth(a)});
   } catch (const tier::codec::CodecError&) {
     err = "cannot build the transfer";
@@ -942,14 +949,15 @@ std::optional<PlannedSpend> plan_multisig_consolidation(const Wallet& w,
   return PlannedSpend{std::move(t), std::move(coins)};
 }
 
-std::vector<ms::Approval> approvals_of(const tier::cli::WalletStore& store,
+std::vector<ms::Approval> approvals_of(const tier::crypto::Digest256& network_id,
+                                       const tier::cli::WalletStore& store,
                                        const ms::ConfigView& cfg,
                                        const tier::crypto::Digest256& subject) {
   std::vector<ms::Approval> out;
   std::set<std::uint16_t> seen;
   for (const auto& it : store.ms_items("", "V", hex_of(subject))) {
     const auto v = ms::decode_vote(it.data);
-    if (v && v->approve && v->subject == subject && ms::vote_valid(*v, cfg.signers) &&
+    if (v && v->approve && v->subject == subject && ms::vote_valid(network_id, *v, cfg.signers) &&
         seen.insert(v->member).second) {
       out.push_back(ms::Approval{v->member, v->sig});
     }
@@ -972,7 +980,7 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
   };
   switch (parcel[0]) {
     case ms::kTagProposal: {
-      const auto p = ms::decode_proposal(parcel);
+      const auto p = ms::decode_proposal(w.genesis.committee.network_id, parcel);
       if (!p) {
         return false;
       }
@@ -1018,7 +1026,7 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
       break;
     }
     case ms::kTagWithdraw: {
-      const auto x = ms::decode_withdraw(parcel);
+      const auto x = ms::decode_withdraw(w.genesis.committee.network_id, parcel);
       if (!x) {
         return false;
       }
@@ -1035,7 +1043,7 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
         return false;
       }
       for (const auto& m : w.store.multisigs()) {
-        if (note_parts(w.store, m.mda, msg->transfer.body,
+        if (note_parts(w.genesis.committee.network_id, w.store, m.mda, msg->transfer.body,
                        encode_bare_commit(msg->transfer.body, msg->cert))) {
           set_what("a committed part of a payout of " + m.label);
           return true;
@@ -1049,14 +1057,15 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
   return w.store.put_ms_item(item);
 }
 
-std::optional<FullProposal> load_proposal(const tier::cli::WalletStore& store,
+std::optional<FullProposal> load_proposal(const tier::crypto::Digest256& network_id,
+                                          const tier::cli::WalletStore& store,
                                           const std::string& mda_hex,
                                           const std::string& subject_hex) {
   const auto items = store.ms_items(mda_hex, "P", subject_hex);
   if (items.empty()) {
     return std::nullopt;
   }
-  auto p = ms::decode_proposal(items.front().data);
+  auto p = ms::decode_proposal(network_id, items.front().data);
   if (!p) {
     return std::nullopt;
   }

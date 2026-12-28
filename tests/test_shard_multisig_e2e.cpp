@@ -24,6 +24,7 @@
 #include "tier/codec/vote.hpp"
 #include "tier/consensus/shard.hpp"
 #include "tier/crypto/hash.hpp"
+#include "tier/codec/hash.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/ledger/coin_store.hpp"
 #include "tier/ledger/genesis.hpp"
@@ -55,7 +56,11 @@ Digest256 filled(Byte b) {
   return h;
 }
 
-ms::Signature sign(const NodeIdentity& id, const Digest256& d) {
+// The test network (Committee::version.network_id): module signatures bind it.
+Digest256 net() { return filled(0xE2); }
+
+ms::Signature sign(const NodeIdentity& id, const Digest256& digest) {
+  const auto d = tier::codec::network_bound(net(), digest);
   const auto s = id.signer().sign(ByteSpan(d.data(), d.size()));
   ms::Signature out{};
   std::copy_n(s.begin(), out.size(), out.begin());
@@ -72,7 +77,7 @@ struct Committee {
     std::sort(ids.begin(), ids.end(), [](const NodeIdentity& a, const NodeIdentity& b) {
       return a.public_key() < b.public_key();
     });
-    version.network_id = filled(0xE2);
+    version.network_id = net();
     for (const auto& id : ids) {
       version.members.push_back({id.public_key(), 1});
     }
@@ -82,7 +87,7 @@ struct Committee {
 // The registry on four replicas over an in-memory bus.
 struct ShardNet {
   const Committee& committee;
-  ms::RegistryModule module;
+  ms::RegistryModule module{net()};
   std::vector<Byte> config;
   std::vector<std::unique_ptr<tier::consensus::Shard>> shards;
   struct Msg {
@@ -135,7 +140,7 @@ struct Validator final : tier::ledger::ModuleAuthority {
       }
       return st.tx_hash;
     };
-    return ms::verify_spend(shard->state(), locks, module_id, body, tx_hash, auth);
+    return ms::verify_spend(net(), shard->state(), locks, module_id, body, tx_hash, auth);
   }
 };
 

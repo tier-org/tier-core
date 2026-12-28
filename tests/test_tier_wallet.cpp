@@ -17,6 +17,7 @@
 #include "tier/codec/transfer.hpp"
 #include "tier/core/control.hpp"
 #include "tier/crypto/ed25519.hpp"
+#include "tier/codec/hash.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/ledger/genesis.hpp"
 #include "tier/ledger/payment_wire.hpp"
@@ -202,8 +203,11 @@ void run(const fs::path& dir) {
 // assembled; the executor's parts and consolidation pass the real ledger
 // validation against a registry; the payout's recipient takes in the bare
 // commit and spends the coin with it as the proof.
-tier::modules::multisig::Signature sign_ms(const NodeIdentity& id,
-                                           const tier::crypto::Digest256& d) {
+// A module signature: over network_bound(network, digest), as the wallet signs.
+tier::modules::multisig::Signature sign_ms(const tier::crypto::Digest256& network,
+                                           const NodeIdentity& id,
+                                           const tier::crypto::Digest256& digest) {
+  const auto d = tier::codec::network_bound(network, digest);
   const auto s = id.signer().sign(tier::crypto::ByteSpan(d.data(), d.size()));
   tier::modules::multisig::Signature out{};
   std::copy_n(s.begin(), out.size(), out.begin());
@@ -263,13 +267,13 @@ void run_multisig(const fs::path& dir) {
         "member index");
 
   // The registry (what the shard holds), member 0 the executor.
-  ms::RegistryModule registry_module;
+  ms::RegistryModule registry_module{c.version.network_id};
   const ms::SignerConfig signers{mod.threshold, mod.members};
   const auto rcfg = ms::encode_registry_config({ms::GenesisInstance{mod.mda, signers}});
   tier::state::Instance registry(registry_module,
                                  tier::crypto::ByteSpan(rcfg.data(), rcfg.size()));
   const auto claim =
-      ms::encode_claim(mod.mda, 0, 0, 0, sign_ms(m1, ms::claim_digest(mod.mda, 0, 0, 0)));
+      ms::encode_claim(mod.mda, 0, 0, 0, sign_ms(c.version.network_id, m1, ms::claim_digest(mod.mda, 0, 0, 0)));
   const auto frame = tier::client::shard_submit_frame(claim);
   check(frame.size() == claim.size() + 2 &&
             frame[0] == static_cast<tier::crypto::Byte>(tier::core::ControlType::shard_message) &&
@@ -285,15 +289,17 @@ void run_multisig(const fs::path& dir) {
   std::map<tier::crypto::Digest256, tier::crypto::Digest256> locks;
   struct Authority final : tier::ledger::ModuleAuthority {
     const tier::state::StateView* state = nullptr;
+    tier::crypto::Digest256 net{};
     ms::LockLookup lookup;
     [[nodiscard]] bool authorizes(const tier::crypto::Digest256& module_id,
                                   const tier::codec::TransferBody& body,
                                   const tier::crypto::Digest256& tx_hash,
                                   tier::crypto::ByteSpan auth) const override {
-      return ms::verify_spend(*state, lookup, module_id, body, tx_hash, auth);
+      return ms::verify_spend(net, *state, lookup, module_id, body, tx_hash, auth);
     }
   } authority;
   authority.state = &registry.state();
+  authority.net = c.version.network_id;
   authority.lookup = [&locks](const tier::crypto::Digest256& coin) {
     const auto it = locks.find(coin);
     return it == locks.end() ? std::nullopt : std::optional<tier::crypto::Digest256>(it->second);
@@ -361,18 +367,18 @@ void run_multisig(const fs::path& dir) {
                                       ms::split_parts(tier::client::outputs_of(pays), p.part_size));
   p.root = intent.root;
   p.parts = intent.parts;
-  p.sig = sign_ms(m2, ms::proposal_digest(p));
+  p.sig = sign_ms(c.version.network_id, m2, ms::proposal_digest(p));
   check(p.parts == 2, "16 payments make two parts");
   const auto subject = ms::proposal_subject(p);
   const std::string subject_hex = tier::client::to_hex(subject);
   const auto proposal = ms::encode_proposal(p);
   const auto chunk = ms::encode_chunk(ms::Chunk{subject, 0, pays});
-  const auto vote1 = ms::encode_vote(ms::Vote{subject, 0, true, sign_ms(m1, subject)});
-  const auto vote2 = ms::encode_vote(ms::Vote{subject, 1, true, sign_ms(m2, subject)});
+  const auto vote1 = ms::encode_vote(ms::Vote{subject, 0, true, sign_ms(c.version.network_id, m1, subject)});
+  const auto vote2 = ms::encode_vote(ms::Vote{subject, 1, true, sign_ms(c.version.network_id, m2, subject)});
   std::string what;
   check(tier::client::store_coordination(*w1, proposal, &what) && what.find("proposal") == 0,
         "proposal stored");
-  check(!tier::client::load_proposal(w1->store, mda_hex, subject_hex)->complete,
+  check(!tier::client::load_proposal(c.version.network_id, w1->store, mda_hex, subject_hex)->complete,
         "a proposal without its payments is incomplete");
   // The chunk and one vote arrive through the keepers (proposal records).
   intake = tier::client::ingest_multisig_records(
@@ -388,11 +394,11 @@ void run_multisig(const fs::path& dir) {
   auto tampered_vote = vote1;
   tampered_vote.back() ^= 1;
   (void)tier::client::store_coordination(*w1, tampered_vote);
-  const auto full = tier::client::load_proposal(w1->store, mda_hex, subject_hex);
+  const auto full = tier::client::load_proposal(c.version.network_id, w1->store, mda_hex, subject_hex);
   check(full && full->complete && full->payments.size() == 16 &&
             full->payments[0].output.amount == 1200,
         "the full proposal is assembled");
-  const auto approvals = tier::client::approvals_of(w1->store, *cfg, subject);
+  const auto approvals = tier::client::approvals_of(c.version.network_id, w1->store, *cfg, subject);
   check(approvals.size() == 2, "two valid approvals collected");
 
   // Not the executor: refused.
@@ -855,22 +861,22 @@ void run_assets(const fs::path& dir) {
   p.creator = alice.public_key();
   p.payload = op;
   p.inner = assets::op_digest(tier::crypto::ByteSpan(op.data(), op.size()));
-  p.sig = sign_ms(alice, ms::proposal_digest(p));
+  p.sig = sign_ms(c.version.network_id, alice, ms::proposal_digest(p));
   const auto good = ms::encode_proposal(p);
-  const auto decoded = ms::decode_proposal(tier::crypto::ByteSpan(good.data(), good.size()));
+  const auto decoded = ms::decode_proposal(c.version.network_id, tier::crypto::ByteSpan(good.data(), good.size()));
   check(decoded && decoded->payload == op && decoded->inner == p.inner &&
             ms::proposal_subject(*decoded) == ms::approve_digest(p.mda, 1, p.inner),
         "asset proposal: round trip, subject over inner");
   check(tier::client::store_coordination(*aw, good), "asset proposal: kept");
   ms::Proposal forged = p;
   forged.inner = assets::op_digest(tier::crypto::ByteSpan(sp.data(), sp.size()));
-  forged.sig = sign_ms(alice, ms::proposal_digest(forged));
+  forged.sig = sign_ms(c.version.network_id, alice, ms::proposal_digest(forged));
   check(!tier::client::store_coordination(*aw, ms::encode_proposal(forged)),
         "asset proposal: inner not the payload's refused");
   ms::Proposal swapped = p;
   swapped.payload = assets::pause_signed(assets::kOpUnpause, a7, 2);
   const auto swapped_bytes = ms::encode_proposal(swapped);  // the old signature
-  check(!ms::decode_proposal(tier::crypto::ByteSpan(swapped_bytes.data(), swapped_bytes.size())),
+  check(!ms::decode_proposal(c.version.network_id, tier::crypto::ByteSpan(swapped_bytes.data(), swapped_bytes.size())),
         "asset proposal: the creator signs the payload");
 }
 

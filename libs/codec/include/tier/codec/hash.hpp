@@ -14,4 +14,13 @@ namespace tier::codec {
 [[nodiscard]] tier::crypto::Digest256 tagged_hash(std::string_view domain,
                                                   ByteSpan encoding);
 
+// What a user key signs for a module or keeper object (a multisig, asset or
+// keeper digest): `digest` bound to one network,
+//   tagged_hash("tier-net-v1", network_id || digest),
+// so a signature made on one network never verifies on another. Object digests
+// themselves stay network-free; only the signature layer binds them.
+inline constexpr std::string_view kNetworkBindDomain = "tier-net-v1";
+[[nodiscard]] tier::crypto::Digest256 network_bound(
+    const tier::crypto::Digest256& network_id, const tier::crypto::Digest256& digest);
+
 }  // namespace tier::codec

@@ -34,6 +34,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                                                   /*now=*/1000, in));
   static_cast<void>(tier::msg::open_user_register(in));
   static_cast<void>(tier::msg::open_user_lookup(in));
-  static_cast<void>(tier::msg::open_user_result(fixed_id(0x22), in));
+  static_cast<void>(tier::msg::open_user_result(
+      "mainnet", tier::msg::user_id_of(user_pub()), /*now=*/1000, in));
   return 0;
 }

@@ -149,8 +149,9 @@ std::optional<std::uint16_t> decode_genesis_data(ByteSpan b) {
 
 // ---- Access ----
 
-Digest256 access_digest(const Access& a) {
+Digest256 access_digest(std::string_view network, const Access& a) {
   Encoder e;
+  e.bytes_u16(ByteSpan(reinterpret_cast<const Byte*>(network.data()), network.size()));
   e.u8(a.op);
   e.fixed(a.recipient);
   e.u64(a.from);
@@ -163,9 +164,10 @@ Digest256 access_digest(const Access& a) {
   return tier::codec::tagged_hash("tier-keeper-access-v1", e.bytes());
 }
 
-Access sign_access(Access a, const tier::crypto::NodeIdentity& id) {
+Access sign_access(std::string_view network, Access a,
+                   const tier::crypto::NodeIdentity& id) {
   a.key = id.public_key();
-  const auto d = access_digest(a);
+  const auto d = access_digest(network, a);
   const auto sig = id.signer().sign(ByteSpan(d.data(), d.size()));
   std::copy_n(sig.begin(), std::min(sig.size(), a.sig.size()), a.sig.begin());
   return a;
@@ -186,7 +188,7 @@ Bytes encode_access(const Access& a) {
   return e.take();
 }
 
-std::optional<Access> decode_access(ByteSpan b) {
+std::optional<Access> decode_access(std::string_view network, ByteSpan b) {
   try {
     Decoder d(b);
     Access a;
@@ -205,7 +207,7 @@ std::optional<Access> decode_access(ByteSpan b) {
     a.key = d.fixed<kKeyLen>();
     a.sig = d.fixed<kSigLen>();
     d.expect_end();
-    const auto digest = access_digest(a);
+    const auto digest = access_digest(network, a);
     if (!tier::crypto::ed25519_verify_strict(a.key, digest, a.sig)) {
       return std::nullopt;
     }

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "tier/codec/coin.hpp"
+#include "tier/codec/hash.hpp"
 #include "tier/codec/transfer.hpp"
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/identity.hpp"
@@ -35,12 +36,23 @@ const tier::crypto::NodeIdentity& authority() {
   return id;
 }
 
+// The network the harness's module and signatures are bound to.
+const Digest256& net() {
+  static const Digest256 n = [] {
+    Digest256 x{};
+    x.fill(0x4E);
+    return x;
+  }();
+  return n;
+}
+
 const tier::modules::system::SystemModule& module() {
-  static const tier::modules::system::SystemModule m;
+  static const tier::modules::system::SystemModule m{net()};
   return m;
 }
 
-assets::Signature sign(const Digest256& d) {
+assets::Signature sign(const Digest256& digest) {
+  const auto d = tier::codec::network_bound(net(), digest);
   const auto s = authority().signer().sign(ByteSpan(d.data(), d.size()));
   assets::Signature out{};
   std::copy_n(s.begin(), out.size(), out.begin());
@@ -140,7 +152,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   body.inputs.push_back(marker);
   body.outputs.push_back(Output{holder(), fuzz_asset(), 10});
   const Digest256 tx = tier::codec::transfer_tx_hash(body);
-  (void)assets::verify_spend(st, body, tx, in);
+  (void)assets::verify_spend(net(), st, body, tx, in);
   (void)assets::issued(st, assets::assets_id(), marker.marker);
   if (const auto t = tier::ledger::decode_transfer(in)) {
     std::vector<tier::ledger::SpentInput> inputs;
@@ -150,7 +162,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
       seized = !seized;
     }
     (void)assets::check_assets(st, *t, inputs);
-    (void)assets::verify_spend(st, t->body, tier::codec::transfer_tx_hash(t->body), in);
+    (void)assets::verify_spend(net(), st, t->body, tier::codec::transfer_tx_hash(t->body), in);
   }
 
   // A fuzzed record for the harness asset and a fuzzed mint record; then requests,
@@ -176,7 +188,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   (void)tier::modules::system::answer_query(bad, span(assets::query_asset(fuzz_asset())));
   (void)tier::modules::system::answer_query(bad, span(assets::query_mint(marker.marker)));
   (void)assets::issued(bad, assets::assets_id(), marker.marker);
-  (void)assets::verify_spend(bad, body, tx, span(assets::encode_mint_auth()));
+  (void)assets::verify_spend(net(), bad, body, tx, span(assets::encode_mint_auth()));
   tier::ledger::Transfer t;
   t.body = body;
   (void)assets::check_assets(bad, t, {tier::ledger::SpentInput{Output{holder(), fuzz_asset(), 10}, true}});

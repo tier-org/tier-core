@@ -226,7 +226,7 @@ void note_executed_part(Wallet& w, const tier::crypto::Digest256& mda,
 
 // Approvals of `subject` among the votes the wallet holds, valid under `cfg`.
 [[nodiscard]] std::vector<tier::modules::multisig::Approval> approvals_of(
-    const tier::cli::WalletStore& store, const tier::modules::multisig::ConfigView& cfg,
+    const tier::crypto::Digest256& network_id, const tier::cli::WalletStore& store, const tier::modules::multisig::ConfigView& cfg,
     const tier::crypto::Digest256& subject);
 
 // Store a coordination parcel (proposal, chunk, vote, withdrawal, or a
@@ -242,7 +242,8 @@ struct FullProposal {
   std::vector<tier::modules::multisig::Payment> payments;
   bool complete = false;  // all chunks present and matching
 };
-[[nodiscard]] std::optional<FullProposal> load_proposal(const tier::cli::WalletStore& store,
+[[nodiscard]] std::optional<FullProposal> load_proposal(const tier::crypto::Digest256& network_id,
+                                                        const tier::cli::WalletStore& store,
                                                         const std::string& mda_hex,
                                                         const std::string& subject_hex);
 

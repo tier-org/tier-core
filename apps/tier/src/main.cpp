@@ -1218,6 +1218,18 @@ std::optional<tier::cli::WalletStore> unbound_wallet_store() {
   return store;
 }
 
+// The network id every module signature binds (tier::codec::network_bound),
+// from the network's genesis; nullopt, with a message, when there is none.
+std::optional<tier::crypto::Digest256> genesis_network_id() {
+  std::string err;
+  const auto g = tier::client::load_genesis(tier::client::network_name(), err);
+  if (!g) {
+    std::fprintf(stderr, "tier: %s\n", err.c_str());
+    return std::nullopt;
+  }
+  return g->committee.network_id;
+}
+
 // ---- tier wallet multisig ----
 //
 // A multisig is named by a local label (created, added, or "foundation" - the
@@ -1492,7 +1504,11 @@ std::unique_ptr<Acting> act_as(const Keyring& ring, const std::string& signer,
 
 std::string mda_hex(const Acting& a) { return tier::client::to_hex(a.ref.mda); }
 
-ms::Signature sign_with(const tier::crypto::NodeIdentity& id, const tier::crypto::Digest256& d) {
+// Module signatures are over the network-bound digest (tier::codec::network_bound).
+ms::Signature sign_with(const tier::crypto::NodeIdentity& id,
+                        const tier::crypto::Digest256& network_id,
+                        const tier::crypto::Digest256& digest) {
+  const auto d = tier::codec::network_bound(network_id, digest);
   const auto sig = id.signer().sign(tier::crypto::ByteSpan(d.data(), d.size()));
   ms::Signature out{};
   std::copy_n(sig.begin(), std::min(sig.size(), out.size()), out.begin());
@@ -1588,10 +1604,10 @@ std::optional<std::string> find_proposal(const tier::cli::WalletStore& store,
   return hits.front();
 }
 
-bool withdrawn(const tier::cli::WalletStore& store, const ms::Proposal& p,
-               const std::string& subject) {
+bool withdrawn(const tier::crypto::Digest256& network_id, const tier::cli::WalletStore& store,
+               const ms::Proposal& p, const std::string& subject) {
   for (const auto& it : store.ms_items("", "W", subject)) {
-    const auto x = ms::decode_withdraw(it.data);
+    const auto x = ms::decode_withdraw(network_id, it.data);
     if (x && x->creator == p.creator) {
       return true;
     }
@@ -1610,14 +1626,15 @@ std::set<std::uint32_t> done_parts(const tier::cli::WalletStore& store, const st
 
 // Another payout of this multisig whose first part took `slot`, if the wallet
 // knows one (from its own execution or the keepers' part records).
-std::optional<std::string> slot_taken_by(const tier::cli::WalletStore& store,
+std::optional<std::string> slot_taken_by(const tier::crypto::Digest256& network_id,
+                                         const tier::cli::WalletStore& store,
                                          const std::string& mda, std::uint64_t slot,
                                          const std::string& except) {
   for (const auto& it : store.ms_items(mda, "P")) {
     if (it.subject == except) {
       continue;
     }
-    const auto q = ms::decode_proposal(it.data);
+    const auto q = ms::decode_proposal(network_id, it.data);
     if (q && q->kind == ms::kKindPay && q->slot == slot &&
         done_parts(store, mda, it.subject).count(0) != 0) {
       return it.subject;
@@ -1672,7 +1689,7 @@ int apply_config_proposal(Acting& a, const ms::Proposal& p, const std::string& s
     return 1;
   }
   const tier::crypto::Digest256 subject = *subject_opt;
-  const auto approvals = tier::client::approvals_of(a.wallet.store, a.cfg, subject);
+  const auto approvals = tier::client::approvals_of(a.wallet.genesis.committee.network_id, a.wallet.store, a.cfg, subject);
   if (approvals.size() < a.cfg.signers.threshold) {
     std::printf("  %zu of %u approvals; waiting for more\n", approvals.size(),
                 static_cast<unsigned>(a.cfg.signers.threshold));
@@ -2069,7 +2086,7 @@ int apply_asset_proposal(Acting& a, const ms::Proposal& p, const std::string& su
     std::fputs("tier: bad proposal id\n", stderr);
     return 1;
   }
-  const auto approvals = tier::client::approvals_of(a.wallet.store, a.cfg, *subject);
+  const auto approvals = tier::client::approvals_of(a.wallet.genesis.committee.network_id, a.wallet.store, a.cfg, *subject);
   if (approvals.size() < a.cfg.signers.threshold) {
     std::printf("  %zu of %u approvals; the other signers approve with\n"
                 "  tier wallet multisig approve <signer> %s %s\n",
@@ -2121,7 +2138,7 @@ int apply_nonpay_proposal(Acting& a, const ms::Proposal& p, const std::string& s
 
 // Pay out (the rest of) an approved payout. The executor only.
 int execute_payout(Acting& a, const std::string& subject_hex, bool keep) {
-  const auto full = tier::client::load_proposal(a.wallet.store, mda_hex(a), subject_hex);
+  const auto full = tier::client::load_proposal(a.wallet.genesis.committee.network_id, a.wallet.store, mda_hex(a), subject_hex);
   if (!full || !full->complete) {
     std::fputs("tier: this wallet does not hold all of the payout's payments yet "
                "(`sync`, or ask the proposer to send it again)\n",
@@ -2130,7 +2147,7 @@ int execute_payout(Acting& a, const std::string& subject_hex, bool keep) {
   }
   const ms::Proposal& p = full->proposal;
   const std::vector<ms::Payment>& payments = full->payments;
-  if (withdrawn(a.wallet.store, p, subject_hex)) {
+  if (withdrawn(a.wallet.genesis.committee.network_id, a.wallet.store, p, subject_hex)) {
     std::fputs("tier: the proposal was withdrawn\n", stderr);
     return 1;
   }
@@ -2144,7 +2161,7 @@ int execute_payout(Acting& a, const std::string& subject_hex, bool keep) {
     return 1;
   }
   const tier::crypto::Digest256 subject = *subject_opt;
-  const auto approvals = tier::client::approvals_of(a.wallet.store, a.cfg, subject);
+  const auto approvals = tier::client::approvals_of(a.wallet.genesis.committee.network_id, a.wallet.store, a.cfg, subject);
   if (approvals.size() < a.cfg.signers.threshold) {
     std::fprintf(stderr, "tier: %zu of %u approvals - not approved yet\n", approvals.size(),
                  static_cast<unsigned>(a.cfg.signers.threshold));
@@ -2163,7 +2180,7 @@ int execute_payout(Acting& a, const std::string& subject_hex, bool keep) {
   // rival proposal) has its first part executed in it, this one can never be
   // paid - and sending its first part would only lock coins in vain.
   if (done_parts(a.wallet.store, owner, subject_hex).count(0) == 0) {
-    if (const auto rival = slot_taken_by(a.wallet.store, owner, p.slot, subject_hex)) {
+    if (const auto rival = slot_taken_by(a.wallet.genesis.committee.network_id, a.wallet.store, owner, p.slot, subject_hex)) {
       std::fprintf(stderr, "tier: slot %llu is taken by payout %s; this one can no longer be paid\n",
                    static_cast<unsigned long long>(p.slot), rival->substr(0, 8).c_str());
       return 1;
@@ -2388,9 +2405,10 @@ int cmd_multisig_add(const std::vector<std::string>& args) {
   return 0;
 }
 
-void print_proposal_line(const tier::cli::WalletStore& store, const std::string& mda,
+void print_proposal_line(const tier::crypto::Digest256& network_id,
+                         const tier::cli::WalletStore& store, const std::string& mda,
                          const tier::cli::MultisigItem& it, const ms::ConfigView* cfg) {
-  const auto full = tier::client::load_proposal(store, mda, it.subject);
+  const auto full = tier::client::load_proposal(network_id, store, mda, it.subject);
   if (!full) {
     return;
   }
@@ -2399,7 +2417,7 @@ void print_proposal_line(const tier::cli::WalletStore& store, const std::string&
   std::set<std::uint16_t> no_by;
   for (const auto& v : store.ms_items("", "V", it.subject)) {
     const auto vote = ms::decode_vote(v.data);
-    if (vote && (cfg == nullptr || ms::vote_valid(*vote, cfg->signers))) {
+    if (vote && (cfg == nullptr || ms::vote_valid(network_id, *vote, cfg->signers))) {
       (vote->approve ? yes_by : no_by).insert(vote->member);
     }
   }
@@ -2436,7 +2454,7 @@ void print_proposal_line(const tier::cli::WalletStore& store, const std::string&
       std::printf(" [stale]");
     }
   }
-  if (withdrawn(store, p, it.subject)) {
+  if (withdrawn(network_id, store, p, it.subject)) {
     std::printf(" [withdrawn]");
   }
   if (!p.memo.empty()) {
@@ -2483,8 +2501,15 @@ int cmd_multisig_show(const Keyring& ring, const std::vector<std::string>& args)
     }
   }
   std::printf("  proposals known here: %zu\n", items.size());
+  if (items.empty()) {
+    return 0;
+  }
+  const auto net = genesis_network_id();
+  if (!net) {
+    return 1;
+  }
   for (const auto& it : items) {
-    print_proposal_line(*store, mda, it, &*cfg);
+    print_proposal_line(*net, *store, mda, it, &*cfg);
   }
   return 0;
 }
@@ -2508,7 +2533,11 @@ int cmd_multisig_proposal(const Keyring& ring, const std::vector<std::string>& a
     return 1;
   }
   const auto cfg = registry_config(nullptr, *ref_opt);
-  const auto full = tier::client::load_proposal(*store, mda, *subject);
+  const auto net = genesis_network_id();
+  if (!net) {
+    return 1;
+  }
+  const auto full = tier::client::load_proposal(*net, *store, mda, *subject);
   if (!full) {
     return 1;
   }
@@ -2541,7 +2570,7 @@ int cmd_multisig_proposal(const Keyring& ring, const std::vector<std::string>& a
     if (!vote) {
       continue;
     }
-    const bool ok = cfg && ms::vote_valid(*vote, cfg->signers);
+    const bool ok = cfg && ms::vote_valid(*net, *vote, cfg->signers);
     std::printf("  %s by signer %u%s\n", vote->approve ? "approve" : "reject",
                 static_cast<unsigned>(vote->member), ok ? "" : " (not valid now)");
   }
@@ -2618,7 +2647,7 @@ int put_proposal(Acting& a, ms::Proposal p, const std::vector<ms::Payment>& paym
     std::fputs("tier: memo too long\n", stderr);
     return 2;
   }
-  p.sig = sign_with(a.id, ms::proposal_digest(p));
+  p.sig = sign_with(a.id, a.wallet.genesis.committee.network_id, ms::proposal_digest(p));
   const auto subject = ms::proposal_subject(p);
   std::vector<std::vector<std::uint8_t>> parcels;
   parcels.push_back(ms::encode_proposal(p));
@@ -2635,7 +2664,7 @@ int put_proposal(Acting& a, ms::Proposal p, const std::vector<ms::Payment>& paym
   v.subject = subject;
   v.member = a.member;
   v.approve = true;
-  v.sig = sign_with(a.id, subject);
+  v.sig = sign_with(a.id, a.wallet.genesis.committee.network_id, subject);
   parcels.push_back(ms::encode_vote(v));
   const std::string id = tier::client::to_hex(subject);
   std::printf("proposal %s (%s), with your approval\n", id.substr(0, 8).c_str(),
@@ -2745,7 +2774,7 @@ int cmd_multisig_cancel(const Keyring& ring, const std::vector<std::string>& arg
     return 1;
   }
   const auto subject = find_proposal(a->wallet.store, mda_hex(*a), args[5]);
-  const auto full = subject ? tier::client::load_proposal(a->wallet.store, mda_hex(*a), *subject)
+  const auto full = subject ? tier::client::load_proposal(a->wallet.genesis.committee.network_id, a->wallet.store, mda_hex(*a), *subject)
                             : std::nullopt;
   if (!subject || !full || full->proposal.kind != ms::kKindPay) {
     std::fputs("tier: only a payout can be cancelled\n", stderr);
@@ -2820,7 +2849,7 @@ int cmd_multisig_vote(const Keyring& ring, const std::vector<std::string>& args,
       return 1;
     }
   }
-  const auto loaded = tier::client::load_proposal(a->wallet.store, mda_hex(*a), *subject);
+  const auto loaded = tier::client::load_proposal(a->wallet.genesis.committee.network_id, a->wallet.store, mda_hex(*a), *subject);
   const auto subj_opt = digest_from_hex(*subject);
   if (!loaded || !subj_opt) {
     return 1;
@@ -2842,13 +2871,13 @@ int cmd_multisig_vote(const Keyring& ring, const std::vector<std::string>& args,
   v.subject = subj;
   v.member = a->member;
   v.approve = approve;
-  v.sig = sign_with(a->id, approve ? subj : ms::reject_digest(subj));
+  v.sig = sign_with(a->id, a->wallet.genesis.committee.network_id, approve ? subj : ms::reject_digest(subj));
   std::printf("%s %s\n", approve ? "approved" : "rejected", subject_hex.substr(0, 8).c_str());
   share(*a, {ms::encode_vote(v)}, keep);
   if (!approve) {
     return 0;
   }
-  const auto approvals = tier::client::approvals_of(a->wallet.store, a->cfg, subj);
+  const auto approvals = tier::client::approvals_of(a->wallet.genesis.committee.network_id, a->wallet.store, a->cfg, subj);
   if (fp.proposal.kind != ms::kKindPay) {
     return apply_nonpay_proposal(*a, fp.proposal, subject_hex);
   }
@@ -2886,7 +2915,7 @@ int cmd_multisig_withdraw(const Keyring& ring, const std::vector<std::string>& a
     return 1;
   }
   const auto subject = find_proposal(a->wallet.store, mda_hex(*a), args[5]);
-  const auto full = subject ? tier::client::load_proposal(a->wallet.store, mda_hex(*a), *subject)
+  const auto full = subject ? tier::client::load_proposal(a->wallet.genesis.committee.network_id, a->wallet.store, mda_hex(*a), *subject)
                             : std::nullopt;
   const auto subject_d = subject ? digest_from_hex(*subject) : std::nullopt;
   if (!full || !subject || !subject_d) {
@@ -2899,7 +2928,7 @@ int cmd_multisig_withdraw(const Keyring& ring, const std::vector<std::string>& a
   ms::Withdraw x;
   x.subject = *subject_d;
   x.creator = a->id.public_key();
-  x.sig = sign_with(a->id, ms::withdraw_digest(x.subject));
+  x.sig = sign_with(a->id, a->wallet.genesis.committee.network_id, ms::withdraw_digest(x.subject));
   std::printf("withdrawn %s (a payout the executor has started can only be cancelled)\n",
               subject->substr(0, 8).c_str());
   share(*a, {ms::encode_withdraw(x)}, keep);
@@ -2925,7 +2954,7 @@ int cmd_multisig_execute(const Keyring& ring, const std::vector<std::string>& ar
     return 1;
   }
   const auto subject = find_proposal(a->wallet.store, mda_hex(*a), args[5]);
-  const auto full = subject ? tier::client::load_proposal(a->wallet.store, mda_hex(*a), *subject)
+  const auto full = subject ? tier::client::load_proposal(a->wallet.genesis.committee.network_id, a->wallet.store, mda_hex(*a), *subject)
                             : std::nullopt;
   if (!full || !subject) {
     return 1;
@@ -3008,7 +3037,7 @@ int cmd_multisig_executor(const Keyring& ring, const std::vector<std::string>& a
                    static_cast<unsigned>(a->cfg.executor.value_or(0)));
       return 1;
     }
-    const auto sig = sign_with(a->id, ms::claim_digest(mda, epoch, lease, a->member));
+    const auto sig = sign_with(a->id, a->wallet.genesis.committee.network_id, ms::claim_digest(mda, epoch, lease, a->member));
     const std::uint16_t me = a->member;
     if (!submit_registry(*a, ms::encode_claim(mda, epoch, lease, me, sig),
                          [me](const ms::ConfigView& c) { return c.executor == me; })) {
@@ -3022,7 +3051,7 @@ int cmd_multisig_executor(const Keyring& ring, const std::vector<std::string>& a
       std::fputs("tier: not the executor\n", stderr);
       return 1;
     }
-    const auto sig = sign_with(a->id, ms::release_digest(mda, epoch, lease));
+    const auto sig = sign_with(a->id, a->wallet.genesis.committee.network_id, ms::release_digest(mda, epoch, lease));
     if (!submit_registry(*a, ms::encode_release(mda, epoch, lease, sig),
                          [](const ms::ConfigView& c) { return !c.executor.has_value(); })) {
       return 1;
@@ -3154,12 +3183,12 @@ int cmd_multisig_run(const Keyring& ring, const std::vector<std::string>& args) 
       if (const auto r = retry.find(subject); r != retry.end() && now < r->second.at) {
         continue;
       }
-      const auto full = tier::client::load_proposal(act.wallet.store, owner, subject);
+      const auto full = tier::client::load_proposal(act.wallet.genesis.committee.network_id, act.wallet.store, owner, subject);
       if (!full || !full->complete) {
         continue;
       }
       const ms::Proposal& p = full->proposal;
-      if (p.epoch != act.cfg.epoch || withdrawn(act.wallet.store, p, subject) ||
+      if (p.epoch != act.cfg.epoch || withdrawn(act.wallet.genesis.committee.network_id, act.wallet.store, p, subject) ||
           (p.kind == ms::kKindAssign && p.lease != act.cfg.lease) ||
           asset_proposal_stale(act.session.get(), p)) {
         finished.insert(subject);
@@ -3167,7 +3196,7 @@ int cmd_multisig_run(const Keyring& ring, const std::vector<std::string>& args) 
       }
       const auto subject_d = digest_from_hex(subject);
       if (!subject_d ||
-          tier::client::approvals_of(act.wallet.store, act.cfg, *subject_d).size() <
+          tier::client::approvals_of(act.wallet.genesis.committee.network_id, act.wallet.store, act.cfg, *subject_d).size() <
               act.cfg.signers.threshold) {
         continue;
       }
@@ -3187,7 +3216,7 @@ int cmd_multisig_run(const Keyring& ring, const std::vector<std::string>& args) 
           continue;
         }
         if (done_parts(act.wallet.store, owner, subject).count(0) == 0 &&
-            slot_taken_by(act.wallet.store, owner, p.slot, subject)) {
+            slot_taken_by(act.wallet.genesis.committee.network_id, act.wallet.store, owner, p.slot, subject)) {
           std::printf("payout %s: its slot is taken; it can no longer be paid\n",
                       subject.substr(0, 8).c_str());
           finished.insert(subject);
@@ -3331,7 +3360,8 @@ int authorize_op(const Keyring& ring, const std::string& signer, const tier::cod
     return 1;
   }
   assets::AuthProof proof;
-  proof.sig = sign_with(*id, assets::op_digest(span_of(signed_bytes)));
+  proof.sig = sign_with(*id, w->genesis.committee.network_id,
+                        assets::op_digest(span_of(signed_bytes)));
   return send_op(*session, *w, id->public_key(), *op,
                  assets::with_proof(signed_bytes, *authority, proof), mint_to,
                  "tier wallet retry " + signer);
@@ -3447,8 +3477,12 @@ int cmd_asset_create(const Keyring& ring, const std::vector<std::string>& args) 
   if (!session) {
     return 1;
   }
+  const auto net = genesis_network_id();
+  if (!net) {
+    return 1;
+  }
   const auto signed_bytes = assets::create_signed(p);
-  const auto sig = sign_with(*id, assets::create_digest(span_of(signed_bytes)));
+  const auto sig = sign_with(*id, *net, assets::create_digest(span_of(signed_bytes)));
   const auto r = session->submit_shard(tier::client::shard_submit_frame(assets::encode_create(p, sig)));
   if (!r || !r->ok) {
     std::fprintf(stderr, "tier: the registry request did not reach the committee: %s\n",
@@ -3949,7 +3983,7 @@ int cmd_asset_seize(const Keyring& ring, const std::vector<std::string>& args) {
     return 1;
   }
   assets::AuthProof proof;
-  proof.sig = sign_with(*id, digest);
+  proof.sig = sign_with(*id, w->genesis.committee.network_id, digest);
   tier::client::add_seize_auth(*t, *asset, authority, proof);
   std::vector<tier::crypto::Ed25519PublicKey> parcel_to;
   if (!to->module) {

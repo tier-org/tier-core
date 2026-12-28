@@ -18,6 +18,7 @@
 #include "tier/codec/transfer.hpp"
 #include "tier/core/control.hpp"
 #include "tier/crypto/hash.hpp"
+#include "tier/codec/hash.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/ledger/spend.hpp"
 #include "tier/modules/multisig/multisig.hpp"
@@ -58,7 +59,11 @@ Digest256 filled(Byte b) {
   return h;
 }
 
-ms::Signature sign(const NodeIdentity& id, const Digest256& d) {
+// The test network (Net::committee.network_id): module signatures bind it.
+Digest256 net_id() { return tier::crypto::sha256(ByteSpan(reinterpret_cast<const Byte*>("svc"), 3)); }
+
+ms::Signature sign(const NodeIdentity& id, const Digest256& digest) {
+  const auto d = tier::codec::network_bound(net_id(), digest);
   const auto s = id.signer().sign(ByteSpan(d.data(), d.size()));
   ms::Signature out{};
   std::copy_n(s.begin(), out.size(), out.begin());
@@ -106,7 +111,7 @@ struct Net {
               [](const NodeIdentity& a, const NodeIdentity& b) {
                 return a.public_key() < b.public_key();
               });
-    committee.network_id = tier::crypto::sha256(ByteSpan(reinterpret_cast<const Byte*>("svc"), 3));
+    committee.network_id = net_id();
     committee.number = 0;
     for (const auto& v : validators) {
       committee.members.push_back({v.public_key(), 1});

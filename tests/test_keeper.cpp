@@ -108,15 +108,18 @@ void test_access() {
   a.recipient = filled(3);
   a.ids = {filled(4), filled(5)};
   a.ts = 1'700'000'000;
-  const auto s = kp::sign_access(a, id);
+  const auto s = kp::sign_access("mainnet", a, id);
   check(s.key == id.public_key(), "signed by the identity");
   const auto enc = kp::encode_access(s);
-  const auto dec = kp::decode_access(ByteSpan(enc.data(), enc.size()));
+  const auto dec = kp::decode_access("mainnet", ByteSpan(enc.data(), enc.size()));
   check(dec && dec->ids.size() == 2 && dec->recipient == filled(3) && dec->ts == a.ts,
         "access round-trips");
   auto bad = enc;
   bad[bad.size() - 1] ^= 1;
-  check(!kp::decode_access(ByteSpan(bad.data(), bad.size())), "bad signature refused");
+  check(!kp::decode_access("mainnet", ByteSpan(bad.data(), bad.size())),
+        "bad signature refused");
+  check(!kp::decode_access("testnet", ByteSpan(enc.data(), enc.size())),
+        "access signed for another network refused");
 }
 
 void test_bare_commit_and_frames() {
