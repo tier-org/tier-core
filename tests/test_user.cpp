@@ -1,6 +1,9 @@
 // Tests for the user-identity layer (tier::msg user): device credential
 // mint/verify, the user envelope, and the security property that the
-// authenticated sender user id cannot be forged by tampering.
+// authenticated sender user id cannot be forged by tampering, and the
+// user_result codec: every device is verified against the user key, so a
+// communicator cannot slip in a device the user did not authorize.
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -166,6 +169,83 @@ int main() {
           "a deregister parser rejects a register frame");
     check(!tier::msg::open_user_deregister(tier::crypto::ByteSpan()).has_value(),
           "empty deregister rejected");
+  }
+
+  // user_result: devices travel with their credentials and the asker checks
+  // each against the user key.
+  {
+    const auto uid = tier::msg::user_id_of(user.public_key());
+    const auto device2_id = device_id_of(other_device);
+    const auto cred2 = tier::msg::make_device_credential(user, kNet, device2_id, expiry);
+    check(cred.size() == tier::msg::kDeviceCredentialSize,
+          "a credential has the fixed stored size");
+    const std::vector<tier::msg::DeviceProof> both = {{device_id, cred},
+                                                      {device2_id, cred2}};
+    const auto frame = tier::msg::make_user_result(uid, user.public_key(), both);
+    const auto res = tier::msg::open_user_result(kNet, uid, 1000, sp(frame));
+    check(res.has_value() && res->device_ids.size() == 2 &&
+              res->device_ids[0] == device_id && res->device_ids[1] == device2_id,
+          "user_result: both authorized devices resolve");
+
+    // The attack: a device the user never authorized (attacker's own id with
+    // its own credential for another user key, or a bare forged blob) is
+    // dropped; the genuine device stays.
+    const auto attacker = tier::crypto::NodeIdentity::generate();
+    const auto attacker_id = device_id_of(attacker);
+    const auto attacker_cred =
+        tier::msg::make_device_credential(other_user, kNet, attacker_id, expiry);
+    std::vector<Byte> forged(cred);
+    forged.back() ^= 0x01;
+    const std::vector<tier::msg::DeviceProof> mixed = {
+        {device_id, cred}, {attacker_id, attacker_cred}, {device2_id, forged}};
+    const auto mframe = tier::msg::make_user_result(uid, user.public_key(), mixed);
+    const auto mres = tier::msg::open_user_result(kNet, uid, 1000, sp(mframe));
+    check(mres.has_value() && mres->device_ids.size() == 1 &&
+              mres->device_ids[0] == device_id,
+          "user_result: unauthorized and forged devices dropped, genuine kept");
+
+    // A credential replayed onto another device id does not verify.
+    const std::vector<tier::msg::DeviceProof> moved = {{attacker_id, cred}};
+    const auto vframe = tier::msg::make_user_result(uid, user.public_key(), moved);
+    const auto vres = tier::msg::open_user_result(kNet, uid, 1000, sp(vframe));
+    check(vres.has_value() && vres->device_ids.empty(),
+          "user_result: a credential moved to another device is dropped");
+
+    // A user key that does not hash to the queried id rejects the whole frame.
+    const auto wframe = tier::msg::make_user_result(uid, other_user.public_key(), both);
+    check(!tier::msg::open_user_result(kNet, uid, 1000, sp(wframe)).has_value(),
+          "user_result: a user key not matching the user id rejected");
+
+    // Expired credentials and another network drop the devices.
+    const auto eres = tier::msg::open_user_result(kNet, uid, expiry, sp(frame));
+    check(eres.has_value() && eres->device_ids.empty(),
+          "user_result: expired credentials dropped");
+    const auto nres = tier::msg::open_user_result("testnet", uid, 1000, sp(frame));
+    check(nres.has_value() && nres->device_ids.empty(),
+          "user_result: credentials for another network dropped");
+
+    // Not found: no user key, no devices.
+    const auto empty = tier::msg::make_user_result(uid, {}, {});
+    const auto none = tier::msg::open_user_result(kNet, uid, 1000, sp(empty));
+    check(none.has_value() && none->device_ids.empty(), "user_result: empty result parses");
+
+    // Wrong expected id, truncation and trailing bytes are rejected.
+    check(!tier::msg::open_user_result(kNet, device_id, 1000, sp(frame)).has_value(),
+          "user_result: wrong expected user id rejected");
+    bool trunc_ok = true;
+    for (std::size_t n = 0; n < frame.size(); ++n) {
+      const std::vector<Byte> prefix(frame.begin(),
+                                     frame.begin() + static_cast<std::ptrdiff_t>(n));
+      if (tier::msg::open_user_result(kNet, uid, 1000, sp(prefix)).has_value()) {
+        trunc_ok = false;
+        break;
+      }
+    }
+    check(trunc_ok, "user_result: every truncation rejected");
+    std::vector<Byte> extended(frame);
+    extended.push_back(0);
+    check(!tier::msg::open_user_result(kNet, uid, 1000, sp(extended)).has_value(),
+          "user_result: trailing bytes rejected");
   }
 
   if (g_failures == 0) {

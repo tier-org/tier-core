@@ -334,7 +334,7 @@ Node::Node(tier::crypto::NodeIdentity identity, tier::core::RoleSet roles,
       return;
     }
     if (ctype == tier::core::ControlType::user_result) {
-      handle_user_result(payload, std::chrono::steady_clock::now());
+      handle_user_result(from, payload, std::chrono::steady_clock::now());
       return;
     }
     if (ctype == tier::core::ControlType::hole_punch_request) {
@@ -1368,7 +1368,7 @@ void Node::service_presence(std::chrono::steady_clock::time_point now) {
     // Fast path: this node may itself be a responsible communicator - consult the
     // local directory, which answers presence without a round trip.
     if (is_responsible_for(self_id_, user, comms, kPresenceReplicas)) {
-      const bool online = !user_directory_.lookup(user, now_unix).empty();
+      const bool online = user_directory_.lookup(user, now_unix).has_value();
       e.state = online ? Presence::online : Presence::offline;
       e.updated = now;
     }
@@ -1871,8 +1871,10 @@ void Node::handle_user_register(const tier::core::PeerId& from_device,
   // Cap the directory TTL so a device cannot pin an entry indefinitely.
   const std::uint64_t expiry =
       std::min(reg->expiry_unix, now_unix + kUserEnrollTtlSeconds);
-  user_directory_.enroll(tier::msg::user_id_of(reg->user_pub), from_device,
-                         reg->issued_unix, expiry, now_unix);
+  user_directory_.enroll(
+      reg->user_pub, from_device,
+      tier::crypto::ByteSpan(reg->credential.data(), reg->credential.size()),
+      reg->issued_unix, expiry, now_unix);
 }
 
 void Node::handle_user_deregister(const tier::core::PeerId& from_device,
@@ -1905,20 +1907,37 @@ void Node::handle_user_lookup(ConnId conn,
   if (!user) {
     return;
   }
-  const auto devices = user_directory_.lookup(*user, now_unix);
-  endpoint_.send(conn, tier::msg::make_user_result(*user, devices));
+  // Each device goes out with its user-signed credential, so the asker can
+  // verify it rather than take this communicator's word.
+  const auto entry = user_directory_.lookup(*user, now_unix);
+  endpoint_.send(conn, entry ? tier::msg::make_user_result(*user, entry->user_pub,
+                                                           entry->devices)
+                             : tier::msg::make_user_result(*user, {}, {}));
 }
 
-void Node::handle_user_result(std::span<const tier::crypto::Byte> payload,
+void Node::handle_user_result(const tier::core::PeerId& from,
+                              std::span<const tier::crypto::Byte> payload,
                               std::chrono::steady_clock::time_point now) {
   // Match the result to a user we are resolving - a queued send or a watched
   // presence. The frame carries one user id and open_user_result needs it as the
   // expected id, so try each candidate (pending sends first, then presence).
+  // Each device is verified against the user's key (open_user_result), and the
+  // answer is taken only from a communicator responsible for that user - the
+  // ones a lookup goes to - so no other peer can feed a fake "offline".
+  const std::uint64_t now_unix = unix_now();
+  const auto comms = live_communicators();
+  const auto from_responsible = [&](const tier::core::PeerId& u) {
+    const auto r = responsible_communicators(u, comms, kPresenceReplicas);
+    return std::find(r.begin(), r.end(), from) != r.end();
+  };
   tier::core::PeerId user{};
   std::vector<tier::core::PeerId> devices;
   bool matched = false;
   for (const auto& [u, queue] : pending_user_sends_) {
-    if (const auto res = tier::msg::open_user_result(u, payload)) {
+    if (!from_responsible(u)) {
+      continue;
+    }
+    if (const auto res = tier::msg::open_user_result(network_, u, now_unix, payload)) {
       user = u;
       devices = res->device_ids;
       matched = true;
@@ -1927,7 +1946,10 @@ void Node::handle_user_result(std::span<const tier::crypto::Byte> payload,
   }
   if (!matched) {
     for (const auto& [u, e] : presence_) {
-      if (const auto res = tier::msg::open_user_result(u, payload)) {
+      if (!from_responsible(u)) {
+        continue;
+      }
+      if (const auto res = tier::msg::open_user_result(network_, u, now_unix, payload)) {
         user = u;
         devices = res->device_ids;
         matched = true;
@@ -2109,8 +2131,9 @@ void Node::enroll_in_directory(
       // handle_user_register does for a wire enrollment) is the only way this
       // replica exists - otherwise a remote node whose lookup lands on us would
       // get "not found" and could never reach the identity.
-      (void)user_directory_.enroll(uid, self_id_, now_unix,
-                                   now_unix + kUserEnrollTtlSeconds, now_unix);
+      (void)user_directory_.enroll(
+          pub, self_id_, tier::crypto::ByteSpan(credential.data(), credential.size()),
+          now_unix, now_unix + kUserEnrollTtlSeconds, now_unix);
       continue;
     }
     const auto conn = conn_by_peer_.find(c);
@@ -2161,8 +2184,12 @@ void Node::service_user_sends(std::chrono::steady_clock::time_point now) {
     // directory entry would be invisible to our own sends. Consult it every
     // tick (cheap) and fan out directly on a hit.
     if (is_responsible_for(self_id_, user, comms, kPresenceReplicas)) {
-      const auto devices = user_directory_.lookup(user, unix_now());
-      if (!devices.empty()) {
+      if (const auto entry = user_directory_.lookup(user, unix_now())) {
+        std::vector<tier::core::PeerId> devices;
+        devices.reserve(entry->devices.size());
+        for (const auto& d : entry->devices) {
+          devices.push_back(d.device_id);
+        }
         deliver_resolved_user(user, devices);
       }
     }

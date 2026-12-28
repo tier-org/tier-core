@@ -111,6 +111,8 @@ tier::core::PeerId id_of(const tier::crypto::Ed25519PublicKey& pub) {
 
 // Credential blob layout: [expiry:8][sig_len:2][sig].
 constexpr std::size_t kMaxCredSig = 128;
+// A credential blob on the wire: expiry, signature length, signature.
+constexpr std::size_t kMaxCredential = 8 + 2 + kMaxCredSig;
 
 }  // namespace
 
@@ -290,20 +292,30 @@ std::optional<tier::core::PeerId> open_user_lookup(ByteSpan message) {
 }
 
 std::vector<Byte> make_user_result(const tier::core::PeerId& queried_user,
-                                   const std::vector<tier::core::PeerId>& device_ids) {
+                                   const tier::crypto::Ed25519PublicKey& user_pub,
+                                   const std::vector<DeviceProof>& devices) {
   std::vector<Byte> out;
   out.push_back(kUserResultType);
   put_bytes(out, ByteSpan(queried_user.data(), queried_user.size()));
   const std::size_t count =
-      device_ids.size() > kMaxDevicesPerUser ? kMaxDevicesPerUser : device_ids.size();
+      devices.size() > kMaxDevicesPerUser ? kMaxDevicesPerUser : devices.size();
   put_u16(out, static_cast<std::uint16_t>(count));
+  if (count == 0) {
+    return out;
+  }
+  put_bytes(out, ByteSpan(user_pub.data(), user_pub.size()));
   for (std::size_t i = 0; i < count; ++i) {
-    put_bytes(out, ByteSpan(device_ids[i].data(), device_ids[i].size()));
+    const DeviceProof& d = devices[i];
+    put_bytes(out, ByteSpan(d.device_id.data(), d.device_id.size()));
+    put_u16(out, static_cast<std::uint16_t>(d.credential.size()));
+    put_bytes(out, ByteSpan(d.credential.data(), d.credential.size()));
   }
   return out;
 }
 
-std::optional<UserResult> open_user_result(const tier::core::PeerId& expected,
+std::optional<UserResult> open_user_result(std::string_view network,
+                                           const tier::core::PeerId& expected,
+                                           std::uint64_t now_unix,
                                            ByteSpan message) {
   Reader r(message);
   std::uint8_t type = 0;
@@ -317,12 +329,30 @@ std::optional<UserResult> open_user_result(const tier::core::PeerId& expected,
 
   std::uint16_t count = 0;
   if (!r.take_u16(count) || count > kMaxDevicesPerUser) return std::nullopt;
+  if (count == 0) {
+    if (!r.rest().empty()) return std::nullopt;
+    return res;
+  }
+
+  tier::crypto::Ed25519PublicKey user_pub{};
+  ByteSpan pk;
+  if (!r.take(user_pub.size(), pk)) return std::nullopt;
+  std::memcpy(user_pub.data(), pk.data(), user_pub.size());
+  if (user_id_of(user_pub) != expected) return std::nullopt;
+
   for (std::uint16_t i = 0; i < count; ++i) {
     tier::core::PeerId d{};
     ByteSpan db;
-    if (!r.take(d.size(), db)) return std::nullopt;
+    std::uint16_t cred_len = 0;
+    ByteSpan cred;
+    if (!r.take(d.size(), db) || !r.take_u16(cred_len) ||
+        cred_len > kMaxCredential || !r.take(cred_len, cred)) {
+      return std::nullopt;
+    }
     std::memcpy(d.data(), db.data(), d.size());
-    res.device_ids.push_back(d);
+    if (verify_device_credential(network, user_pub, d, now_unix, cred)) {
+      res.device_ids.push_back(d);
+    }
   }
   if (!r.rest().empty()) return std::nullopt;
   return res;

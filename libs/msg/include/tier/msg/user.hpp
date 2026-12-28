@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -105,19 +106,38 @@ struct UserRegister {
 [[nodiscard]] std::vector<Byte> make_user_lookup(const tier::core::PeerId& user_id);
 [[nodiscard]] std::optional<tier::core::PeerId> open_user_lookup(ByteSpan message);
 
-// The set of currently-enrolled device ids for a user.
+// Size of a device credential that verified: expiry u64, signature length u16,
+// Ed25519 signature. A communicator stores credentials at this fixed size.
+inline constexpr std::size_t kDeviceCredentialSize = 8 + 2 + 64;
+
+// An enrolled device and the credential its user signed for it.
+struct DeviceProof {
+  tier::core::PeerId device_id{};
+  std::vector<Byte> credential;  // a make_device_credential blob
+};
+
+// The currently-enrolled devices of a user, each with its credential, so the
+// asker verifies every device against the user key itself instead of trusting
+// the communicator's word. Wire: [type][user_id][count u16], then (count > 0
+// only) [user_pub], then per device [device_id][cred_len u16][credential].
+// An empty `devices` (user not found) carries no user_pub.
 [[nodiscard]] std::vector<Byte> make_user_result(
     const tier::core::PeerId& queried_user,
-    const std::vector<tier::core::PeerId>& device_ids);
+    const tier::crypto::Ed25519PublicKey& user_pub,
+    const std::vector<DeviceProof>& devices);
 
 struct UserResult {
   tier::core::PeerId user_id{};
-  std::vector<tier::core::PeerId> device_ids;
+  std::vector<tier::core::PeerId> device_ids;  // only devices that verified
 };
 
-// Parse a user_result frame; its user id must equal `expected`. std::nullopt on
-// malformed input or a mismatched id.
+// Parse a user_result frame. Its user id must equal `expected` and its user_pub
+// must hash to it, else std::nullopt (as on any malformed input). A device whose
+// credential does not verify for `network` at `now_unix` is dropped from
+// device_ids, not the whole frame: one stale credential must not hide the
+// user's other devices. Never throws on attacker input.
 [[nodiscard]] std::optional<UserResult> open_user_result(
-    const tier::core::PeerId& expected, ByteSpan message);
+    std::string_view network, const tier::core::PeerId& expected,
+    std::uint64_t now_unix, ByteSpan message);
 
 }  // namespace tier::msg

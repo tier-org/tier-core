@@ -507,9 +507,11 @@ class Node {
   void handle_user_lookup(ConnId conn,
                           std::span<const tier::crypto::Byte> payload,
                           std::uint64_t now_unix);
-  // Sender side: on a user result, fan the queued message(s) for that user out
-  // to each returned device.
-  void handle_user_result(std::span<const tier::crypto::Byte> payload,
+  // Sender side: on a user result from `from` (taken only from a communicator
+  // responsible for the user; each device verified against the user key), fan
+  // the queued message(s) for that user out to each returned device.
+  void handle_user_result(const tier::core::PeerId& from,
+                          std::span<const tier::crypto::Byte> payload,
                           std::chrono::steady_clock::time_point now);
   // Fan the queued message(s) for `user` out to each of `devices` (skipping the
   // local device and any already delivered to). Shared by handle_user_result
