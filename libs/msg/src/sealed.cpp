@@ -179,6 +179,11 @@ std::vector<Byte> make_enc_keys_announce(const tier::crypto::NodeIdentity& self,
   return out;
 }
 
+bool enc_keys_valid(const PeerEncKeys& keys) {
+  return tier::crypto::x25519_public_key_valid(keys.x25519) &&
+         tier::crypto::mlkem768_public_key_valid(keys.mlkem);
+}
+
 std::optional<PeerEncKeys> open_enc_keys_announce(
     std::string_view network, const tier::crypto::Ed25519PublicKey& sender_identity,
     ByteSpan message) {
@@ -208,6 +213,10 @@ std::optional<PeerEncKeys> open_enc_keys_announce(
   put_bytes(signed_input, k);
   if (!verify_sig(sender_identity, ByteSpan(signed_input.data(), signed_input.size()),
                   sig)) {
+    return std::nullopt;
+  }
+  // Signed is not enough: a peer may sign keys seal() cannot use.
+  if (!enc_keys_valid(keys)) {
     return std::nullopt;
   }
   return keys;

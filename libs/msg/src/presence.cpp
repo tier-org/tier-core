@@ -210,6 +210,10 @@ std::optional<PresenceRecord> decode_record(std::string_view network,
   if (!v.verify(ByteSpan(sig_input.data(), sig_input.size()), sig)) {
     return std::nullopt;
   }
+  // Signed is not enough: a peer may sign keys seal() cannot use.
+  if (!enc_keys_valid(rec.enc_keys)) {
+    return std::nullopt;
+  }
 
   rec.record_bytes.assign(record.begin(), record.end());
   return rec;

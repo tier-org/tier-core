@@ -1,7 +1,9 @@
 #include "tier/crypto/kx.hpp"
 
 #include <cstddef>
+#include <exception>
 
+#include <openssl/err.h>
 #include <openssl/evp.h>
 
 #include "openssl_backend.hpp"
@@ -79,6 +81,15 @@ std::optional<std::array<Byte, kX25519KeySize>> x25519_ecdh(
     return std::nullopt;
   }
   return shared;
+}
+
+bool x25519_public_key_valid(const X25519PublicKey& pub) {
+  try {
+    return x25519_ecdh(x25519_generate().secret, pub).has_value();
+  } catch (const std::exception&) {
+    ERR_clear_error();
+    return false;
+  }
 }
 
 }  // namespace tier::crypto

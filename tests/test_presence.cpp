@@ -1,7 +1,10 @@
 // Tests for the presence layer (tier::msg presence): register round-trip and
 // field fidelity, signature verification, tamper rejection (every single-byte
 // flip), wrong network / wrong expected id, the lookup and result codecs, and
-// the not-found result.
+// the not-found result, and a validly signed record whose encryption keys
+// seal() cannot use.
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -177,6 +180,39 @@ int main() {
     check(!tier::msg::open_presence_result(kNet, queried, tier::crypto::ByteSpan())
                .has_value(),
           "empty result rejected");
+  }
+
+  // A validly signed record carrying keys seal() cannot use is rejected.
+  // Wire: [type][fields][sig_len][sig], the signature over
+  // "tier-presence-v1" || u16 net_len || net || fields; the x25519 key follows
+  // id(32), identity key(32), roles(1), issued(8), expiry(8).
+  {
+    constexpr std::size_t kX25519At = 1 + 32 + 32 + 1 + 8 + 8;
+    constexpr std::size_t kMlkemAt = kX25519At + 32;
+    const auto resign = [&](std::vector<Byte> m) {
+      const std::size_t sig_at = m.size() - 64;
+      const std::string tag = "tier-presence-v1";
+      const std::string net = kNet;
+      std::vector<Byte> input(tag.begin(), tag.end());
+      input.push_back(static_cast<Byte>(net.size() >> 8));
+      input.push_back(static_cast<Byte>(net.size() & 0xFF));
+      input.insert(input.end(), net.begin(), net.end());
+      input.insert(input.end(), m.begin() + 1,
+                   m.begin() + static_cast<std::ptrdiff_t>(sig_at - 1));
+      const auto sig = alice.signer().sign(sp(input));
+      std::copy(sig.begin(), sig.end(), m.begin() + static_cast<std::ptrdiff_t>(sig_at));
+      return m;
+    };
+    check(tier::msg::open_presence_register(kNet, sp(resign(reg))).has_value(),
+          "re-signed register of real keys verifies (format matches)");
+    auto low = reg;
+    std::fill(low.begin() + kX25519At, low.begin() + kMlkemAt, Byte{0});
+    check(!tier::msg::open_presence_register(kNet, sp(resign(low))).has_value(),
+          "signed register with a low-order x25519 key rejected");
+    auto bad_kem = reg;
+    std::fill(bad_kem.begin() + kMlkemAt, bad_kem.begin() + kMlkemAt + 1184, Byte{0xFF});
+    check(!tier::msg::open_presence_register(kNet, sp(resign(bad_kem))).has_value(),
+          "signed register with an out-of-range ml-kem key rejected");
   }
 
   if (g_failures == 0) {

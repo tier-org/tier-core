@@ -46,6 +46,11 @@ struct MlKem768Encapsulation {
 [[nodiscard]] MlKem768Encapsulation mlkem768_encapsulate(
     const MlKem768PublicKey& public_key);
 
+// False if the backend rejects the encapsulation key (the FIPS 203 modulus
+// check on import: every coefficient below q); a key that passes can always be
+// encapsulated to.
+[[nodiscard]] bool mlkem768_public_key_valid(const MlKem768PublicKey& public_key);
+
 // Decapsulate a ciphertext with the keypair's secret. ML-KEM decapsulation is
 // designed never to fail on a malformed ciphertext - it returns an
 // (unpredictable) shared secret instead (implicit rejection), so the AEAD step

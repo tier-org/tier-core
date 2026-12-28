@@ -1,6 +1,7 @@
 // Tests for the sealed-message layer (tier::msg): round-trip of all three
 // suites, sender authentication, tamper rejection (any single-byte flip),
-// wrong recipient/sender/network, malformed input, and the enc_keys announce.
+// wrong recipient/sender/network, malformed input, and the enc_keys announce,
+// including validly signed announces of keys seal() cannot use.
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -9,9 +10,12 @@
 #include <string>
 #include <vector>
 
+#include "tier/core/control.hpp"
 #include "tier/core/membership.hpp"
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/identity.hpp"
+#include "tier/crypto/kem.hpp"
+#include "tier/crypto/kx.hpp"
 #include "tier/msg/sealed.hpp"
 
 namespace {
@@ -212,6 +216,98 @@ void test_enc_keys_announce() {
   check(trunc_ok, "announce truncations rejected");
 }
 
+// A validly signed enc_keys announce of arbitrary keys, built the way a hostile
+// peer would: same wire format as make_enc_keys_announce, any key bytes.
+std::vector<Byte> signed_announce(const tier::crypto::NodeIdentity& node,
+                                  const tier::msg::PeerEncKeys& keys) {
+  const std::string tag = "tier-enc-keys-v1";
+  const std::string net = kNet;
+  std::vector<Byte> input(tag.begin(), tag.end());
+  input.push_back(static_cast<Byte>(net.size() >> 8));
+  input.push_back(static_cast<Byte>(net.size() & 0xFF));
+  input.insert(input.end(), net.begin(), net.end());
+  input.insert(input.end(), keys.x25519.begin(), keys.x25519.end());
+  input.insert(input.end(), keys.mlkem.begin(), keys.mlkem.end());
+  const auto sig = node.signer().sign(sp(input));
+  std::vector<Byte> out;
+  out.push_back(static_cast<Byte>(tier::core::ControlType::enc_keys));
+  out.insert(out.end(), keys.x25519.begin(), keys.x25519.end());
+  out.insert(out.end(), keys.mlkem.begin(), keys.mlkem.end());
+  out.push_back(static_cast<Byte>(sig.size()));
+  out.insert(out.end(), sig.begin(), sig.end());
+  return out;
+}
+
+tier::crypto::X25519PublicKey x25519_from_hex(const char* hex) {
+  tier::crypto::X25519PublicKey k{};
+  for (std::size_t i = 0; i < k.size(); ++i) {
+    const unsigned long v = std::stoul(std::string(hex + (2 * i), 2), nullptr, 16);
+    k[i] = static_cast<Byte>(v);
+  }
+  return k;
+}
+
+void test_bad_enc_keys() {
+  const auto node = tier::crypto::NodeIdentity::generate();
+  const tier::msg::PeerEncKeys good = recipient_of(node).keys;
+  check(tier::crypto::x25519_public_key_valid(good.x25519), "real x25519 key valid");
+  check(tier::crypto::mlkem768_public_key_valid(good.mlkem), "real ml-kem key valid");
+  check(tier::msg::enc_keys_valid(good), "real enc keys valid");
+  check(tier::msg::open_enc_keys_announce(kNet, node.public_key(),
+                                          sp(signed_announce(node, good)))
+            .has_value(),
+        "hand-built announce of real keys verifies (format matches)");
+
+  // Low-order X25519 points (RFC 7748 section 7): ECDH yields all zeros.
+  const char* low_order[] = {
+      "0000000000000000000000000000000000000000000000000000000000000000",
+      "0100000000000000000000000000000000000000000000000000000000000000",
+      "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+      "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+  };
+  for (const char* hex : low_order) {
+    tier::msg::PeerEncKeys bad = good;
+    bad.x25519 = x25519_from_hex(hex);
+    check(!tier::crypto::x25519_public_key_valid(bad.x25519), "low-order x25519 key invalid");
+    check(!tier::msg::enc_keys_valid(bad), "enc keys with low-order x25519 invalid");
+    check(!tier::msg::open_enc_keys_announce(kNet, node.public_key(),
+                                             sp(signed_announce(node, bad)))
+               .has_value(),
+          "signed announce of a low-order x25519 key rejected");
+    // The reason the check exists: seal() to such a key throws.
+    bool threw = false;
+    try {
+      tier::msg::Recipient r{id_of(node), bad};
+      const std::vector<Byte> pt{1, 2, 3};
+      (void)tier::msg::seal(node, kNet, Suite::classical, r, sp(pt));
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    check(threw, "seal to a low-order x25519 key throws");
+  }
+
+  // ML-KEM key with every coefficient out of range (>= q): import fails.
+  {
+    tier::msg::PeerEncKeys bad = good;
+    bad.mlkem.fill(0xFF);
+    check(!tier::crypto::mlkem768_public_key_valid(bad.mlkem), "out-of-range ml-kem key invalid");
+    check(!tier::msg::enc_keys_valid(bad), "enc keys with bad ml-kem invalid");
+    check(!tier::msg::open_enc_keys_announce(kNet, node.public_key(),
+                                             sp(signed_announce(node, bad)))
+               .has_value(),
+          "signed announce of an out-of-range ml-kem key rejected");
+    bool threw = false;
+    try {
+      tier::msg::Recipient r{id_of(node), bad};
+      const std::vector<Byte> pt{1, 2, 3};
+      (void)tier::msg::seal(node, kNet, Suite::pq, r, sp(pt));
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    check(threw, "seal to an out-of-range ml-kem key throws");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -222,6 +318,7 @@ int main() {
   test_empty_and_oversize();
   test_determinism();
   test_enc_keys_announce();
+  test_bad_enc_keys();
   if (g_failures == 0) {
     std::puts("sealed messages: all checks passed");
   }

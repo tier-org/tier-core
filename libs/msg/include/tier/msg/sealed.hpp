@@ -53,6 +53,11 @@ struct PeerEncKeys {
   tier::crypto::MlKem768PublicKey mlkem{};
 };
 
+// Both keys usable (tier::crypto::x25519_public_key_valid and
+// mlkem768_public_key_valid). Every decoder that accepts a peer's keys checks
+// this, so seal() never meets a key it cannot seal to.
+[[nodiscard]] bool enc_keys_valid(const PeerEncKeys& keys);
+
 // --- encryption-key announce ----------------------------------------------
 
 // Build this node's owner-signed enc_keys announce (a control message starting
@@ -63,8 +68,9 @@ struct PeerEncKeys {
 
 // Decode and verify a peer's enc_keys announce against the Ed25519 identity key
 // the peer authenticated with on the connection. Returns the peer's encryption
-// keys, or std::nullopt on any malformed input or a signature that does not
-// verify (untrusted bytes: never crashes, never trusts a length).
+// keys, or std::nullopt on any malformed input, a signature that does not
+// verify, or keys that fail enc_keys_valid (untrusted bytes: never crashes,
+// never trusts a length).
 [[nodiscard]] std::optional<PeerEncKeys> open_enc_keys_announce(
     std::string_view network, const tier::crypto::Ed25519PublicKey& sender_identity,
     ByteSpan message);

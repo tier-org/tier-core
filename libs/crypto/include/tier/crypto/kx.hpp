@@ -35,4 +35,9 @@ struct X25519KeyPair {
 [[nodiscard]] std::optional<std::array<Byte, kX25519KeySize>> x25519_ecdh(
     const X25519SecretKey& secret, const X25519PublicKey& peer_public);
 
+// False for a key ECDH would reject (a low-order point yields the all-zero
+// secret with any scalar); a key that passes can always be sealed to. Checked
+// with a throwaway secret, so it costs one key generation and one ECDH.
+[[nodiscard]] bool x25519_public_key_valid(const X25519PublicKey& pub);
+
 }  // namespace tier::crypto

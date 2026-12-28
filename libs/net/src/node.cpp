@@ -199,6 +199,25 @@ std::uint64_t startup_incarnation() {
   return micros > 0 ? static_cast<std::uint64_t>(micros) : 1;
 }
 
+
+// seal() that reports instead of throwing: a peer's keys are validated when they
+// are accepted (tier::msg::enc_keys_valid), so a throw here means an oversized
+// plaintext or a backend failure. Either way the message is not sent; it must
+// never take the node down.
+std::optional<std::vector<tier::crypto::Byte>> try_seal(
+    const tier::crypto::NodeIdentity& self, std::string_view network,
+    tier::msg::Suite suite, const tier::msg::Recipient& recipient,
+    std::span<const tier::crypto::Byte> plaintext) {
+  try {
+    return tier::msg::seal(self, network, suite, recipient, plaintext);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "node: cannot seal a message to %02x%02x%02x%02x: %s\n",
+                 recipient.id[0], recipient.id[1], recipient.id[2], recipient.id[3],
+                 e.what());
+    return std::nullopt;
+  }
+}
+
 }  // namespace
 
 Node::Node(tier::crypto::NodeIdentity identity, tier::core::RoleSet roles,
@@ -1557,11 +1576,13 @@ bool Node::relay_sealed(const tier::core::PeerId& to, tier::msg::Suite suite,
   tier::msg::Recipient recipient;
   recipient.id = to;
   recipient.keys = keys->second;
-  const std::vector<tier::crypto::Byte> sealed =
-      tier::msg::seal(identity_, network_, suite, recipient, plaintext);
+  const auto sealed = try_seal(identity_, network_, suite, recipient, plaintext);
+  if (!sealed) {
+    return false;
+  }
   const auto frame = tier::msg::make_relay_frame(
       to, identity_.public_key(),
-      tier::crypto::ByteSpan(sealed.data(), sealed.size()));
+      tier::crypto::ByteSpan(sealed->data(), sealed->size()));
   return send_relay_frame(to, frame);
 }
 
@@ -2235,8 +2256,11 @@ bool Node::deliver_sealed(const tier::core::PeerId& to, tier::msg::Suite suite,
   tier::msg::Recipient recipient;
   recipient.id = to;
   recipient.keys = keys->second;
-  const std::vector<tier::crypto::Byte> sealed =
-      tier::msg::seal(identity_, network_, suite, recipient, plaintext);
+  const auto opt_sealed = try_seal(identity_, network_, suite, recipient, plaintext);
+  if (!opt_sealed) {
+    return false;
+  }
+  const std::vector<tier::crypto::Byte>& sealed = *opt_sealed;
   // A gateway client's blob is kept until the peer acknowledges it.
   constexpr std::size_t kHead = 1 + 2 * sizeof(tier::core::PeerId);
   std::uint64_t tag = 0;

@@ -1,9 +1,11 @@
 #include "tier/crypto/kem.hpp"
 
 #include <cstddef>
+#include <exception>
 #include <memory>
 
 #include <openssl/core_names.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/params.h>
 
@@ -87,6 +89,16 @@ MlKem768Encapsulation mlkem768_encapsulate(const MlKem768PublicKey& public_key) 
     detail::throw_ossl("EVP_PKEY_encapsulate(ML-KEM-768)");
   }
   return out;
+}
+
+bool mlkem768_public_key_valid(const MlKem768PublicKey& public_key) {
+  try {
+    (void)public_from_bytes(public_key);
+    return true;
+  } catch (const std::exception&) {
+    ERR_clear_error();
+    return false;
+  }
 }
 
 std::optional<MlKem768SharedSecret> mlkem768_decapsulate(
