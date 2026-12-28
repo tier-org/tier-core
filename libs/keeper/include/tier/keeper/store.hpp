@@ -27,6 +27,10 @@ class Store {
   // and genesis, which go when their coins are spent, and a keeper's own
   // payout markers). A stand-in for paid storage.
   static constexpr std::uint64_t kMaxRecipientBytes = std::uint64_t{256} << 20;
+  // A multisig's proposal records are charged to the member who signed each
+  // (`quota_key`), this much per member: a stolen member key fills its own
+  // share only.
+  static constexpr std::uint64_t kMaxSignerBytes = std::uint64_t{32} << 20;
   static constexpr std::uint64_t kTombstoneTtl = kMaxTtl + std::uint64_t{24} * 3600;
 
   // "" opens a private in-memory database (tests).
@@ -40,9 +44,11 @@ class Store {
   enum class PutResult : std::uint8_t { stored, duplicate, deleted, full, error };
   // Store `r`; `coins` are the coin ids it holds for its recipient (utxo,
   // genesis), pruned by spent(). An uncharged record is not held to the
-  // quota, nor counted in it.
+  // quota, nor counted in it. With a `quota_key` (a multisig member's key) a
+  // charged record counts against that key's kMaxSignerBytes under the
+  // recipient, else against the recipient's kMaxRecipientBytes.
   PutResult put(const Record& r, const std::vector<Digest256>& coins, std::uint64_t now,
-                bool charged = true);
+                bool charged = true, ByteSpan quota_key = {});
   [[nodiscard]] bool has(const Digest256& id) const;
 
   // The recipient's live records after sequence number `from`, one page.
@@ -87,8 +93,10 @@ class Store {
   [[nodiscard]] std::uint64_t cursor(const Ed25519PublicKey& peer) const;
   void set_cursor(const Ed25519PublicKey& peer, std::uint64_t seq);
 
-  // The recipient's charged bytes of records of `type`.
-  [[nodiscard]] std::uint64_t usage(const Digest256& recipient, RecordType type) const;
+  // The recipient's charged bytes of records of `type` charged to `quota_key`
+  // (none: to the recipient itself).
+  [[nodiscard]] std::uint64_t usage(const Digest256& recipient, RecordType type,
+                                    ByteSpan quota_key = {}) const;
   [[nodiscard]] std::size_t size() const;
 
  private:

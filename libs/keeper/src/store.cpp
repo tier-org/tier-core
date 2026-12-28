@@ -28,7 +28,8 @@ constexpr const char* kSchema =
     "  expires   INTEGER NOT NULL,"
     "  payer     BLOB NOT NULL,"
     "  data      BLOB NOT NULL,"
-    "  charged   INTEGER NOT NULL DEFAULT 1"
+    "  charged   INTEGER NOT NULL DEFAULT 1,"
+    "  quota     BLOB NOT NULL DEFAULT x''"
     ");"
     "CREATE INDEX IF NOT EXISTS records_by_recipient ON records(recipient, seq);"
     "CREATE INDEX IF NOT EXISTS records_by_expiry ON records(expires) WHERE expires <> 0;"
@@ -59,6 +60,12 @@ class Stmt {
   ~Stmt() { sqlite3_finalize(st_); }
   [[nodiscard]] bool ok() const { return st_ != nullptr; }
   void blob(int i, ByteSpan b) {
+    // An empty span may have no data pointer, which binds NULL: bind an empty
+    // blob instead (the blob columns are NOT NULL).
+    if (b.empty()) {
+      sqlite3_bind_zeroblob(st_, i, 0);
+      return;
+    }
     sqlite3_bind_blob(st_, i, b.data(), static_cast<int>(b.size()), kTransient);
   }
   void i64(int i, std::uint64_t v) {
@@ -127,6 +134,7 @@ std::optional<Store> Store::open(const std::string& path) {
   exec(db, "ALTER TABLE tombs ADD COLUMN proof BLOB NOT NULL DEFAULT x'';");
   // ... and before uncharged records (all its records count, as they did).
   exec(db, "ALTER TABLE records ADD COLUMN charged INTEGER NOT NULL DEFAULT 1;");
+  exec(db, "ALTER TABLE records ADD COLUMN quota BLOB NOT NULL DEFAULT x'';");
   if (sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS tombs_by_proof ON tombs(proof);", nullptr,
                    nullptr, nullptr) != SQLITE_OK) {
     sqlite3_close(db);
@@ -155,7 +163,7 @@ std::uint64_t Store::next_seq() {
 }
 
 Store::PutResult Store::put(const Record& r, const std::vector<Digest256>& coins,
-                            std::uint64_t now, bool charged) {
+                            std::uint64_t now, bool charged, ByteSpan quota_key) {
   const Digest256 id = record_id(r);
   {
     Stmt t(db_, "SELECT 1 FROM tombs WHERE id = ?1;");
@@ -171,7 +179,8 @@ Store::PutResult Store::put(const Record& r, const std::vector<Digest256>& coins
     return PutResult::deleted;
   }
   charged = charged && (r.type == RecordType::message || r.type == RecordType::proposal);
-  if (charged && usage(r.recipient, r.type) + r.data.size() > kMaxRecipientBytes) {
+  const std::uint64_t limit = quota_key.empty() ? kMaxRecipientBytes : kMaxSignerBytes;
+  if (charged && usage(r.recipient, r.type, quota_key) + r.data.size() > limit) {
     return PutResult::full;
   }
   exec(db_, "BEGIN IMMEDIATE;");
@@ -179,8 +188,8 @@ Store::PutResult Store::put(const Record& r, const std::vector<Digest256>& coins
   bool ok = seq != 0;
   if (ok) {
     Stmt ins(db_,
-             "INSERT INTO records(id, seq, type, recipient, expires, payer, data, charged) "
-             "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);");
+             "INSERT INTO records(id, seq, type, recipient, expires, payer, data, charged, "
+             "quota) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);");
     ins.blob(1, span(id));
     ins.i64(2, seq);
     ins.i64(3, static_cast<std::uint64_t>(r.type));
@@ -189,6 +198,7 @@ Store::PutResult Store::put(const Record& r, const std::vector<Digest256>& coins
     ins.blob(6, span(r.payer));
     ins.blob(7, span(r.data));
     ins.i64(8, charged ? std::uint64_t{1} : std::uint64_t{0});
+    ins.blob(9, quota_key);
     ok = ins.done();
   }
   if (ok) {
@@ -480,12 +490,14 @@ void Store::set_cursor(const Ed25519PublicKey& peer, std::uint64_t seq) {
   (void)st.done();
 }
 
-std::uint64_t Store::usage(const Digest256& recipient, RecordType type) const {
+std::uint64_t Store::usage(const Digest256& recipient, RecordType type,
+                          ByteSpan quota_key) const {
   Stmt st(db_,
           "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM records "
-          "WHERE recipient = ?1 AND type = ?2 AND charged = 1;");
+          "WHERE recipient = ?1 AND type = ?2 AND charged = 1 AND quota = ?3;");
   st.blob(1, span(recipient));
   st.i64(2, static_cast<std::uint64_t>(type));
+  st.blob(3, quota_key);
   return st.row() ? st.col_u64(0) : 0;
 }
 

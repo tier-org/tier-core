@@ -314,9 +314,17 @@ struct Chunk {
   Digest256 subject{};
   std::uint32_t index = 0;  // payments [index*kChunkPayments, ...)
   std::vector<Payment> payments;
+  // The proposal's creator, who signs every chunk of it: a member's wallet
+  // takes only chunks by the creator of the proposal they belong to, and a
+  // keeper only chunks by a current member.
+  Ed25519PublicKey creator{};
+  Signature sig{};  // over network_bound(network_id, chunk_digest)
 };
+// What the creator signs: the subject, the index and the payments.
+[[nodiscard]] Digest256 chunk_digest(const Chunk& c);
 [[nodiscard]] Bytes encode_chunk(const Chunk& c);  // starts with kTagChunk
-[[nodiscard]] std::optional<Chunk> decode_chunk(ByteSpan b);
+// Checks the creator's signature over network_bound(network_id, chunk_digest).
+[[nodiscard]] std::optional<Chunk> decode_chunk(const Digest256& network_id, ByteSpan b);
 
 struct Vote {
   Digest256 subject{};  // proposal_subject

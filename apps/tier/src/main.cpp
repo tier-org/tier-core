@@ -2659,6 +2659,8 @@ int put_proposal(Acting& a, ms::Proposal p, const std::vector<ms::Payment>& paym
     c.payments.assign(payments.begin() + static_cast<std::ptrdiff_t>(at),
                       payments.begin() + static_cast<std::ptrdiff_t>(
                                              std::min(payments.size(), at + ms::kChunkPayments)));
+    c.creator = p.creator;
+    c.sig = sign_with(a.id, a.wallet.genesis.committee.network_id, ms::chunk_digest(c));
     parcels.push_back(ms::encode_chunk(c));
   }
   ms::Vote v;

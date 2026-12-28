@@ -518,10 +518,24 @@ void test_coordination() {
   other[3].output.amount = 6;
   check(!ms::payments_match(p, other), "other payments do not match the root");
 
-  const ms::Chunk c{ms::proposal_subject(p), 0, pays};
+  ms::Chunk c{ms::proposal_subject(p), 0, pays, s.ids[0].public_key(), {}};
+  c.sig = sign(s.ids[0], ms::chunk_digest(c));
   const auto cenc = ms::encode_chunk(c);
-  const auto cdec = ms::decode_chunk(ByteSpan(cenc.data(), cenc.size()));
-  check(cdec && cdec->payments.size() == 30 && cdec->subject == c.subject, "chunk round-trips");
+  const auto cdec = ms::decode_chunk(net(), ByteSpan(cenc.data(), cenc.size()));
+  check(cdec && cdec->payments.size() == 30 && cdec->subject == c.subject &&
+            cdec->creator == c.creator,
+        "chunk round-trips with its creator's signature");
+  auto ctampered = cenc;
+  ctampered[40] ^= 1;  // inside the payments
+  check(!ms::decode_chunk(net(), ByteSpan(ctampered.data(), ctampered.size())),
+        "tampered chunk refused");
+  check(!ms::decode_chunk(filled(0x11), ByteSpan(cenc.data(), cenc.size())),
+        "chunk checked for another network refused");
+  ms::Chunk c2 = c;
+  c2.index = 1;  // the signature covers the index
+  const auto c2enc = ms::encode_chunk(c2);
+  check(!ms::decode_chunk(net(), ByteSpan(c2enc.data(), c2enc.size())),
+        "chunk with a changed index refused");
 
   const auto subject = ms::proposal_subject(p);
   check(subject == ms::approve_digest(mda, 0, ms::intent_id(intent)),

@@ -458,6 +458,7 @@ std::string KeeperService::accept(const kp::Record& r, bool from_keeper) {
   }
   std::vector<Digest256> coins;
   bool charged = true;
+  std::optional<Ed25519PublicKey> signer;
   switch (r.type) {
     case kp::RecordType::genesis:
       return "genesis records are made by keepers";
@@ -466,12 +467,22 @@ std::string KeeperService::accept(const kp::Record& r, bool from_keeper) {
       if (r.expires <= now || r.expires > now + kp::kMaxTtl) {
         return "expiry must be within 30 days";
       }
-      // A certified transfer kept for a multisig (a payout marker, which
-      // every keeper also makes itself) costs a real transfer, not spam: it
-      // is not charged, so a full quota cannot keep it out.
       if (r.type == kp::RecordType::proposal) {
-        const auto c = kp::decode_bare_commit(r.data);
-        charged = !(c && certified(c->cert));
+        // A certified transfer kept for a multisig (a payout marker, which
+        // every keeper also makes itself) costs a real transfer, not spam: it
+        // is not charged, so a full quota cannot keep it out. One this keeper
+        // cannot certify (another committee's) is charged to the multisig.
+        if (const auto c = kp::decode_bare_commit(r.data)) {
+          charged = !certified(c->cert);
+          break;
+        }
+        // Anything else must be a coordination parcel signed by a current
+        // member, and is charged to that member.
+        std::string why;
+        signer = proposal_signer(r, why);
+        if (!signer) {
+          return why;
+        }
       }
       break;
     case kp::RecordType::utxo: {
@@ -489,7 +500,9 @@ std::string KeeperService::accept(const kp::Record& r, bool from_keeper) {
       break;
     }
   }
-  switch (role_->store->put(r, coins, now, charged)) {
+  const tier::crypto::ByteSpan quota_key =
+      signer ? tier::crypto::ByteSpan(signer->data(), signer->size()) : tier::crypto::ByteSpan();
+  switch (role_->store->put(r, coins, now, charged, quota_key)) {
     case kp::Store::PutResult::stored:
     case kp::Store::PutResult::duplicate:
       return "";
@@ -501,6 +514,64 @@ std::string KeeperService::accept(const kp::Record& r, bool from_keeper) {
       break;
   }
   return "keeper store error";
+}
+
+std::optional<Ed25519PublicKey> KeeperService::proposal_signer(const kp::Record& r,
+                                                               std::string& why) const {
+  namespace ms = tier::modules::multisig;
+  const auto* state = role_ && role_->registry ? role_->registry() : nullptr;
+  const auto cfg = state != nullptr ? ms::read_config(*state, r.recipient) : std::nullopt;
+  if (!cfg) {
+    why = "not a known multisig";
+    return std::nullopt;
+  }
+  const auto& members = cfg->signers.members;
+  const auto member = [&](const Ed25519PublicKey& k) -> std::optional<Ed25519PublicKey> {
+    if (contains(members, k)) {
+      return k;
+    }
+    why = "not signed by a current member";
+    return std::nullopt;
+  };
+  const Digest256& net = committee_.network_id;
+  const tier::crypto::ByteSpan data(r.data.data(), r.data.size());
+  why = "not a signed proposal, chunk, vote or withdrawal";
+  if (r.data.empty()) {
+    return std::nullopt;
+  }
+  switch (r.data[0]) {
+    case ms::kTagProposal:
+      if (const auto p = ms::decode_proposal(net, data)) {
+        if (p->mda != r.recipient) {
+          why = "a proposal for another multisig";
+          return std::nullopt;
+        }
+        return member(p->creator);
+      }
+      break;
+    case ms::kTagChunk:
+      if (const auto c = ms::decode_chunk(net, data)) {
+        return member(c->creator);
+      }
+      break;
+    case ms::kTagVote:
+      if (const auto v = ms::decode_vote(data)) {
+        if (ms::vote_valid(net, *v, cfg->signers)) {
+          return members[v->member];
+        }
+        why = "not signed by a current member";
+        return std::nullopt;
+      }
+      break;
+    case ms::kTagWithdraw:
+      if (const auto w = ms::decode_withdraw(net, data)) {
+        return member(w->creator);
+      }
+      break;
+    default:
+      break;
+  }
+  return std::nullopt;
 }
 
 bool KeeperService::certified(const tier::codec::Certificate& cert) const {

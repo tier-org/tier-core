@@ -998,14 +998,15 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
       break;
     }
     case ms::kTagChunk: {
-      const auto c = ms::decode_chunk(parcel);
+      const auto c = ms::decode_chunk(w.genesis.committee.network_id, parcel);
       if (!c) {
         return false;
       }
       item.kind = "C";
       item.subject = hex_of(c->subject);
-      // Chunks are not signed (the proposal's root checks them): keyed by
-      // their content too, so a forged one cannot take the real one's place.
+      // Signed by whoever made it, which may not be the proposal's creator
+      // (load_proposal takes only the creator's): keyed by content too, so a
+      // stranger's chunk cannot take the real one's place.
       item.key = chunk_key(c->index) + ":" +
                  hex_of(tier::crypto::sha256(tier::crypto::ByteSpan(parcel.data(), parcel.size())));
       set_what("payments of proposal " + item.subject.substr(0, 8));
@@ -1077,46 +1078,40 @@ std::optional<FullProposal> load_proposal(const tier::crypto::Digest256& network
   }
   const std::uint64_t n = f.proposal.payments;
   const std::uint64_t chunks = (n + ms::kChunkPayments - 1) / ms::kChunkPayments;
-  // Every candidate per index of the right size; normally one each (more only
-  // when someone sent forged ones), tried until the payments match the root.
-  std::vector<std::vector<ms::Chunk>> got(chunks);
+  // The creator's chunk for every index, of the right size. Chunks signed by
+  // anyone else are ignored; two different ones by the creator for one index
+  // (it signed both) leave the proposal incomplete: nothing to choose between.
+  std::vector<std::optional<ms::Chunk>> got(chunks);
   for (const auto& it : store.ms_items("", "C", subject_hex)) {
-    auto c = ms::decode_chunk(it.data);
-    if (!c || c->index >= chunks) {
+    auto c = ms::decode_chunk(network_id, it.data);
+    if (!c || c->creator != f.proposal.creator || c->index >= chunks) {
       continue;
     }
     const std::uint64_t want = c->index + 1 < chunks
                                    ? ms::kChunkPayments
                                    : n - std::uint64_t{c->index} * ms::kChunkPayments;
-    if (c->payments.size() == want) {
-      got[c->index].push_back(std::move(*c));
+    if (c->payments.size() != want) {
+      continue;
     }
+    auto& slot = got[c->index];
+    if (slot && ms::chunk_digest(*slot) != ms::chunk_digest(*c)) {
+      return f;
+    }
+    slot = std::move(*c);
   }
-  if (std::any_of(got.begin(), got.end(), [](const auto& v) { return v.empty(); })) {
+  if (std::any_of(got.begin(), got.end(), [](const auto& c) { return !c; })) {
     return f;
   }
-  std::vector<std::size_t> pick(chunks, 0);
-  while (true) {
-    std::vector<ms::Payment> all;
-    all.reserve(n);
-    for (std::uint64_t i = 0; i < chunks; ++i) {
-      const auto& c = got[i][pick[i]];
-      all.insert(all.end(), c.payments.begin(), c.payments.end());
-    }
-    if (ms::payments_match(f.proposal, all)) {
-      f.payments = std::move(all);
-      f.complete = true;
-      return f;
-    }
-    std::uint64_t i = 0;
-    while (i < chunks && ++pick[i] == got[i].size()) {
-      pick[i] = 0;
-      ++i;
-    }
-    if (i == chunks) {
-      return f;
-    }
+  std::vector<ms::Payment> all;
+  all.reserve(n);
+  for (const auto& c : got) {
+    all.insert(all.end(), c->payments.begin(), c->payments.end());
   }
+  if (ms::payments_match(f.proposal, all)) {
+    f.payments = std::move(all);
+    f.complete = true;
+  }
+  return f;
 }
 
 // ---- Assets (tokens) ----

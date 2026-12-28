@@ -241,6 +241,43 @@ void test_store() {
             "messages counted apart from proposals");
     }
   }
+  {
+    // A multisig's proposals charged per member: one member filling its share
+    // leaves the others' untouched.
+    auto q = kp::Store::open("");
+    if (q) {
+      const Digest256 mda = filled(6);
+      const auto key_a = filled(0xAA);
+      const auto key_b = filled(0xBB);
+      const ByteSpan a(key_a.data(), key_a.size());
+      const ByteSpan b(key_b.data(), key_b.size());
+      std::uint32_t n = 0;
+      const auto big = [&]() {
+        kp::Record r;
+        r.type = kp::RecordType::proposal;
+        r.recipient = mda;
+        r.expires = 2000;
+        r.data.assign(kp::kMaxRecordData, 0);
+        for (int i = 0; i < 4; ++i) {
+          r.data[static_cast<std::size_t>(i)] = static_cast<Byte>((n >> (8 * i)) & 0xFF);
+        }
+        ++n;
+        return r;
+      };
+      const std::uint64_t fits = kp::Store::kMaxSignerBytes / kp::kMaxRecordData;
+      bool stored_all = true;
+      for (std::uint64_t i = 0; i < fits; ++i) {
+        stored_all = stored_all && q->put(big(), {}, now, true, a) == PR::stored;
+      }
+      check(stored_all, "a member's records up to its share stored");
+      check(q->put(big(), {}, now, true, a) == PR::full, "past its share: full");
+      check(q->put(big(), {}, now, true, b) == PR::stored, "another member is unaffected");
+      check(q->put(big(), {}, now) == PR::stored, "the multisig's own pool is unaffected");
+      check(q->usage(mda, kp::RecordType::proposal, a) == fits * kp::kMaxRecordData &&
+                q->usage(mda, kp::RecordType::proposal, b) == kp::kMaxRecordData,
+            "usage per member");
+    }
+  }
 
   auto page = s.get(filled(1), 0, now);
   check(page.records.size() == 3 && !page.more, "the recipient's records");
@@ -267,6 +304,8 @@ void test_store() {
   // Expiry.
   s.expire(1600);
   check(!s.has(kp::record_id(m2)) && s.has(kp::record_id(other)), "expired records go");
+  check(s.put(rec(kp::RecordType::message, 1, 2, 3000), {}, 1600) == PR::deleted,
+        "an expired record leaves a tombstone (it does not come back)");
   check(s.get(filled(1), 0, 1600).records.empty(), "nothing left for recipient 1");
 
   // Changes for sync: stores and deletes, filtered by recipient.

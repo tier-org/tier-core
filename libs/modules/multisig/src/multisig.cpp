@@ -1014,6 +1014,17 @@ std::optional<Proposal> decode_proposal(const Digest256& network_id, ByteSpan b)
   }
 }
 
+Digest256 chunk_digest(const Chunk& c) {
+  Encoder e;
+  e.fixed(c.subject);
+  e.u32(c.index);
+  e.count_u16(c.payments.size());
+  for (const auto& p : c.payments) {
+    put_payment(e, p);
+  }
+  return tagged("tier-ms-chunk-v1", e);
+}
+
 Bytes encode_chunk(const Chunk& c) {
   Encoder e;
   e.u8(kTagChunk);
@@ -1023,10 +1034,12 @@ Bytes encode_chunk(const Chunk& c) {
   for (const auto& p : c.payments) {
     put_payment(e, p);
   }
+  e.fixed(c.creator);
+  e.fixed(c.sig);
   return e.take();
 }
 
-std::optional<Chunk> decode_chunk(ByteSpan b) {
+std::optional<Chunk> decode_chunk(const Digest256& network_id, ByteSpan b) {
   try {
     Decoder d(b);
     if (d.u8() != kTagChunk) {
@@ -1040,7 +1053,12 @@ std::optional<Chunk> decode_chunk(ByteSpan b) {
     for (std::size_t i = 0; i < n; ++i) {
       c.payments.push_back(get_payment(d));
     }
+    c.creator = d.fixed<kKeyLen>();
+    c.sig = d.fixed<kSigLen>();
     d.expect_end();
+    if (!verify(network_id, c.creator, chunk_digest(c), c.sig)) {
+      return std::nullopt;
+    }
     return c;
   } catch (const CodecError&) {
     return std::nullopt;

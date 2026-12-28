@@ -372,7 +372,18 @@ void run_multisig(const fs::path& dir) {
   const auto subject = ms::proposal_subject(p);
   const std::string subject_hex = tier::client::to_hex(subject);
   const auto proposal = ms::encode_proposal(p);
-  const auto chunk = ms::encode_chunk(ms::Chunk{subject, 0, pays});
+  // A chunk signed by the proposal's creator (m2), and one with other payments
+  // signed by another member (m1): only the creator's is taken.
+  const auto chunk_by = [&](const NodeIdentity& who, const std::vector<ms::Payment>& chunk_pays,
+                            const tier::crypto::Digest256& subj) {
+    ms::Chunk ch{subj, 0, chunk_pays, who.public_key(), {}};
+    ch.sig = sign_ms(c.version.network_id, who, ms::chunk_digest(ch));
+    return ms::encode_chunk(ch);
+  };
+  const auto chunk = chunk_by(m2, pays, subject);
+  auto other_pays = pays;
+  other_pays[0].output.amount = 1;
+  const auto stranger_chunk = chunk_by(m1, other_pays, subject);
   const auto vote1 = ms::encode_vote(ms::Vote{subject, 0, true, sign_ms(c.version.network_id, m1, subject)});
   const auto vote2 = ms::encode_vote(ms::Vote{subject, 1, true, sign_ms(c.version.network_id, m2, subject)});
   std::string what;
@@ -391,13 +402,37 @@ void run_multisig(const fs::path& dir) {
     check(tier::client::store_coordination(*w1, parcel), "coordination parcel stored");
   }
   check(tier::client::store_coordination(*w1, vote1), "own vote stored");
+  check(tier::client::store_coordination(*w1, stranger_chunk),
+        "a chunk signed by another member is stored (and ignored)");
+  auto tampered_chunk = chunk;
+  tampered_chunk.back() ^= 1;
+  check(!tier::client::store_coordination(*w1, tampered_chunk), "a badly signed chunk refused");
   auto tampered_vote = vote1;
   tampered_vote.back() ^= 1;
   (void)tier::client::store_coordination(*w1, tampered_vote);
   const auto full = tier::client::load_proposal(c.version.network_id, w1->store, mda_hex, subject_hex);
   check(full && full->complete && full->payments.size() == 16 &&
             full->payments[0].output.amount == 1200,
-        "the full proposal is assembled");
+        "the full proposal is assembled from the creator's chunk only");
+  {
+    // The creator signing two different chunks for one index: nothing to
+    // choose between, the proposal stays incomplete.
+    ms::Proposal q = p;
+    q.slot = 78;  // the subject binds the intent (the slot), not the memo
+    const auto q_intent = ms::make_intent(
+        mod.mda, q.slot, ms::split_parts(tier::client::outputs_of(pays), q.part_size));
+    q.root = q_intent.root;
+    q.parts = q_intent.parts;
+    q.sig = sign_ms(c.version.network_id, m2, ms::proposal_digest(q));
+    const auto q_subject = ms::proposal_subject(q);
+    check(tier::client::store_coordination(*w1, ms::encode_proposal(q)) &&
+              tier::client::store_coordination(*w1, chunk_by(m2, pays, q_subject)) &&
+              tier::client::store_coordination(*w1, chunk_by(m2, other_pays, q_subject)),
+          "a proposal and two chunks for one index by its creator stored");
+    const auto eq = tier::client::load_proposal(c.version.network_id, w1->store, mda_hex,
+                                                tier::client::to_hex(q_subject));
+    check(eq && !eq->complete, "two chunks for one index by the creator: incomplete");
+  }
   const auto approvals = tier::client::approvals_of(c.version.network_id, w1->store, *cfg, subject);
   check(approvals.size() == 2, "two valid approvals collected");
 

@@ -44,7 +44,10 @@ multisig's records are read by any current member and deleted by none: they go
 when their coins are spent or they expire). A
 deletion reaches the other keepers together with its proof - the recipient's
 signed ack, or the certified transfer that spent the coins - so one keeper
-cannot delete a record held by the others. Storage is free for now.
+cannot delete a record held by the others. A multisig's coordination records
+(proposals, their payment lists, votes, withdrawals) are taken only when signed
+by a current member, and each member has a share of its own, so a stolen
+member key cannot crowd out the others. Storage is free for now.
 
 A client's message goes to the recipient's keepers when the sender's node
 cannot hand it to the recipient's home node within 20 seconds: the home node is

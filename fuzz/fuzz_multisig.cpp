@@ -92,7 +92,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   (void)ms::decode_config_view(in);
   (void)ms::decode_spend_auth(in);
   (void)ms::decode_proposal(net(), in);
-  (void)ms::decode_chunk(in);
+  (void)ms::decode_chunk(net(), in);
   (void)ms::decode_vote(in);
   (void)ms::decode_withdraw(net(), in);
 

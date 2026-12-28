@@ -116,6 +116,11 @@ class KeeperService {
   // Whether the access's key is the recipient's own (what a delete needs: a
   // multisig's records go when spent or expired, never by one member's ack).
   [[nodiscard]] bool owns_recipient(const tier::keeper::Access& a) const;
+  // The current member of the recipient multisig who signed a proposal
+  // record's parcel (proposal, chunk, vote, withdrawal); std::nullopt with
+  // `why` otherwise.
+  [[nodiscard]] std::optional<tier::crypto::Ed25519PublicKey> proposal_signer(
+      const tier::keeper::Record& r, std::string& why) const;
   // Whether `cert` is a certificate of the current committee.
   [[nodiscard]] bool certified(const tier::codec::Certificate& cert) const;
   // A deletion another keeper synced: applied only if its proof holds.
