@@ -185,6 +185,11 @@ Files of users that do not exist on the target machine are skipped. On a fresh
 server, start and stop tierd once before restoring so systemd creates its state
 directory.
 
+Symbolic links inside a user's `~/.tier` are never followed, by backup or by
+restore: a linked file or directory there is left out of the archive, and a
+restore target that is a link, or lies behind one, is skipped (the plan says
+so) rather than written through it.
+
 The manual procedure below does the same for the node key alone.
 
 The node key is a 32-byte file created on first start. It is the node's

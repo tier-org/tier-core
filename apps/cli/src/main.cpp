@@ -1,7 +1,9 @@
 // tierctl: local admin/diagnostics CLI. Talks to a running tierd over its Unix
 // admin socket (one request, one response) and renders the result. Read-only
 // for now: `tierctl peers` summarizes the node's view and lists infrastructure.
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <pwd.h>
 #include <termios.h>
 #include <sys/un.h>
@@ -1134,31 +1136,42 @@ int cmd_pay(const std::vector<std::string_view>& args) {
 // payee address (pay --to) use; the seed file is what a validator loads as its
 // node identity
 // and what `pay --key` spends with. Offline: touches no tierd and no network.
-// Generate a fresh Ed25519 identity, write its 32-byte seed to `path` (0600),
-// and return its 64-hex public key. nullopt (with a diagnostic under `cmd`) on a
+// Generate a fresh Ed25519 identity, write its 32-byte seed to a new file at
+// `path` (0600; an existing file is refused), and return its 64-hex public key. nullopt (with a diagnostic under `cmd`) on a
 // write failure. Shared by `keygen` and `wallet id new`.
 std::optional<std::string> create_identity_file(const std::string& path,
                                                 const char* cmd) {
   const auto identity = tier::crypto::NodeIdentity::generate();
   const auto& seed = identity.seed();
-  {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-      std::fprintf(stderr, "%s: cannot write %s\n", cmd, path.c_str());
-      return std::nullopt;
+  // Created 0600 from the start (no window at the umask's mode), never over an
+  // existing file (that may be another key) and never through a symlink.
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        S_IRUSR | S_IWUSR);
+  if (fd < 0) {
+    const int e = errno;
+    std::fprintf(stderr, "%s: cannot create %s: %s%s\n", cmd, path.c_str(), std::strerror(e),
+                 e == EEXIST ? " (not overwriting an existing file)" : "");
+    return std::nullopt;
+  }
+  bool ok = ::fchmod(fd, S_IRUSR | S_IWUSR) == 0;  // the mode even under an odd umask
+  std::size_t done = 0;
+  while (ok && done < seed.size()) {
+    const ssize_t w = ::write(fd, seed.data() + done, seed.size() - done);
+    if (w < 0 && errno == EINTR) {
+      continue;
     }
-    out.write(reinterpret_cast<const char*>(seed.data()),
-              static_cast<std::streamsize>(seed.size()));
-    if (!out) {
-      std::fprintf(stderr, "%s: write failed %s\n", cmd, path.c_str());
-      return std::nullopt;
+    ok = w > 0;
+    if (ok) {
+      done += static_cast<std::size_t>(w);
     }
   }
-  std::error_code ec;
-  std::filesystem::permissions(
-      path,
-      std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
-      std::filesystem::perm_options::replace, ec);
+  ok = ok && ::fsync(fd) == 0;
+  ok = (::close(fd) == 0) && ok;
+  if (!ok) {
+    std::fprintf(stderr, "%s: write failed %s\n", cmd, path.c_str());
+    (void)::unlink(path.c_str());
+    return std::nullopt;
+  }
 
   std::string hex;
   hex.reserve(64);
@@ -2404,9 +2417,9 @@ int usage() {
       "commit\n"
       "                             (network from TIER_NETWORK; genesis via "
       "TIER_GENESIS)\n"
-      "  keygen <seed-out>          write a fresh 32-byte Ed25519 seed (0600) "
-      "and\n"
-      "                             print its 64-hex public key (offline)\n"
+      "  keygen <seed-out>          write a fresh 32-byte Ed25519 seed to a new\n"
+      "                             file (0600; never overwrites) and print its\n"
+      "                             64-hex public key (offline)\n"
       "  genesis show <file> [--network <name>]\n"
       "                             parse a genesis JSON file and print its "
       "network_id,\n"

@@ -101,6 +101,139 @@ bool write_file(const fs::path& p, std::span<const Byte> data, mode_t mode) {
   return ::close(fd) == 0 && ok;
 }
 
+// ---- Paths in a user's home --------------------------------------------------
+// Backup and restore run as root, and a user owns everything under their home:
+// a symlink planted there must not make root read or write a file elsewhere.
+// So below the home (opened as is) every level is opened with O_NOFOLLOW from
+// the one above, and files are read, created and renamed relative to the open
+// directory; nothing is resolved by name again in between.
+
+class Fd {
+ public:
+  explicit Fd(int fd = -1) : fd_(fd) {}
+  Fd(const Fd&) = delete;
+  Fd& operator=(const Fd&) = delete;
+  Fd(Fd&& o) noexcept : fd_(o.fd_) { o.fd_ = -1; }
+  Fd& operator=(Fd&& o) noexcept {
+    if (this != &o) {
+      reset();
+      fd_ = o.fd_;
+      o.fd_ = -1;
+    }
+    return *this;
+  }
+  ~Fd() { reset(); }
+  [[nodiscard]] int get() const { return fd_; }
+  [[nodiscard]] bool ok() const { return fd_ >= 0; }
+
+ private:
+  void reset() {
+    if (fd_ >= 0) {
+      (void)::close(fd_);
+      fd_ = -1;
+    }
+  }
+  int fd_;
+};
+
+struct Owner {
+  uid_t uid = 0;
+  gid_t gid = 0;
+};
+
+// The directory `rel` (relative, no ".." - archive names are checked by
+// safe_relative) under `base`. Missing levels are made 0700 when `create`,
+// owned by `owner` if given. Invalid on failure (errno set).
+Fd open_dir_under(const fs::path& base, const fs::path& rel, bool create,
+                  const std::optional<Owner>& owner) {
+  Fd dir(::open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  for (const auto& part : rel) {
+    if (!dir.ok()) {
+      break;
+    }
+    const std::string name = part.string();
+    if (name.empty() || name == ".") {
+      continue;
+    }
+    if (name == "..") {
+      errno = EINVAL;
+      return Fd();
+    }
+    int fd = ::openat(dir.get(), name.c_str(),
+                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT && create) {
+      if (::mkdirat(dir.get(), name.c_str(), 0700) != 0 && errno != EEXIST) {
+        return Fd();
+      }
+      fd = ::openat(dir.get(), name.c_str(),
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (fd >= 0 && owner && ::fchown(fd, owner->uid, owner->gid) != 0) {
+        (void)::close(fd);
+        return Fd();
+      }
+    }
+    dir = Fd(fd);
+  }
+  return dir;
+}
+
+// A regular file `name` in `dir`, not through a symlink. nullopt if absent,
+// not regular or unreadable.
+std::optional<std::vector<Byte>> read_at(int dir, const std::string& name) {
+  Fd fd(::openat(dir, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+  struct stat st {};
+  if (!fd.ok() || ::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    return std::nullopt;
+  }
+  std::vector<Byte> out;
+  std::array<Byte, 65536> buf{};
+  for (;;) {
+    const ssize_t n = ::read(fd.get(), buf.data(), buf.size());
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n < 0) {
+      return std::nullopt;
+    }
+    if (n == 0) {
+      return out;
+    }
+    out.insert(out.end(), buf.begin(), buf.begin() + n);
+  }
+}
+
+// Write `data` to a new file `name` in `dir` (never through a symlink or over
+// an existing file), mode and owner set on the open file.
+bool create_at(int dir, const std::string& name, std::span<const Byte> data,
+               mode_t mode, const std::optional<Owner>& owner) {
+  Fd fd(::openat(dir, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                 mode));
+  if (!fd.ok()) {
+    return false;
+  }
+  bool ok = ::fchmod(fd.get(), mode) == 0;
+  if (ok && owner) {
+    ok = ::fchown(fd.get(), owner->uid, owner->gid) == 0;
+    ok = ok && ::fchmod(fd.get(), mode) == 0;  // chown clears setuid/setgid bits
+  }
+  std::size_t off = 0;
+  while (ok && off < data.size()) {
+    const ssize_t n = ::write(fd.get(), data.data() + off, data.size() - off);
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    ok = n > 0;
+    if (ok) {
+      off += static_cast<std::size_t>(n);
+    }
+  }
+  ok = ok && ::fsync(fd.get()) == 0;
+  if (!ok) {
+    (void)::unlinkat(dir, name.c_str(), 0);
+  }
+  return ok;
+}
+
 tier::crypto::AeadKey derive_key(const std::string& passphrase,
                                  std::span<const Byte> salt,
                                  std::uint32_t iterations) {
@@ -437,6 +570,10 @@ struct Source {
   Entry entry;
   fs::path path;
   Method method = Method::copy;
+  // Set for a file in a user's home: read only through open_dir_under(home, ..)
+  // and O_NOFOLLOW, or (sqlite) with that user's ids (path is home / rel).
+  std::optional<HomeUser> user;
+  fs::path rel;
 };
 
 std::string owner_name(uid_t uid) {
@@ -469,9 +606,12 @@ bool ends_with(const std::string& s, std::string_view suffix) {
 }
 
 void add_source(std::vector<Source>& out, Category cat, const fs::path& p,
-                const std::string& name, Method method) {
+                const std::string& name, Method method,
+                const std::optional<HomeUser>& user = std::nullopt) {
   struct stat st {};
-  if (::stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+  // In a home: no symlinks (lstat); system paths are root's own.
+  if ((user ? ::lstat(p.c_str(), &st) : ::stat(p.c_str(), &st)) != 0 ||
+      !S_ISREG(st.st_mode)) {
     return;
   }
   Source s;
@@ -482,6 +622,13 @@ void add_source(std::vector<Source>& out, Category cat, const fs::path& p,
   s.entry.name = name;
   s.path = p;
   s.method = method;
+  if (user) {
+    s.user = *user;
+    s.rel = p.lexically_relative(user->home);
+    if (s.rel.empty() || *s.rel.begin() == "..") {
+      return;
+    }
+  }
   out.push_back(std::move(s));
 }
 
@@ -510,12 +657,19 @@ void add_tree(std::vector<Source>& out, Category cat, const fs::path& dir,
   }
 }
 
-// Files directly in `dir` whose name ends with `suffix`.
+// Files directly in `dir` whose name ends with `suffix`. Under a user's
+// `home`, `dir` and every level between them must be real directories.
 void add_matching(std::vector<Source>& out, Category cat, const fs::path& dir,
-                  std::string_view suffix, const std::string& prefix) {
+                  std::string_view suffix, const std::string& prefix,
+                  const std::optional<HomeUser>& user = std::nullopt) {
   std::error_code ec;
   if (!fs::is_directory(dir, ec)) {
     return;
+  }
+  if (user && !open_dir_under(user->home, dir.lexically_relative(user->home), false,
+                              std::nullopt)
+                   .ok()) {
+    return;  // a symlinked level in the user's home: not followed
   }
   std::vector<fs::path> files;
   for (const auto& de : fs::directory_iterator(dir, ec)) {
@@ -527,7 +681,7 @@ void add_matching(std::vector<Source>& out, Category cat, const fs::path& dir,
   std::sort(files.begin(), files.end());
   for (const auto& f : files) {
     add_source(out, cat, f, prefix + f.filename().string(),
-               method_for(f.filename().string()));
+               method_for(f.filename().string()), user);
   }
 }
 
@@ -557,20 +711,21 @@ std::vector<Source> collect(const BackupOptions& opt) {
     add_tree(out, Category::agent, opt.layout.agent_dir, "agent/");
   }
   for (const auto& u : opt.users) {
+    const std::optional<HomeUser> home = u;
     const fs::path t = fs::path(u.home) / ".tier";
     const std::string pre = "home/" + u.name + "/";
     if (has(Category::wallet)) {
       add_matching(out, Category::wallet, t / "wallet" / "keystore", ".json",
-                   pre + "wallet/keystore/");
-      add_matching(out, Category::wallet, t / "wallet", ".db", pre + "wallet/");
+                   pre + "wallet/keystore/", home);
+      add_matching(out, Category::wallet, t / "wallet", ".db", pre + "wallet/", home);
     }
     if (has(Category::messenger)) {
       add_matching(out, Category::messenger, t / "messenger" / "keystore", ".json",
-                   pre + "messenger/keystore/");
+                   pre + "messenger/keystore/", home);
     }
     if (has(Category::history)) {
       add_matching(out, Category::history, t / "messenger", ".db",
-                   pre + "messenger/");
+                   pre + "messenger/", home);
     }
   }
   return out;
@@ -656,6 +811,61 @@ class Staging {
  private:
   fs::path dir_;
 };
+
+// Run `f` with the effective uid, gid and groups of `user` when we are root,
+// so the kernel checks its file accesses as that user's; as is otherwise (a
+// non-root caller acts on its own files anyway). Not restoring root's ids
+// afterwards would leave the rest of the run wrong: that aborts.
+template <class F>
+bool as_user(const HomeUser& user, const F& f) {
+  if (::geteuid() != 0) {
+    return f();
+  }
+  const int n = ::getgroups(0, nullptr);
+  std::vector<gid_t> groups(n > 0 ? static_cast<std::size_t>(n) : 0);
+  if (n > 0 && ::getgroups(n, groups.data()) != n) {
+    return false;
+  }
+  const gid_t egid = ::getegid();
+  const std::array<gid_t, 1> one{user.gid};
+  const bool ok = ::setgroups(one.size(), one.data()) == 0 && ::setegid(user.gid) == 0 &&
+                  ::seteuid(user.uid) == 0;
+  bool r = false;
+  if (ok) {
+    r = f();
+  }
+  if (::seteuid(0) != 0 || ::setegid(egid) != 0 ||
+      ::setgroups(groups.size(), groups.data()) != 0) {
+    std::fputs("tierctl: cannot restore root's ids; stopping\n", stderr);
+    std::abort();
+  }
+  return ok && r;
+}
+
+// sqlite_copy of a database in `user`'s home, read with their ids. The copy is
+// written in a directory of theirs inside the private staging directory (not
+// reachable by them: staging is root's, 0700), then moved to `staged`.
+bool sqlite_copy_as(const HomeUser& user, const fs::path& src, const Staging& staging,
+                    std::size_t index, const fs::path& staged, std::string& err) {
+  const fs::path box = staging.file(index).string() + ".u";
+  if (::mkdir(box.c_str(), 0700) != 0 ||
+      (::geteuid() == 0 && ::chown(box.c_str(), user.uid, user.gid) != 0)) {
+    err = "cannot stage " + src.string();
+    return false;
+  }
+  const fs::path tmp = box / "db";
+  const bool ok = as_user(user, [&] { return sqlite_copy(src, tmp, err); });
+  std::error_code ec;
+  if (ok) {
+    fs::rename(tmp, staged, ec);
+  }
+  fs::remove_all(box, ec);
+  if (ok && !fs::exists(staged, ec)) {
+    err = "cannot stage " + src.string();
+    return false;
+  }
+  return ok;
+}
 
 // --- restore helpers -----------------------------------------------------------
 
@@ -762,6 +972,64 @@ void owner_ids(const Entry& e, const std::optional<HomeUser>& user, uid_t& uid,
   if (const group* gr = ::getgrnam(e.group.c_str()); gr != nullptr) {
     gid = gr->gr_gid;
   }
+}
+
+// What is at a restore target now. A home target is looked at without
+// following symlinks: a symlinked level, or anything but a regular file at the
+// name, is `other` and is left alone.
+enum class Have : std::uint8_t { none, file, other };
+struct Existing {
+  Have have = Have::none;
+  std::optional<std::string> sha256;
+};
+
+Existing existing_at(const fs::path& path, const std::optional<HomeUser>& user) {
+  Existing x;
+  std::error_code ec;
+  if (!user) {
+    if (fs::exists(path, ec)) {
+      x.have = Have::file;
+      x.sha256 = file_sha256(path);
+    }
+    return x;
+  }
+  const fs::path rel = path.lexically_relative(user->home);
+  if (rel.empty() || *rel.begin() == "..") {
+    x.have = Have::other;
+    return x;
+  }
+  const Fd dir = open_dir_under(user->home, rel.parent_path(), false, std::nullopt);
+  if (!dir.ok()) {
+    x.have = errno == ENOENT ? Have::none : Have::other;
+    return x;
+  }
+  struct stat st {};
+  if (::fstatat(dir.get(), rel.filename().c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+    x.have = errno == ENOENT ? Have::none : Have::other;
+    return x;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    x.have = Have::other;
+    return x;
+  }
+  x.have = Have::file;
+  if (const auto data = read_at(dir.get(), rel.filename().string())) {
+    x.sha256 = hex_of(tier::crypto::sha256(*data));
+  }
+  return x;
+}
+
+// move_aside in an open directory (no names resolved through symlinks).
+bool move_aside_at(int dir, const std::string& name, const std::string& stamp) {
+  for (const char* side : {"", "-wal", "-shm", "-journal", "-lock"}) {
+    const std::string from = name + side;
+    struct stat st {};
+    if (::fstatat(dir, from.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+        ::renameat(dir, from.c_str(), dir, (from + ".bak-" + stamp).c_str()) != 0) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Move a file and its DB side files aside as <name>.bak-<ts>.
@@ -924,18 +1192,32 @@ bool create_backup(const BackupOptions& opt, const std::string& out_path,
     auto& s = sources[i];
     const fs::path staged = staging.file(i);
     bool ok = false;
+    // A file in a user's home: a plain file is read through its open directory
+    // (open_dir_under, O_NOFOLLOW); a database is copied with the user's own ids
+    // (as_user), so the kernel refuses whatever a symlink of theirs points to.
     switch (s.method) {
       case Method::copy: {
-        const auto data = read_file(s.path);
+        std::optional<std::vector<Byte>> data;
+        if (s.user) {
+          const Fd dir =
+              open_dir_under(s.user->home, s.rel.parent_path(), false, std::nullopt);
+          if (dir.ok()) {
+            data = read_at(dir.get(), s.rel.filename().string());
+          }
+        } else {
+          data = read_file(s.path);
+        }
         if (!data) {
-          err = "cannot read " + s.path.string() + " (run as root?)";
+          err = "cannot read " + s.path.string() +
+                (s.user ? " (a symbolic link in a home is not followed)" : " (run as root?)");
           return false;
         }
         ok = write_file(staged, *data, 0600);
         break;
       }
       case Method::sqlite:
-        ok = sqlite_copy(s.path, staged, err);
+        ok = s.user ? sqlite_copy_as(*s.user, s.path, staging, i, staged, err)
+                    : sqlite_copy(s.path, staged, err);
         break;
       case Method::lmdb:
         ok = lmdb_copy(s.path, staged, err);
@@ -1006,6 +1288,62 @@ bool create_backup(const BackupOptions& opt, const std::string& out_path,
   }
   return true;
 }
+
+namespace {
+
+// Put a staged file in place in a user's home: directories below the home
+// opened (and made) with O_NOFOLLOW, the file created, aside-moved and renamed
+// in that open directory, mode and owner set on the open file.
+bool restore_home_file(const Entry& e, const Target& t, bool set_owner, bool replace,
+                       const fs::path& staged, const std::string& stamp,
+                       std::string& err) {
+  const fs::path rel = t.path.lexically_relative(t.user->home);
+  if (rel.empty() || *rel.begin() == "..") {
+    err = "cannot place " + t.path.string();
+    return false;
+  }
+  std::optional<Owner> dir_owner;
+  std::optional<Owner> file_owner;
+  if (set_owner) {
+    dir_owner = Owner{t.user->uid, t.user->gid};
+    Owner o;
+    owner_ids(e, t.user, o.uid, o.gid);
+    file_owner = o;
+  }
+  // A home not there yet is made as before (its parents are not the user's).
+  std::error_code hec;
+  if (!fs::exists(t.user->home, hec) &&
+      !make_parents(fs::path(t.user->home) / ".", t.user, set_owner)) {
+    err = "cannot create the home " + t.user->home;
+    return false;
+  }
+  const Fd dir = open_dir_under(t.user->home, rel.parent_path(), true, dir_owner);
+  if (!dir.ok()) {
+    err = "cannot open the directory for " + t.path.string() + ": " +
+          std::strerror(errno) + " (a symbolic link in the home is not followed)";
+    return false;
+  }
+  const auto data = read_file(staged);
+  const std::string name = rel.filename().string();
+  const std::string tmp = name + ".tmp-" + std::to_string(::getpid());
+  (void)::unlinkat(dir.get(), tmp.c_str(), 0);  // a leftover (or planted) name
+  if (!data || !create_at(dir.get(), tmp, *data, static_cast<mode_t>(e.mode), file_owner)) {
+    err = "cannot write " + (t.path.parent_path() / tmp).string();
+    return false;
+  }
+  if (replace && !move_aside_at(dir.get(), name, stamp)) {
+    (void)::unlinkat(dir.get(), tmp.c_str(), 0);
+    err = "cannot move the existing " + t.path.string() + " aside";
+    return false;
+  }
+  if (::renameat(dir.get(), tmp.c_str(), dir.get(), name.c_str()) != 0) {
+    err = "cannot put " + t.path.string() + " in place: " + std::strerror(errno);
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
 
 bool restore_backup(const std::string& archive_path, const RestoreOptions& opt,
                     std::FILE* log, RestoreReport& report, std::string& err) {
@@ -1093,10 +1431,12 @@ bool restore_backup(const std::string& archive_path, const RestoreOptions& opt,
     if (!s.target.skip_reason.empty()) {
       s.why = s.target.skip_reason;
     } else {
-      std::error_code ec;
-      if (!fs::exists(s.target.path, ec)) {
+      const Existing x = existing_at(s.target.path, s.target.user);
+      if (x.have == Have::none) {
         s.action = Action::create;
-      } else if (file_sha256(s.target.path) == e.sha256) {
+      } else if (x.have == Have::other) {
+        s.why = "not a regular file, or behind a symbolic link in the home; left alone";
+      } else if (x.sha256 == e.sha256) {
         s.action = Action::same;
       } else if (opt.override_existing) {
         s.action = Action::replace;
@@ -1164,6 +1504,18 @@ bool restore_backup(const std::string& archive_path, const RestoreOptions& opt,
       continue;
     }
     const fs::path& target = s.target.path;
+    if (s.target.user) {
+      if (!restore_home_file(e, s.target, opt.set_owner, s.action == Action::replace,
+                             staging.file(s.index), stamp, err)) {
+        return false;
+      }
+      if (s.action == Action::create) {
+        ++report.created;
+      } else {
+        ++report.replaced;
+      }
+      continue;
+    }
     if (!make_parents(target, s.target.user, opt.set_owner)) {
       err = "cannot create the directory for " + target.string();
       return false;

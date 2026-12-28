@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -468,6 +469,37 @@ void test_equivocation_safety() {
   check(h.reps[3]->last_committed_seq() == 0, "equivocation: B never commits");
 }
 
+// One Byzantine view-change claiming last_committed_seq = 2^64-1 must not decide
+// the carried slot: the base is the highest seq more than a third of the weight
+// vouches for. Member 0 (the view-0 leader) is the faulty one: silent, except a
+// signed view-change to view 1 with the absurd claim, delivered first to the
+// view-1 leader so that it is in the new view's set.
+void test_carry_ignores_lone_high_claim() {
+  Harness h(4);
+  h.crashed[0] = true;
+  h.submit_all(be64_bytes(9));
+
+  cns::ViewChange vc;
+  vc.committee_number = h.committee.number;
+  vc.committee_hash = tier::codec::committee_version_hash(h.committee);
+  vc.new_view = 1;
+  vc.sender_index = 0;
+  vc.last_committed_seq = std::numeric_limits<std::uint64_t>::max();
+  vc.has_prepared = false;
+  const std::vector<Byte> s = h.ids[0].signer().sign(cns::viewchange_signing_input(vc));
+  std::copy(s.begin(), s.end(), vc.sig.begin());
+  h.reps[1]->handle(h.now, 0, cns::encode_view_change(vc));
+
+  // One timeout: view 1 must be installed and commit, not stall on the claim.
+  h.advance_and_tick(std::chrono::milliseconds(150));
+  bool ok = true;
+  for (std::size_t i = 1; i < h.n; ++i) {
+    ok = ok && h.reps[i]->last_committed_seq() == 1 && h.value[i] == 9 &&
+         h.reps[i]->view() == 1;
+  }
+  check(ok, "carry: a lone 2^64-1 claim does not stall the new view");
+}
+
 // Canonical round-trip (encode(decode(x)) == x) and trailing-byte reject for the
 // commit, view-change and new-view messages (preprepare/prepare are covered in
 // test_codec_roundtrip).
@@ -589,6 +621,7 @@ int main() {
   test_progress_restarts_timer();
   test_leader_crash_recovery();
   test_carry_forward_safety();
+  test_carry_ignores_lone_high_claim();
   test_equivocation_safety();
   test_forged_signature();
   test_duplicate_delivery();

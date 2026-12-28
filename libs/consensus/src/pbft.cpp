@@ -1,8 +1,10 @@
 #include "tier/consensus/pbft.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <set>
 #include <utility>
+#include <vector>
 
 #include "tier/codec/committee.hpp"
 #include "tier/crypto/ed25519.hpp"
@@ -412,9 +414,29 @@ bool PbftReplica::verify_prepared_proof(const PreparedProof& p) const {
 PbftReplica::Carry PbftReplica::compute_carry(
     const std::vector<ViewChange>& vcs) const {
   Carry carry;
-  std::uint64_t base = 0;
+  // The base is the highest committed seq that more than a third of the weight
+  // vouches for (so at least one honest replica reached it): one replica's
+  // claim alone, e.g. 2^64-1, would move the carried slot past every honest
+  // replica (or wrap it to 0) and stall the view. Same set -> same base on
+  // every replica.
+  std::vector<std::pair<std::uint64_t, std::uint16_t>> claims;
+  claims.reserve(vcs.size());
   for (const auto& vc : vcs) {
-    base = std::max(base, vc.last_committed_seq);
+    claims.emplace_back(vc.last_committed_seq, vc.sender_index);
+  }
+  std::sort(claims.begin(), claims.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+  std::uint64_t base = 0;
+  std::uint64_t weight = 0;
+  for (const auto& [seq, sender] : claims) {
+    weight += weight_of(sender);
+    if (exceeds_one_third(weight)) {
+      base = seq;
+      break;
+    }
+  }
+  if (base == std::numeric_limits<std::uint64_t>::max()) {
+    return carry;  // carried_seq 0 matches no replica: the view is not adopted
   }
   carry.carried_seq = base + 1;
   std::uint64_t best_view = 0;

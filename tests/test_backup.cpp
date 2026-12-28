@@ -182,6 +182,9 @@ int main() {
   const std::string archive = (base / "full.tbk").string();
   std::string err;
   check(tier::backup::create_backup(bo, archive, nullptr, err), "full backup written");
+  if (!err.empty()) {
+    std::fprintf(stderr, "  create_backup: %s\n", err.c_str());
+  }
   check(!tier::backup::create_backup(bo, archive, nullptr, err),
         "backup never overwrites an existing archive");
   check(get(archive).find("NODEKEY") == std::string::npos,
@@ -309,6 +312,66 @@ int main() {
           "plain archive restores without a passphrase");
     check(!fs::exists(base / "p/var/lib/tier/node_key"),
           "only the selected category was archived");
+  }
+
+  // Symbolic links in a user's home (theirs to plant; backup and restore run as
+  // root) are not followed: not to read a file elsewhere into the archive, not
+  // to write a restored one elsewhere.
+  {
+    const fs::path out = base / "outside";
+    put(out / "secret.json", "SECRET-FILE");
+    put(out / "ks/x.json", "SECRET-DIR");
+    make_sqlite(out / "other.db", "SECRET-DB");
+    const fs::path mal = base / "m/home/mallory";
+    put(mal / ".tier/wallet/keystore/ok.json", "MALLORY-OK");
+    fs::create_symlink(out / "secret.json", mal / ".tier/wallet/keystore/k.json");
+    fs::create_symlink(out / "other.db", mal / ".tier/wallet/w.db");
+    fs::create_directories(mal / ".tier/messenger");
+    fs::create_symlink(out / "ks", mal / ".tier/messenger/keystore");
+    tier::backup::BackupOptions mo;
+    mo.categories = {Category::wallet, Category::messenger};
+    mo.layout = layout_at(base / "m");
+    mo.users = {user_at("mallory", mal)};
+    mo.host = "m";
+    mo.tier_version = "0.0.0";
+    const std::string marc = (base / "mallory.tbk").string();
+    check(tier::backup::create_backup(mo, marc, nullptr, err), "symlinks: backup written");
+    const std::string text = get(marc);
+    check(text.find("MALLORY-OK") != std::string::npos,
+          "symlinks: the user's real file is archived");
+    check(text.find("SECRET-FILE") == std::string::npos &&
+              text.find("SECRET-DIR") == std::string::npos &&
+              text.find("SECRET-DB") == std::string::npos,
+          "symlinks: nothing a home symlink points to is archived");
+
+    // Restore of alice's wallet (the plain archive) into a home where the
+    // wallet directory is a symlink elsewhere and a keystore file is a symlink.
+    const fs::path home = base / "r/home/alice";
+    const fs::path trap = base / "trap";
+    fs::create_directories(trap);
+    fs::create_directories(home / ".tier");
+    fs::create_symlink(trap, home / ".tier/wallet");
+    auto o = restore_opts(base / "r", home, "unused");
+    o.passphrase = nullptr;
+    o.categories = {Category::wallet};
+    const std::string plain = (base / "plain.tbk").string();
+    // The archive: alice's keystore and wallet DB, and bob's keystore (no bob
+    // here: always skipped).
+    check(restore(plain, o, rep, err) && rep.created == 0 && rep.skipped == 3,
+          "symlinks: a symlinked wallet directory is left alone");
+    check(fs::is_empty(trap), "symlinks: nothing written where it points");
+
+    fs::remove(home / ".tier/wallet");
+    put(home / ".tier/wallet/mainnet.db.keep", "x");  // the directory, for real
+    fs::create_directories(home / ".tier/wallet/keystore");
+    fs::create_symlink(out / "secret.json", home / ".tier/wallet/keystore/main.json");
+    o.override_existing = true;
+    check(restore(plain, o, rep, err) && rep.created == 1 && rep.skipped == 2,
+          "symlinks: a symlinked target file is left alone, the other created");
+    check(get(out / "secret.json") == "SECRET-FILE",
+          "symlinks: the file a target symlink points to is untouched");
+    check(fs::is_symlink(home / ".tier/wallet/keystore/main.json"),
+          "symlinks: the symlink itself is not replaced either");
   }
 
   fs::remove_all(base);
