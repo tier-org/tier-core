@@ -17,7 +17,9 @@ namespace tier::keeper {
 // next number of one sequence, so another keeper syncs by asking for the
 // changes after the last number it saw. A deleted record leaves a tombstone
 // for longer than any record lives, so a sync from a keeper that has not
-// deleted it yet does not bring it back.
+// deleted it yet does not bring it back. A tombstone keeps the proof of its
+// deletion (see Change), each proof stored once; a tombstone with none (an
+// expiry) is not synced.
 class Store {
  public:
   // A recipient's messages and proposals together (utxo records do not count:
@@ -42,11 +44,15 @@ class Store {
   // The recipient's live records after sequence number `from`, one page.
   [[nodiscard]] Page get(const Digest256& recipient, std::uint64_t from,
                          std::uint64_t now) const;
-  // Delete the recipient's records among `ids`; returns how many went.
+  // Delete the recipient's records among `ids`, `proof` (the recipient's signed
+  // ack) on their tombstones; returns how many went.
   std::size_t ack(const Digest256& recipient, const std::vector<Digest256>& ids,
-                  std::uint64_t now);
-  // These coins were spent: a record whose coins are all spent goes.
-  void spent(const std::vector<Digest256>& coins, std::uint64_t now);
+                  std::uint64_t now, ByteSpan proof);
+  // These coins were spent: a record whose coins are all spent goes, `proof`
+  // (the certified transfer spending them, a bare commit) on its tombstone; a
+  // held coin of a record that stays gets a tombstone of its own (under the
+  // coin id) with the proof, so the spend syncs as well.
+  void spent(const std::vector<Digest256>& coins, std::uint64_t now, ByteSpan proof);
 
   // A coin this store holds (not spent as far as it knows) and its record.
   struct HeldCoin {
@@ -69,8 +75,10 @@ class Store {
   // cursor moves past the ones it skips too).
   [[nodiscard]] Changes changes_after(std::uint64_t from, std::uint64_t now,
                                       const std::function<bool(const Digest256&)>& wanted) const;
-  // Another keeper deleted this record (a stored one comes in through put()).
-  void apply_delete(const Digest256& id, const Digest256& recipient, std::uint64_t now);
+  // Another keeper deleted this record (a stored one comes in through put()),
+  // and the caller checked `proof`, which goes on the tombstone.
+  void apply_delete(const Digest256& id, const Digest256& recipient, std::uint64_t now,
+                    ByteSpan proof);
 
   [[nodiscard]] std::uint64_t cursor(const Ed25519PublicKey& peer) const;
   void set_cursor(const Ed25519PublicKey& peer, std::uint64_t seq);
@@ -81,7 +89,11 @@ class Store {
  private:
   explicit Store(sqlite3* db) : db_(db) {}
   std::uint64_t next_seq();
-  void delete_record(const Digest256& id, const Digest256& recipient, std::uint64_t now);
+  void delete_record(const Digest256& id, const Digest256& recipient, std::uint64_t now,
+                     ByteSpan proof);
+  // A tombstone for `id` (a record, or a spent coin) with `proof`.
+  void record_tomb(const Digest256& id, const Digest256& recipient, std::uint64_t now,
+                   ByteSpan proof);
   sqlite3* db_ = nullptr;
 };
 

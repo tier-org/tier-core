@@ -39,8 +39,10 @@ the committee the role does nothing (an explicit `roles` list needs `keeper`
 for the same effect). Each record is kept by the 7 keepers
 ranked highest for its recipient (rendezvous hashing over the keeper set), and
 keepers sync with each other. Records are signed objects, so a keeper can lose
-one but not forge one; reads and deletes are signed by the recipient. Storage
-is free for now.
+one but not forge one; reads and deletes are signed by the recipient. A
+deletion reaches the other keepers together with its proof - the recipient's
+signed ack, or the certified transfer that spent the coins - so one keeper
+cannot delete a record held by the others. Storage is free for now.
 
 A client's message goes to the recipient's keepers when the sender's node
 cannot hand it to the recipient's home node within 20 seconds: the home node is

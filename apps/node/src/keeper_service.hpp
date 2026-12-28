@@ -110,6 +110,14 @@ class KeeperService {
   // Store a record after checking it; "" when stored (or already held), else why not.
   std::string accept(const tier::keeper::Record& r, bool from_keeper);
   [[nodiscard]] bool may_access(const tier::keeper::Access& a) const;
+  // Whether the access's key acts for its recipient (the recipient's own key,
+  // or a current member of the multisig it is); no time check.
+  [[nodiscard]] bool acts_for_recipient(const tier::keeper::Access& a) const;
+  // Whether `cert` is a certificate of the current committee.
+  [[nodiscard]] bool certified(const tier::codec::Certificate& cert) const;
+  // A deletion another keeper synced: applied only if its proof holds.
+  void apply_synced_delete(const tier::keeper::Change& ch, std::span<const Byte> proof,
+                           std::uint64_t now);
   // The coins of the recipient a utxo record holds (empty: none / invalid).
   [[nodiscard]] std::vector<tier::crypto::Digest256> recipient_coins(
       const tier::keeper::Record& r) const;

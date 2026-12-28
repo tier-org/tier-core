@@ -116,6 +116,12 @@ struct Access {
 // Decodes and checks the signature for `network` (not who may read: the
 // keeper's job).
 [[nodiscard]] std::optional<Access> decode_access(std::string_view network, ByteSpan b);
+// A deletion proof that is a signed ack, for `network`, of record `id` under
+// `recipient`; std::nullopt otherwise. Not checked: whether the signing key
+// may act for the recipient (the keeper's job), nor the access window (an ack
+// deletes only what it names, so an old one proves as much as a fresh one).
+[[nodiscard]] std::optional<Access> ack_proof(std::string_view network, ByteSpan proof,
+                                              const Digest256& id, const Digest256& recipient);
 
 // A page of a recipient's records from one keeper.
 struct Page {
@@ -142,18 +148,25 @@ enum class Kind : std::uint8_t {
 };
 
 // One change in a keeper's log, for keeper-to-keeper sync: a stored record or
-// a deleted one.
+// a deleted one. A deletion travels with its proof, so a keeper never deletes
+// on another keeper's word: the recipient's signed ack naming the record (an
+// encoded Access, op kAccessAck), or a certified transfer spending its coins
+// (a bare commit, see kBareCommitTag). A deletion with no proof (an expiry,
+// which every keeper does by its own clock) is not synced.
+inline constexpr std::uint32_t kNoProof = 0xFFFFFFFF;
 struct Change {
   std::uint64_t seq = 0;
   bool deleted = false;
   Record record;           // when stored
   Digest256 id{};          // when deleted
   Digest256 recipient{};   // when deleted
+  std::uint32_t proof = kNoProof;  // when deleted: an index into Changes::proofs
 };
 struct Changes {
   std::uint64_t next = 0;
   bool more = false;
   std::vector<Change> changes;
+  std::vector<Bytes> proofs;  // each once, however many deletions it proves
 };
 [[nodiscard]] Bytes encode_changes(const Changes& c);
 [[nodiscard]] std::optional<Changes> decode_changes(ByteSpan b);

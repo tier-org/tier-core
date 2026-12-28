@@ -1,11 +1,16 @@
 // Keepers (libs/keeper): record ids and codecs, rendezvous placement, signed
 // access, the bare commit, peer frames, and the SQLite store (put / get pages /
-// ack / spent / expire / tombstones / keeper-to-keeper changes / cursors).
+// ack / spent / expire / tombstones / keeper-to-keeper changes with deletion
+// proofs / cursors).
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <set>
+#include <string>
 #include <vector>
+
+#include <sqlite3.h>
+#include <unistd.h>
 
 #include "tier/codec/certificate.hpp"
 #include "tier/codec/transfer.hpp"
@@ -120,6 +125,24 @@ void test_access() {
         "bad signature refused");
   check(!kp::decode_access("testnet", ByteSpan(enc.data(), enc.size())),
         "access signed for another network refused");
+
+  // An ack as a deletion proof: it names the record under its recipient.
+  const ByteSpan p(enc.data(), enc.size());
+  check(kp::ack_proof("mainnet", p, filled(5), filled(3)).has_value(),
+        "an ack proves the deletion of a record it names");
+  check(!kp::ack_proof("mainnet", p, filled(6), filled(3)),
+        "an ack does not prove a record it does not name");
+  check(!kp::ack_proof("mainnet", p, filled(5), filled(7)),
+        "an ack does not prove a record under another recipient");
+  check(!kp::ack_proof("testnet", p, filled(5), filled(3)),
+        "an ack for another network proves nothing");
+  check(!kp::ack_proof("mainnet", ByteSpan(bad.data(), bad.size()), filled(5), filled(3)),
+        "a badly signed ack proves nothing");
+  kp::Access get = a;
+  get.op = kp::kAccessGet;
+  const auto get_enc = kp::encode_access(kp::sign_access("mainnet", get, id));
+  check(!kp::ack_proof("mainnet", ByteSpan(get_enc.data(), get_enc.size()), filled(5), filled(3)),
+        "a read access proves no deletion");
 }
 
 void test_bare_commit_and_frames() {
@@ -162,12 +185,18 @@ void test_bare_commit_and_frames() {
   kp::Changes ch;
   ch.next = 4;
   ch.changes.push_back(kp::Change{3, false, rec(kp::RecordType::message, 2, 3), {}, {}});
-  ch.changes.push_back(kp::Change{4, true, {}, filled(7), filled(2)});
+  ch.changes.push_back(kp::Change{4, true, {}, filled(7), filled(2), 0});
+  ch.proofs.push_back({9, 9, 9});
   const auto ce = kp::encode_changes(ch);
   const auto cd = kp::decode_changes(ByteSpan(ce.data(), ce.size()));
   check(cd && cd->next == 4 && cd->changes.size() == 2 && !cd->changes[0].deleted &&
-            cd->changes[1].deleted && cd->changes[1].id == filled(7),
-        "changes round-trip");
+            cd->changes[1].deleted && cd->changes[1].id == filled(7) &&
+            cd->changes[1].proof == 0 && cd->proofs.size() == 1 && cd->proofs[0] == ch.proofs[0],
+        "changes round-trip with their proofs");
+  ch.changes[1].proof = 1;
+  const auto bad_index = kp::encode_changes(ch);
+  check(!kp::decode_changes(ByteSpan(bad_index.data(), bad_index.size())),
+        "a deletion pointing past the proofs refused");
 }
 
 void test_store() {
@@ -200,15 +229,20 @@ void test_store() {
   check(after.records.empty(), "nothing after the last");
 
   // Coins: a record goes when all its coins are spent.
-  s.spent({filled(0xA1)}, now);
+  const std::vector<Byte> spend_proof{0xB1, 1, 2};
+  const ByteSpan sp(spend_proof.data(), spend_proof.size());
+  s.spent({filled(0xA1)}, now, sp);
   check(s.has(kp::record_id(u1)), "one coin left: kept");
-  s.spent({filled(0xA2)}, now);
+  s.spent({filled(0xA2)}, now, sp);
   check(!s.has(kp::record_id(u1)), "all coins spent: gone");
   check(s.put(u1, {filled(0xA1)}, now) == PR::deleted, "a deleted record does not come back");
 
   // Ack by the recipient only.
-  check(s.ack(filled(2), {kp::record_id(m1)}, now) == 0, "ack under another recipient ignored");
-  check(s.ack(filled(1), {kp::record_id(m1)}, now) == 1, "ack deletes");
+  const std::vector<Byte> ack_proof{2, 7, 7};
+  const ByteSpan ap(ack_proof.data(), ack_proof.size());
+  check(s.ack(filled(2), {kp::record_id(m1)}, now, ap) == 0,
+        "ack under another recipient ignored");
+  check(s.ack(filled(1), {kp::record_id(m1)}, now, ap) == 1, "ack deletes");
   check(s.put(m1, {}, now) == PR::deleted, "an acked record does not come back");
 
   // Expiry.
@@ -225,6 +259,25 @@ void test_store() {
     saw_other = saw_other || (!c.deleted && kp::record_id(c.record) == kp::record_id(other));
   }
   check(saw_delete && saw_other, "changes carry stores and deletes");
+  // Each deletion carries its proof; an expiry (m2) has none and is not synced.
+  bool proofs_ok = true;
+  bool saw_expired = false;
+  for (const auto& c : all.changes) {
+    if (!c.deleted) {
+      continue;
+    }
+    saw_expired = saw_expired || c.id == kp::record_id(m2);
+    const auto want = c.id == kp::record_id(m1) ? ack_proof : spend_proof;
+    proofs_ok = proofs_ok && c.proof < all.proofs.size() && all.proofs[c.proof] == want;
+  }
+  check(proofs_ok, "a synced deletion carries its proof");
+  bool saw_partial = false;
+  for (const auto& c : all.changes) {
+    saw_partial = saw_partial || (c.deleted && c.id == filled(0xA1) && c.recipient == filled(1));
+  }
+  check(saw_partial, "a spend that leaves the record is synced under the coin id");
+  check(!saw_expired, "an expiry is not synced");
+  check(all.proofs.size() == 2, "each proof travels once");
   const auto only2 =
       s.changes_after(0, 1600, [](const Digest256& r) { return r == filled(2); });
   bool only = !only2.changes.empty();
@@ -239,9 +292,13 @@ void test_store() {
   auto fresh = kp::Store::open("");
   if (fresh) {
     check(fresh->put(other, {}, now) == PR::stored, "peer store has the record");
-    fresh->apply_delete(kp::record_id(other), other.recipient, now);
+    fresh->apply_delete(kp::record_id(other), other.recipient, now, ap);
     check(!fresh->has(kp::record_id(other)) && fresh->put(other, {}, now) == PR::deleted,
           "a synced deletion leaves a tombstone");
+    const auto passed = fresh->changes_after(0, now, [](const Digest256&) { return true; });
+    check(passed.changes.size() == 1 && passed.changes[0].deleted &&
+              passed.proofs.size() == 1 && passed.proofs[0] == ack_proof,
+          "a synced deletion passes on with its proof");
     const auto g = rec(kp::RecordType::genesis, 3, 1);
     check(fresh->put(g, {filled(0xB1)}, now) == PR::stored, "genesis record stored");
     const auto ch = fresh->changes_after(0, now, [](const Digest256&) { return true; });
@@ -260,6 +317,47 @@ void test_store() {
 
 }
 
+// A store made before tombstones kept proofs opens, keeps its old tombstone
+// (not synced: it has no proof) and takes new ones with proofs.
+void test_store_upgrade() {
+  const std::string path = "/tmp/tier-keeper-upgrade-" + std::to_string(getpid()) + ".db";
+  (void)std::remove(path.c_str());
+  sqlite3* db = nullptr;
+  check(sqlite3_open(path.c_str(), &db) == SQLITE_OK, "old store created");
+  const int rc = sqlite3_exec(
+      db,
+      "CREATE TABLE meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL);"
+      "INSERT INTO meta(k, v) VALUES('seq', 1);"
+      "CREATE TABLE tombs(id BLOB PRIMARY KEY, seq INTEGER NOT NULL UNIQUE,"
+      "  recipient BLOB NOT NULL, until INTEGER NOT NULL);"
+      "INSERT INTO tombs VALUES(zeroblob(32), 1, zeroblob(32), 999999);",
+      nullptr, nullptr, nullptr);
+  check(rc == SQLITE_OK, "old tombs table filled");
+  sqlite3_close(db);
+  {
+    auto s = kp::Store::open(path);
+    check(s.has_value(), "an old store opens");
+    if (s) {
+      const auto m = rec(kp::RecordType::message, 1, 1, 2000);
+      check(s->put(m, {}, 1000) == kp::Store::PutResult::stored, "old store takes a record");
+      const std::vector<Byte> proof{2, 1};
+      check(s->ack(filled(1), {kp::record_id(m)}, 1000, ByteSpan(proof.data(), proof.size())) == 1,
+            "old store acks");
+      const auto ch = s->changes_after(0, 1000, [](const Digest256&) { return true; });
+      check(ch.changes.size() == 1 && ch.changes[0].id == kp::record_id(m) &&
+                ch.proofs.size() == 1 && ch.proofs[0] == proof,
+            "old store syncs the new deletion with its proof, not the old one");
+    }
+  }
+  {
+    auto again = kp::Store::open(path);
+    check(again.has_value(), "an upgraded store opens again");
+  }
+  (void)std::remove(path.c_str());
+  (void)std::remove((path + "-wal").c_str());
+  (void)std::remove((path + "-shm").c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -268,6 +366,7 @@ int main() {
   test_access();
   test_bare_commit_and_frames();
   test_store();
+  test_store_upgrade();
   if (g_failures == 0) {
     std::puts("keeper: all checks passed");
   }

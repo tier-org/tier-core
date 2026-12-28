@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "sqlite3.h"
+#include "tier/crypto/hash.hpp"
 
 namespace tier::keeper {
 namespace {
@@ -36,8 +37,10 @@ constexpr const char* kSchema =
     "  id        BLOB PRIMARY KEY,"
     "  seq       INTEGER NOT NULL UNIQUE,"
     "  recipient BLOB NOT NULL,"
-    "  until     INTEGER NOT NULL"
+    "  until     INTEGER NOT NULL,"
+    "  proof     BLOB NOT NULL DEFAULT x''"
     ");"
+    "CREATE TABLE IF NOT EXISTS proofs(hash BLOB PRIMARY KEY, blob BLOB NOT NULL);"
     "CREATE TABLE IF NOT EXISTS cursors(peer BLOB PRIMARY KEY, seq INTEGER NOT NULL);";
 
 // A prepared statement, finalized on scope exit.
@@ -115,6 +118,14 @@ std::optional<Store> Store::open(const std::string& path) {
     return std::nullopt;
   }
   if (sqlite3_exec(db, kSchema, nullptr, nullptr, nullptr) != SQLITE_OK) {
+    sqlite3_close(db);
+    return std::nullopt;
+  }
+  // A store made before tombstones kept proofs: add the column (an error here
+  // means it is there already).
+  exec(db, "ALTER TABLE tombs ADD COLUMN proof BLOB NOT NULL DEFAULT x'';");
+  if (sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS tombs_by_proof ON tombs(proof);", nullptr,
+                   nullptr, nullptr) != SQLITE_OK) {
     sqlite3_close(db);
     return std::nullopt;
   }
@@ -265,7 +276,8 @@ Page Store::get(const Digest256& recipient, std::uint64_t from, std::uint64_t no
   return p;
 }
 
-void Store::delete_record(const Digest256& id, const Digest256& recipient, std::uint64_t now) {
+void Store::delete_record(const Digest256& id, const Digest256& recipient, std::uint64_t now,
+                          ByteSpan proof) {
   {
     Stmt d(db_, "DELETE FROM records WHERE id = ?1;");
     d.blob(1, span(id));
@@ -276,17 +288,34 @@ void Store::delete_record(const Digest256& id, const Digest256& recipient, std::
     d.blob(1, span(id));
     (void)d.done();
   }
+  record_tomb(id, recipient, now, proof);
+}
+
+void Store::record_tomb(const Digest256& id, const Digest256& recipient, std::uint64_t now,
+                        ByteSpan proof) {
+  Bytes proof_hash;
+  if (!proof.empty()) {
+    const Digest256 h = tier::crypto::sha256(proof);
+    proof_hash.assign(h.begin(), h.end());
+    Stmt p(db_, "INSERT OR IGNORE INTO proofs(hash, blob) VALUES(?1, ?2);");
+    p.blob(1, span(proof_hash));
+    p.blob(2, proof);
+    (void)p.done();
+  }
   const std::uint64_t seq = next_seq();
-  Stmt t(db_, "INSERT OR REPLACE INTO tombs(id, seq, recipient, until) VALUES(?1, ?2, ?3, ?4);");
+  Stmt t(db_,
+         "INSERT OR REPLACE INTO tombs(id, seq, recipient, until, proof) "
+         "VALUES(?1, ?2, ?3, ?4, ?5);");
   t.blob(1, span(id));
   t.i64(2, seq);
   t.blob(3, span(recipient));
   t.i64(4, now + kTombstoneTtl);
+  t.blob(5, span(proof_hash));
   (void)t.done();
 }
 
 std::size_t Store::ack(const Digest256& recipient, const std::vector<Digest256>& ids,
-                       std::uint64_t now) {
+                       std::uint64_t now, ByteSpan proof) {
   std::size_t n = 0;
   exec(db_, "BEGIN IMMEDIATE;");
   for (const auto& id : ids) {
@@ -294,7 +323,7 @@ std::size_t Store::ack(const Digest256& recipient, const std::vector<Digest256>&
     st.blob(1, span(id));
     st.blob(2, span(recipient));
     if (st.row()) {
-      delete_record(id, recipient, now);
+      delete_record(id, recipient, now, proof);
       ++n;
     }
   }
@@ -302,7 +331,7 @@ std::size_t Store::ack(const Digest256& recipient, const std::vector<Digest256>&
   return n;
 }
 
-void Store::spent(const std::vector<Digest256>& coins, std::uint64_t now) {
+void Store::spent(const std::vector<Digest256>& coins, std::uint64_t now, ByteSpan proof) {
   exec(db_, "BEGIN IMMEDIATE;");
   for (const auto& coin : coins) {
     Digest256 id{};
@@ -319,17 +348,24 @@ void Store::spent(const std::vector<Digest256>& coins, std::uint64_t now) {
       d.blob(1, span(coin));
       (void)d.done();
     }
+    Stmt rec(db_, "SELECT recipient FROM records WHERE id = ?1;");
+    rec.blob(1, span(id));
+    if (!rec.row()) {
+      continue;
+    }
+    const Digest256 recipient = rec.col_digest(0);
     Stmt left(db_, "SELECT 1 FROM coins WHERE id = ?1 LIMIT 1;");
     left.blob(1, span(id));
     if (left.row()) {
+      // Coins left: the record stays, but the spend is synced too (a
+      // tombstone under the coin id), so a keeper that missed it does not
+      // keep the record once the rest are spent.
+      if (!proof.empty()) {
+        record_tomb(coin, recipient, now, proof);
+      }
       continue;
     }
-    Stmt rec(db_, "SELECT recipient FROM records WHERE id = ?1;");
-    rec.blob(1, span(id));
-    if (rec.row()) {
-      const Digest256 recipient = rec.col_digest(0);
-      delete_record(id, recipient, now);
-    }
+    delete_record(id, recipient, now, proof);
   }
   exec(db_, "COMMIT;");
 }
@@ -345,13 +381,14 @@ void Store::expire(std::uint64_t now) {
   }
   exec(db_, "BEGIN IMMEDIATE;");
   for (const auto& [id, recipient] : gone) {
-    delete_record(id, recipient, now);
+    delete_record(id, recipient, now, ByteSpan());
   }
   {
     Stmt d(db_, "DELETE FROM tombs WHERE until < ?1;");
     d.i64(1, now);
     (void)d.done();
   }
+  exec(db_, "DELETE FROM proofs WHERE hash NOT IN (SELECT proof FROM tombs);");
   exec(db_, "COMMIT;");
 }
 
@@ -363,7 +400,8 @@ Changes Store::changes_after(std::uint64_t from, std::uint64_t now,
   Stmt st(db_,
           "SELECT seq, 0, id, type, recipient, expires, payer, data FROM records WHERE seq > ?1 "
           "UNION ALL "
-          "SELECT seq, 1, id, 0, recipient, 0, x'', x'' FROM tombs WHERE seq > ?1 "
+          "SELECT t.seq, 1, t.id, 0, t.recipient, 0, x'', COALESCE(p.blob, x'') "
+          "FROM tombs t LEFT JOIN proofs p ON p.hash = t.proof WHERE t.seq > ?1 "
           "ORDER BY 1 LIMIT ?2;");
   st.i64(1, from);
   st.i64(2, kBatch);
@@ -377,22 +415,35 @@ Changes Store::changes_after(std::uint64_t from, std::uint64_t now,
     Change ch;
     ch.seq = seq;
     ch.deleted = deleted;
+    Bytes proof;
     if (deleted) {
       ch.id = st.col_digest(2);
       ch.recipient = recipient;
+      proof = st.col_blob(7);
     } else {
       ch.record = record_from(st, 3, 4, 5, 6, 7);
     }
     const bool keep = (!wanted || wanted(recipient)) &&
-                      (deleted || ch.record.type != RecordType::genesis) &&
-                      (deleted || ch.record.expires == 0 || ch.record.expires > now);
+                      (deleted ? !proof.empty()
+                               : ch.record.type != RecordType::genesis &&
+                                     (ch.record.expires == 0 || ch.record.expires > now));
     if (keep) {
-      const std::size_t size = deleted ? 96 : page_size(ch.record);
+      std::size_t size = deleted ? 96 : page_size(ch.record);
+      const auto known = std::find(c.proofs.begin(), c.proofs.end(), proof);
+      if (deleted && known == c.proofs.end()) {
+        size += proof.size() + 8;
+      }
       if (!c.changes.empty() && bytes + size > kMaxPageBytes) {
         c.more = true;
         return c;
       }
       bytes += size;
+      if (deleted) {
+        ch.proof = static_cast<std::uint32_t>(known - c.proofs.begin());
+        if (known == c.proofs.end()) {
+          c.proofs.push_back(std::move(proof));
+        }
+      }
       c.changes.push_back(std::move(ch));
     }
     c.next = seq;
@@ -401,14 +452,15 @@ Changes Store::changes_after(std::uint64_t from, std::uint64_t now,
   return c;
 }
 
-void Store::apply_delete(const Digest256& id, const Digest256& recipient, std::uint64_t now) {
+void Store::apply_delete(const Digest256& id, const Digest256& recipient, std::uint64_t now,
+                         ByteSpan proof) {
   Stmt t(db_, "SELECT 1 FROM tombs WHERE id = ?1;");
   t.blob(1, span(id));
   if (t.row()) {
     return;
   }
   exec(db_, "BEGIN IMMEDIATE;");
-  delete_record(id, recipient, now);
+  delete_record(id, recipient, now, proof);
   exec(db_, "COMMIT;");
 }
 

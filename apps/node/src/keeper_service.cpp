@@ -357,10 +357,10 @@ void KeeperService::on_message(const core::PeerId& from, std::span<const Byte> p
       }
       const std::uint64_t now = unix_now();
       for (const auto& ch : c->changes) {
-        if (ch.deleted) {
-          role_->store->apply_delete(ch.id, ch.recipient, now);
-        } else {
+        if (!ch.deleted) {
           (void)accept(ch.record, true);
+        } else if (ch.proof != kp::kNoProof) {
+          apply_synced_delete(ch, c->proofs[ch.proof], now);
         }
       }
       role_->store->set_cursor(key->second, c->next);
@@ -403,7 +403,7 @@ std::vector<std::uint8_t> KeeperService::serve(kp::Kind kind, std::span<const By
       if (!a || a->op != kp::kAccessAck || !may_access(*a)) {
         return kp::encode_result(false, "access denied");
       }
-      const std::size_t n = role_->store->ack(a->recipient, a->ids, now);
+      const std::size_t n = role_->store->ack(a->recipient, a->ids, now, body);
       return kp::encode_result(true, std::to_string(n) + " deleted");
     }
     case kp::Kind::kSync: {
@@ -438,9 +438,7 @@ std::vector<std::uint8_t> KeeperService::serve(kp::Kind kind, std::span<const By
 std::vector<Digest256> KeeperService::recipient_coins(const kp::Record& r) const {
   std::vector<Digest256> coins;
   const auto c = kp::decode_bare_commit(r.data);
-  if (!c || c->cert.committee_number != committee_.number ||
-      c->cert.committee_hash != tier::codec::committee_version_hash(committee_) ||
-      !tier::ledger::verify_certificate(c->cert, committee_)) {
+  if (!c || !certified(c->cert)) {
     return coins;
   }
   const Digest256 tx = c->cert.tx_hash;
@@ -497,12 +495,43 @@ std::string KeeperService::accept(const kp::Record& r, bool from_keeper) {
   return "keeper store error";
 }
 
+bool KeeperService::certified(const tier::codec::Certificate& cert) const {
+  return cert.committee_number == committee_.number &&
+         cert.committee_hash == tier::codec::committee_version_hash(committee_) &&
+         tier::ledger::verify_certificate(cert, committee_);
+}
+
+void KeeperService::apply_synced_delete(const kp::Change& ch, std::span<const Byte> proof,
+                                        std::uint64_t now) {
+  // The recipient's signed ack naming the record: a tombstone, held or not.
+  if (const auto a = kp::ack_proof(node_.network(), proof, ch.id, ch.recipient)) {
+    if (acts_for_recipient(*a)) {
+      role_->store->apply_delete(ch.id, ch.recipient, now, proof);
+    }
+    return;
+  }
+  // A certified transfer: what it spends is spent here too, so a held record
+  // whose coins are all spent goes. Store::spent leaves tombstones only for
+  // records and coins held here, so it names nothing this keeper lacks.
+  const auto c = kp::decode_bare_commit(proof);
+  if (!c || !certified(c->cert)) {
+    return;
+  }
+  std::vector<Digest256> spent;
+  spent.reserve(c->body.inputs.size());
+  for (const auto& in : c->body.inputs) {
+    spent.push_back(in.coin_id);
+  }
+  role_->store->spent(spent, now, proof);
+}
+
 bool KeeperService::may_access(const kp::Access& a) const {
   const std::uint64_t now = unix_now();
   const std::uint64_t skew = a.ts > now ? a.ts - now : now - a.ts;
-  if (skew > kp::kAccessWindow) {
-    return false;
-  }
+  return skew <= kp::kAccessWindow && acts_for_recipient(a);
+}
+
+bool KeeperService::acts_for_recipient(const kp::Access& a) const {
   if (tier::crypto::sha256(tier::crypto::ByteSpan(a.key.data(), a.key.size())) == a.recipient) {
     return true;
   }
@@ -529,7 +558,8 @@ void KeeperService::on_committed(const tier::codec::TransferBody& body,
   for (const auto& in : body.inputs) {
     spent.push_back(in.coin_id);
   }
-  role_->store->spent(spent, now);
+  const auto proof = kp::encode_bare_commit(body, cert);
+  role_->store->spent(spent, now, proof);
 
   // Multisigs paid (their coins: a utxo record, gone once spent) and
   // multisigs whose markers this spends (a part of a payout: a proposal record

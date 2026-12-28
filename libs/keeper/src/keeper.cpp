@@ -217,6 +217,16 @@ std::optional<Access> decode_access(std::string_view network, ByteSpan b) {
   }
 }
 
+std::optional<Access> ack_proof(std::string_view network, ByteSpan proof,
+                                const Digest256& id, const Digest256& recipient) {
+  auto a = decode_access(network, proof);
+  if (!a || a->op != kAccessAck || a->recipient != recipient ||
+      std::find(a->ids.begin(), a->ids.end(), id) == a->ids.end()) {
+    return std::nullopt;
+  }
+  return a;
+}
+
 // ---- Pages ----
 
 Bytes encode_page(const Page& p) {
@@ -258,9 +268,14 @@ Bytes encode_changes(const Changes& c) {
     if (ch.deleted) {
       e.fixed(ch.id);
       e.fixed(ch.recipient);
+      e.u32(ch.proof);
     } else {
       put_record(e, ch.record);
     }
+  }
+  e.count_u32(c.proofs.size());
+  for (const auto& p : c.proofs) {
+    e.bytes_u32(p);
   }
   return e.take();
 }
@@ -279,12 +294,22 @@ std::optional<Changes> decode_changes(ByteSpan b) {
       if (ch.deleted) {
         ch.id = d.fixed<kKeyLen>();
         ch.recipient = d.fixed<kKeyLen>();
+        ch.proof = d.u32();
       } else {
         ch.record = get_record(d);
       }
       c.changes.push_back(std::move(ch));
     }
+    const std::size_t np = d.count_u32(kMaxPageBytes);
+    for (std::size_t i = 0; i < np; ++i) {
+      c.proofs.push_back(d.bytes_u32(kMaxBlob));
+    }
     d.expect_end();
+    for (const auto& ch : c.changes) {
+      if (ch.deleted && ch.proof != kNoProof && ch.proof >= c.proofs.size()) {
+        return std::nullopt;
+      }
+    }
     return c;
   } catch (const CodecError&) {
     return std::nullopt;

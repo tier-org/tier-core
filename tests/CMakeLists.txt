@@ -143,7 +143,7 @@ add_test(NAME assets COMMAND test_assets)
 
 # Keepers: records, placement, signed access, frames, the SQLite store.
 add_executable(test_keeper test_keeper.cpp)
-target_link_libraries(test_keeper PRIVATE tier::keeper tier::core tier::codec tier::crypto tier::options)
+target_link_libraries(test_keeper PRIVATE tier::keeper tier::core tier::codec tier::crypto tier::options tier::sqlite)
 add_test(NAME keeper COMMAND test_keeper)
 
 # Shard consensus (libs/consensus) M2: minimal PBFT over an in-memory network.
