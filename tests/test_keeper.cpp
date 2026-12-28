@@ -221,7 +221,26 @@ void test_store() {
   check(s.put(rec(kp::RecordType::message, 1, 5, 900), {}, now) == PR::deleted,
         "an already expired record refused");
   check(s.size() == 4 && s.has(kp::record_id(u1)), "four records");
-  check(s.usage(filled(1)) == 6, "usage counts messages and proposals only");
+  check(s.usage(filled(1), kp::RecordType::message) == 6, "usage counts the messages");
+  check(s.usage(filled(1), kp::RecordType::utxo) == 0, "utxo records are not charged");
+  // Proposals have a quota of their own; an uncharged one (a payout marker)
+  // is not counted.
+  {
+    auto q = kp::Store::open("");
+    if (q) {
+      const auto pm = rec(kp::RecordType::message, 5, 5, 2000);
+      const auto p1 = rec(kp::RecordType::proposal, 5, 6, 2000);
+      auto p2 = rec(kp::RecordType::proposal, 5, 7, 2000);
+      p2.data.push_back(7);
+      check(q->put(pm, {}, now) == PR::stored && q->put(p1, {}, now) == PR::stored &&
+                q->put(p2, {}, now, false) == PR::stored,
+            "a message and proposals stored, one uncharged");
+      check(q->usage(filled(5), kp::RecordType::proposal) == 3,
+            "proposals counted apart, the uncharged one not at all");
+      check(q->usage(filled(5), kp::RecordType::message) == 3,
+            "messages counted apart from proposals");
+    }
+  }
 
   auto page = s.get(filled(1), 0, now);
   check(page.records.size() == 3 && !page.more, "the recipient's records");
@@ -330,7 +349,11 @@ void test_store_upgrade() {
       "INSERT INTO meta(k, v) VALUES('seq', 1);"
       "CREATE TABLE tombs(id BLOB PRIMARY KEY, seq INTEGER NOT NULL UNIQUE,"
       "  recipient BLOB NOT NULL, until INTEGER NOT NULL);"
-      "INSERT INTO tombs VALUES(zeroblob(32), 1, zeroblob(32), 999999);",
+      "INSERT INTO tombs VALUES(zeroblob(32), 1, zeroblob(32), 999999);"
+      "CREATE TABLE records(id BLOB PRIMARY KEY, seq INTEGER NOT NULL UNIQUE,"
+      "  type INTEGER NOT NULL, recipient BLOB NOT NULL, expires INTEGER NOT NULL,"
+      "  payer BLOB NOT NULL, data BLOB NOT NULL);"
+      "INSERT INTO records VALUES(x'01', 0, 3, zeroblob(32), 5000, zeroblob(32), x'0102');",
       nullptr, nullptr, nullptr);
   check(rc == SQLITE_OK, "old tombs table filled");
   sqlite3_close(db);
@@ -338,6 +361,8 @@ void test_store_upgrade() {
     auto s = kp::Store::open(path);
     check(s.has_value(), "an old store opens");
     if (s) {
+      check(s->usage(filled(0), kp::RecordType::proposal) == 2,
+            "an old record stays charged");
       const auto m = rec(kp::RecordType::message, 1, 1, 2000);
       check(s->put(m, {}, 1000) == kp::Store::PutResult::stored, "old store takes a record");
       const std::vector<Byte> proof{2, 1};

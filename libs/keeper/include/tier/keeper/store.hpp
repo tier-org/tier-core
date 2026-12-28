@@ -22,8 +22,10 @@ namespace tier::keeper {
 // expiry) is not synced.
 class Store {
  public:
-  // A recipient's messages and proposals together (utxo records do not count:
-  // they go when their coins are spent). A stand-in for paid storage.
+  // A recipient's messages, and apart from them its proposals: spam of one kind
+  // does not crowd out the other. Records stored uncharged do not count (utxo
+  // and genesis, which go when their coins are spent, and a keeper's own
+  // payout markers). A stand-in for paid storage.
   static constexpr std::uint64_t kMaxRecipientBytes = std::uint64_t{256} << 20;
   static constexpr std::uint64_t kTombstoneTtl = kMaxTtl + std::uint64_t{24} * 3600;
 
@@ -37,8 +39,10 @@ class Store {
 
   enum class PutResult : std::uint8_t { stored, duplicate, deleted, full, error };
   // Store `r`; `coins` are the coin ids it holds for its recipient (utxo,
-  // genesis), pruned by spent().
-  PutResult put(const Record& r, const std::vector<Digest256>& coins, std::uint64_t now);
+  // genesis), pruned by spent(). An uncharged record is not held to the
+  // quota, nor counted in it.
+  PutResult put(const Record& r, const std::vector<Digest256>& coins, std::uint64_t now,
+                bool charged = true);
   [[nodiscard]] bool has(const Digest256& id) const;
 
   // The recipient's live records after sequence number `from`, one page.
@@ -83,7 +87,8 @@ class Store {
   [[nodiscard]] std::uint64_t cursor(const Ed25519PublicKey& peer) const;
   void set_cursor(const Ed25519PublicKey& peer, std::uint64_t seq);
 
-  [[nodiscard]] std::uint64_t usage(const Digest256& recipient) const;
+  // The recipient's charged bytes of records of `type`.
+  [[nodiscard]] std::uint64_t usage(const Digest256& recipient, RecordType type) const;
   [[nodiscard]] std::size_t size() const;
 
  private:

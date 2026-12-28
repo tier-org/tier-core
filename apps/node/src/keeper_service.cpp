@@ -400,7 +400,7 @@ std::vector<std::uint8_t> KeeperService::serve(kp::Kind kind, std::span<const By
     }
     case kp::Kind::kAck: {
       const auto a = kp::decode_access(node_.network(), body);
-      if (!a || a->op != kp::kAccessAck || !may_access(*a)) {
+      if (!a || a->op != kp::kAccessAck || !may_access(*a) || !owns_recipient(*a)) {
         return kp::encode_result(false, "access denied");
       }
       const std::size_t n = role_->store->ack(a->recipient, a->ids, now, body);
@@ -457,6 +457,7 @@ std::string KeeperService::accept(const kp::Record& r, bool from_keeper) {
     return "not a keeper of this recipient";
   }
   std::vector<Digest256> coins;
+  bool charged = true;
   switch (r.type) {
     case kp::RecordType::genesis:
       return "genesis records are made by keepers";
@@ -464,6 +465,13 @@ std::string KeeperService::accept(const kp::Record& r, bool from_keeper) {
     case kp::RecordType::proposal:
       if (r.expires <= now || r.expires > now + kp::kMaxTtl) {
         return "expiry must be within 30 days";
+      }
+      // A certified transfer kept for a multisig (a payout marker, which
+      // every keeper also makes itself) costs a real transfer, not spam: it
+      // is not charged, so a full quota cannot keep it out.
+      if (r.type == kp::RecordType::proposal) {
+        const auto c = kp::decode_bare_commit(r.data);
+        charged = !(c && certified(c->cert));
       }
       break;
     case kp::RecordType::utxo: {
@@ -481,7 +489,7 @@ std::string KeeperService::accept(const kp::Record& r, bool from_keeper) {
       break;
     }
   }
-  switch (role_->store->put(r, coins, now)) {
+  switch (role_->store->put(r, coins, now, charged)) {
     case kp::Store::PutResult::stored:
     case kp::Store::PutResult::duplicate:
       return "";
@@ -505,7 +513,7 @@ void KeeperService::apply_synced_delete(const kp::Change& ch, std::span<const By
                                         std::uint64_t now) {
   // The recipient's signed ack naming the record: a tombstone, held or not.
   if (const auto a = kp::ack_proof(node_.network(), proof, ch.id, ch.recipient)) {
-    if (acts_for_recipient(*a)) {
+    if (owns_recipient(*a)) {
       role_->store->apply_delete(ch.id, ch.recipient, now, proof);
     }
     return;
@@ -531,8 +539,12 @@ bool KeeperService::may_access(const kp::Access& a) const {
   return skew <= kp::kAccessWindow && acts_for_recipient(a);
 }
 
+bool KeeperService::owns_recipient(const kp::Access& a) const {
+  return tier::crypto::sha256(tier::crypto::ByteSpan(a.key.data(), a.key.size())) == a.recipient;
+}
+
 bool KeeperService::acts_for_recipient(const kp::Access& a) const {
-  if (tier::crypto::sha256(tier::crypto::ByteSpan(a.key.data(), a.key.size())) == a.recipient) {
+  if (owns_recipient(a)) {
     return true;
   }
   // A multisig's records: any current member.
@@ -615,7 +627,7 @@ void KeeperService::on_committed(const tier::codec::TransferBody& body,
     r.recipient = mda;
     r.expires = now + kp::kMaxTtl;
     r.data = bare;
-    (void)role_->store->put(r, {}, now);
+    (void)role_->store->put(r, {}, now, false);  // a payout marker: not charged
   }
 }
 

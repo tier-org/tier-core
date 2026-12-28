@@ -91,8 +91,10 @@ struct BareCommit {
 
 // ---- Signed access (read, delete) ----------------------------------------
 //
-// Only the recipient reads or deletes its records: the key whose sha256 is the
-// recipient, or a member of the multisig the recipient is.
+// Only the recipient reads its records: the key whose sha256 is the recipient,
+// or a current member of the multisig the recipient is. Only the recipient's
+// own key deletes them: a multisig's records go when their coins are spent or
+// they expire, so one member (a stolen key) cannot wipe them.
 
 inline constexpr std::uint8_t kAccessGet = 1;
 inline constexpr std::uint8_t kAccessAck = 2;

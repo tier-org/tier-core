@@ -111,8 +111,11 @@ class KeeperService {
   std::string accept(const tier::keeper::Record& r, bool from_keeper);
   [[nodiscard]] bool may_access(const tier::keeper::Access& a) const;
   // Whether the access's key acts for its recipient (the recipient's own key,
-  // or a current member of the multisig it is); no time check.
+  // or a current member of the multisig it is, which may read); no time check.
   [[nodiscard]] bool acts_for_recipient(const tier::keeper::Access& a) const;
+  // Whether the access's key is the recipient's own (what a delete needs: a
+  // multisig's records go when spent or expired, never by one member's ack).
+  [[nodiscard]] bool owns_recipient(const tier::keeper::Access& a) const;
   // Whether `cert` is a certificate of the current committee.
   [[nodiscard]] bool certified(const tier::codec::Certificate& cert) const;
   // A deletion another keeper synced: applied only if its proof holds.

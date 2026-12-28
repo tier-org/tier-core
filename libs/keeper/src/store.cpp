@@ -27,7 +27,8 @@ constexpr const char* kSchema =
     "  recipient BLOB NOT NULL,"
     "  expires   INTEGER NOT NULL,"
     "  payer     BLOB NOT NULL,"
-    "  data      BLOB NOT NULL"
+    "  data      BLOB NOT NULL,"
+    "  charged   INTEGER NOT NULL DEFAULT 1"
     ");"
     "CREATE INDEX IF NOT EXISTS records_by_recipient ON records(recipient, seq);"
     "CREATE INDEX IF NOT EXISTS records_by_expiry ON records(expires) WHERE expires <> 0;"
@@ -124,6 +125,8 @@ std::optional<Store> Store::open(const std::string& path) {
   // A store made before tombstones kept proofs: add the column (an error here
   // means it is there already).
   exec(db, "ALTER TABLE tombs ADD COLUMN proof BLOB NOT NULL DEFAULT x'';");
+  // ... and before uncharged records (all its records count, as they did).
+  exec(db, "ALTER TABLE records ADD COLUMN charged INTEGER NOT NULL DEFAULT 1;");
   if (sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS tombs_by_proof ON tombs(proof);", nullptr,
                    nullptr, nullptr) != SQLITE_OK) {
     sqlite3_close(db);
@@ -152,7 +155,7 @@ std::uint64_t Store::next_seq() {
 }
 
 Store::PutResult Store::put(const Record& r, const std::vector<Digest256>& coins,
-                            std::uint64_t now) {
+                            std::uint64_t now, bool charged) {
   const Digest256 id = record_id(r);
   {
     Stmt t(db_, "SELECT 1 FROM tombs WHERE id = ?1;");
@@ -167,18 +170,17 @@ Store::PutResult Store::put(const Record& r, const std::vector<Digest256>& coins
   if (r.expires != 0 && r.expires <= now) {
     return PutResult::deleted;
   }
-  if (r.type == RecordType::message || r.type == RecordType::proposal) {
-    if (usage(r.recipient) + r.data.size() > kMaxRecipientBytes) {
-      return PutResult::full;
-    }
+  charged = charged && (r.type == RecordType::message || r.type == RecordType::proposal);
+  if (charged && usage(r.recipient, r.type) + r.data.size() > kMaxRecipientBytes) {
+    return PutResult::full;
   }
   exec(db_, "BEGIN IMMEDIATE;");
   const std::uint64_t seq = next_seq();
   bool ok = seq != 0;
   if (ok) {
     Stmt ins(db_,
-             "INSERT INTO records(id, seq, type, recipient, expires, payer, data) "
-             "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);");
+             "INSERT INTO records(id, seq, type, recipient, expires, payer, data, charged) "
+             "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);");
     ins.blob(1, span(id));
     ins.i64(2, seq);
     ins.i64(3, static_cast<std::uint64_t>(r.type));
@@ -186,6 +188,7 @@ Store::PutResult Store::put(const Record& r, const std::vector<Digest256>& coins
     ins.i64(5, r.expires);
     ins.blob(6, span(r.payer));
     ins.blob(7, span(r.data));
+    ins.i64(8, charged ? std::uint64_t{1} : std::uint64_t{0});
     ok = ins.done();
   }
   if (ok) {
@@ -477,11 +480,12 @@ void Store::set_cursor(const Ed25519PublicKey& peer, std::uint64_t seq) {
   (void)st.done();
 }
 
-std::uint64_t Store::usage(const Digest256& recipient) const {
+std::uint64_t Store::usage(const Digest256& recipient, RecordType type) const {
   Stmt st(db_,
           "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM records "
-          "WHERE recipient = ?1 AND type IN (1, 3);");
+          "WHERE recipient = ?1 AND type = ?2 AND charged = 1;");
   st.blob(1, span(recipient));
+  st.i64(2, static_cast<std::uint64_t>(type));
   return st.row() ? st.col_u64(0) : 0;
 }
 
