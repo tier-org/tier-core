@@ -140,9 +140,9 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
           tier::crypto::random_bytes(s.challenge);
           reply(id, gateway::Challenge{s.challenge});
         } else if constexpr (std::is_same_v<T, gateway::Auth>) {
+          const auto digest = gateway::auth_digest(s.challenge);
           const bool ok = tier::crypto::ed25519_verify_strict(
-              as_pub(s.pubkey),
-              std::span<const Byte>(s.challenge.data(), s.challenge.size()),
+              as_pub(s.pubkey), std::span<const Byte>(digest.data(), digest.size()),
               std::span<const Byte>(msg.sig.data(), msg.sig.size()));
           if (!ok) {
             reply(id, gateway::Error{kErrAuthFailed, "bad challenge signature"});

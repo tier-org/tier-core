@@ -1,7 +1,8 @@
 // apps/node GatewayServer: the challenge-response handshake authenticates a
 // client by key possession; a sealed message routes to an attached+subscribed
 // recipient and queues in the mailbox for an offline one; the node never looks
-// inside the sealed blob. A bad challenge signature is refused.
+// inside the sealed blob. A bad challenge signature is refused, and so is a
+// signature over the raw nonce (the client must sign auth_digest(nonce)).
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -100,9 +101,12 @@ std::optional<Message> recv_msg(tier::node::GatewayServer& gw, int fd) {
   return decode(body);
 }
 
+enum class SigMode : std::uint8_t { kGood, kCorrupt, kRawNonce };
+
 // Full handshake: returns true if the identity authenticated.
 bool handshake(tier::node::GatewayServer& gw, int fd,
-               const tier::crypto::NodeIdentity& id, bool corrupt_sig) {
+               const tier::crypto::NodeIdentity& id,
+               SigMode mode = SigMode::kGood) {
   Pubkey pk{};
   std::copy(id.public_key().begin(), id.public_key().end(), pk.begin());
   send_msg(fd, Hello{pk});
@@ -111,11 +115,14 @@ bool handshake(tier::node::GatewayServer& gw, int fd,
     return false;
   }
   const auto& nonce = std::get<Challenge>(*ch).nonce;
-  const auto raw = id.signer().sign(
-      tier::crypto::ByteSpan(nonce.data(), nonce.size()));
+  const auto digest = tier::gateway::auth_digest(nonce);
+  const auto raw =
+      mode == SigMode::kRawNonce
+          ? id.signer().sign(tier::crypto::ByteSpan(nonce.data(), nonce.size()))
+          : id.signer().sign(tier::crypto::ByteSpan(digest.data(), digest.size()));
   Signature sig{};
   std::copy(raw.begin(), raw.end(), sig.begin());
-  if (corrupt_sig) {
+  if (mode == SigMode::kCorrupt) {
     sig[0] ^= 0xFF;
   }
   send_msg(fd, Auth{sig});
@@ -141,23 +148,34 @@ void run(const std::string& sock, const std::string& mbox) {
   {
     const int bad = dial(sock);
     check(bad >= 0, "bad client connected");
-    check(!handshake(gw, bad, alice, /*corrupt_sig=*/true),
+    check(!handshake(gw, bad, alice, SigMode::kCorrupt),
           "corrupt challenge signature refused");
     ::close(bad);
+    for (int i = 0; i < 5; ++i) gw.poll();
+  }
+
+  // A signature over the raw nonce is refused: tierd must never be able to
+  // obtain a bare signature over 32 bytes it chose (such as a tx_hash).
+  {
+    const int raw = dial(sock);
+    check(raw >= 0, "raw-nonce client connected");
+    check(!handshake(gw, raw, alice, SigMode::kRawNonce),
+          "signature over the raw nonce refused");
+    ::close(raw);
     for (int i = 0; i < 5; ++i) gw.poll();
   }
 
   // Alice attaches, authenticates and subscribes.
   const int a = dial(sock);
   check(a >= 0, "alice connected");
-  check(handshake(gw, a, alice, false), "alice authenticated");
+  check(handshake(gw, a, alice), "alice authenticated");
   send_msg(a, Subscribe{});
   for (int i = 0; i < 5; ++i) gw.poll();
 
   // Bob attaches, authenticates, and sends Alice a sealed blob.
   const int b = dial(sock);
   check(b >= 0, "bob connected");
-  check(handshake(gw, b, bob, false), "bob authenticated");
+  check(handshake(gw, b, bob), "bob authenticated");
 
   const std::vector<Byte> sealed = {0xAA, 0xBB, 0xCC, 0xDD};
   {
@@ -192,7 +210,7 @@ void run(const std::string& sock, const std::string& mbox) {
   {
     const int c = dial(sock);
     check(c >= 0, "carol connected");
-    check(handshake(gw, c, carol, false), "carol authenticated");
+    check(handshake(gw, c, carol), "carol authenticated");
     send_msg(c, Subscribe{});
     const auto got = recv_msg(gw, c);
     check(got && std::holds_alternative<Deliver>(*got),
@@ -271,7 +289,7 @@ void run_restart(const std::string& sock, const std::string& mbox) {
   {
     tier::node::GatewayServer gw(sock, mbox);
     const int a = dial(sock);
-    check(handshake(gw, a, alice, false), "alice authenticated (pre-restart)");
+    check(handshake(gw, a, alice), "alice authenticated (pre-restart)");
     Register r;
     r.record = record;
     send_msg(a, r);
@@ -285,7 +303,7 @@ void run_restart(const std::string& sock, const std::string& mbox) {
     check(gw.local_clients().size() == 1 && gw.local_clients()[0] == alice_pk,
           "registered client restored after restart");
     const int b = dial(sock);
-    check(handshake(gw, b, bob, false), "bob authenticated (post-restart)");
+    check(handshake(gw, b, bob), "bob authenticated (post-restart)");
     send_msg(b, Lookup{alice_pk});
     const auto got = recv_msg(gw, b);
     check(got && std::holds_alternative<LookupResult>(*got) &&
@@ -313,7 +331,7 @@ void run_submit(const std::string& sock, const std::string& mbox) {
       });
   const auto alice = tier::crypto::NodeIdentity::generate();
   const int a = dial(sock);
-  check(handshake(gw, a, alice, false), "alice authenticated (submit)");
+  check(handshake(gw, a, alice), "alice authenticated (submit)");
 
   SubmitTransfer st;
   st.transfer = {5, 6, 7};
@@ -374,7 +392,7 @@ void run_delegate(const std::string& sock, const std::string& mbox) {
     });
 
     const int a = dial(sock);
-    check(handshake(gw, a, alice, false), "alice authenticated (delegate)");
+    check(handshake(gw, a, alice), "alice authenticated (delegate)");
     const auto info = recv_msg(gw, a);
     check(info && std::holds_alternative<NodeInfo>(*info) &&
               std::get<NodeInfo>(*info).node_id == node_id,
@@ -429,15 +447,15 @@ void run_two_sessions(const std::string& sock, const std::string& mbox) {
             alice_pk.begin());
 
   const int recv_fd = dial(sock);
-  check(handshake(gw, recv_fd, alice, false), "alice receiver authenticated");
+  check(handshake(gw, recv_fd, alice), "alice receiver authenticated");
   send_msg(recv_fd, Subscribe{});
   for (int i = 0; i < 10; ++i) gw.poll();
 
   const int extra_fd = dial(sock);
-  check(handshake(gw, extra_fd, alice, false), "alice second session authenticated");
+  check(handshake(gw, extra_fd, alice), "alice second session authenticated");
 
   const int bob_fd = dial(sock);
-  check(handshake(gw, bob_fd, bob, false), "bob authenticated (two sessions)");
+  check(handshake(gw, bob_fd, bob), "bob authenticated (two sessions)");
 
   SendSealed m1;
   m1.recipient = alice_pk;

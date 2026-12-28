@@ -177,9 +177,10 @@ bool GatewayClient::authenticate(const tier::crypto::NodeIdentity& id,
     err = "no challenge from tierd";
     return false;
   }
-  const auto& nonce = std::get<gateway::Challenge>(*ch).nonce;
+  // Sign the domain-tagged digest, never the raw nonce (see auth_digest).
+  const auto digest = gateway::auth_digest(std::get<gateway::Challenge>(*ch).nonce);
   const auto raw =
-      id.signer().sign(tier::crypto::ByteSpan(nonce.data(), nonce.size()));
+      id.signer().sign(tier::crypto::ByteSpan(digest.data(), digest.size()));
   gateway::Auth auth;
   if (raw.size() != auth.sig.size()) {
     err = "unexpected signature size";

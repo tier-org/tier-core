@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -16,7 +17,7 @@
 // tierd (apps/node) and the client (apps/tier).
 //
 // Trust model: tierd never holds a client's private key. The client proves key
-// possession once (Hello -> Challenge -> Auth over the challenge), then every
+// possession once (Hello -> Challenge -> Auth over auth_digest(challenge)), then every
 // artifact it puts into the network (a registration record, a sealed message, a
 // signed transfer, a shard envelope) is a pre-signed/pre-sealed blob that the
 // gateway carries verbatim. So those payloads are opaque bytes here: their inner
@@ -74,6 +75,15 @@ struct Challenge {
 struct Auth {
   Signature sig{};
 };
+
+// The client signs auth_digest(nonce), never the nonce itself. The wallet key
+// that answers the challenge also signs transfers, whose signed hash is a bare
+// 32-byte tx_hash: signing a raw 32-byte challenge would let a malicious tierd
+// send a tx_hash as the "nonce" and get a valid spend signature back.
+inline constexpr std::string_view kAuthDomain = "tier-gateway-auth-v1";
+
+// tagged_hash(kAuthDomain, nonce): the 32 bytes an Auth signature covers.
+[[nodiscard]] tier::crypto::Digest256 auth_digest(const Nonce& nonce);
 struct AuthOk {};
 struct Register {
   std::vector<Byte> record;  // opaque: an owner-signed membership/presence record

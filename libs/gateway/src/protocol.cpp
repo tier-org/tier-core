@@ -5,6 +5,7 @@
 #include "tier/codec/decoder.hpp"
 #include "tier/codec/defs.hpp"
 #include "tier/codec/encoder.hpp"
+#include "tier/codec/hash.hpp"
 
 namespace tier::gateway {
 namespace {
@@ -15,6 +16,10 @@ using tier::codec::Encoder;
 void put_type(Encoder& e, MsgType t) { e.u8(static_cast<std::uint8_t>(t)); }
 
 }  // namespace
+
+tier::crypto::Digest256 auth_digest(const Nonce& nonce) {
+  return tier::codec::tagged_hash(kAuthDomain, ByteSpan(nonce.data(), nonce.size()));
+}
 
 std::vector<Byte> encode(const Message& m) {
   Encoder e;
