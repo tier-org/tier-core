@@ -498,6 +498,64 @@ void run_multisig(const fs::path& dir) {
   intake = tier::client::ingest_multisig_records(*w1, mod.mda, after);
   check(intake.coins == 3, "held again, it is back");
 
+  // Carried by hand (an exchange file), no keepers: a wallet that has nothing
+  // of the multisig (a member's new device; an import needs no key) takes in
+  // the proposal with its votes and anchor, and the multisig's coin proofs.
+  {
+    auto w3 = tier::client::open_wallet((dir / "m3.db").string(), kNetwork, gen,
+                                        NodeIdentity::generate().public_key(), err);
+    check(w3.has_value(), "a fresh wallet opens");
+    if (w3) {
+      const auto prop_file = tier::client::encode_exchange(
+          kNetwork, tier::client::export_proposal(w1->store, mda_hex, subject_hex));
+      const auto coin_file =
+          tier::client::encode_exchange(kNetwork, tier::client::export_coins(w1->store, mda_hex));
+      check(tier::client::export_coins(w1->store, mda_hex).size() ==
+                w1->store.spendable(mda_hex).size(),
+            "every spendable coin is exported (the anchor's change and genesis coins)");
+      std::string xerr;
+      check(!tier::client::decode_exchange("othernet", prop_file, xerr) &&
+                xerr.find("othernet") != std::string::npos,
+            "a file for another network refused");
+      check(!tier::client::decode_exchange(kNetwork, "00ff\n", xerr),
+            "a file without the header refused");
+      // Two files joined with cat, a garbage line among them.
+      const auto joined = tier::client::decode_exchange(
+          kNetwork, prop_file + "zz\n" + coin_file, xerr);
+      check(joined.has_value() && !joined->empty(), "joined files decode");
+      std::size_t stored = 0;
+      std::size_t refused = 0;
+      if (joined) {
+        for (const auto& parcel : *joined) {
+          const auto r = tier::client::import_parcel(*w3, parcel);
+          if (r.stored) {
+            ++stored;
+          } else {
+            ++refused;
+          }
+        }
+      }
+      check(refused >= 1, "the garbage line is refused");
+      const auto full3 =
+          tier::client::load_proposal(c.version.network_id, w3->store, mda_hex, subject_hex);
+      check(full3 && full3->complete && full3->payments.size() == 16,
+            "the proposal arrives whole by hand");
+      check(tier::client::approvals_of(c.version.network_id, w3->store, *cfg, subject).size() == 2,
+            "its votes arrive by hand");
+      check(!w3->store.ms_items(mda_hex, "A", subject_hex).empty(),
+            "its anchor arrives by hand");
+      check(w3->store.spendable(mda_hex).size() == w1->store.spendable(mda_hex).size(),
+            "the multisig's coins arrive by hand");
+      bool again = false;
+      if (joined) {
+        for (const auto& parcel : *joined) {
+          again = again || tier::client::import_parcel(*w3, parcel).stored;
+        }
+      }
+      check(stored > 0 && !again, "importing the same files again stores nothing");
+    }
+  }
+
   // Part 1 against the anchor.
   const auto part = tier::client::plan_multisig_part(
       *w1, *cfg, p, pays, 1, approvals,

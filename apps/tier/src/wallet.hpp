@@ -235,6 +235,39 @@ void note_executed_part(Wallet& w, const tier::crypto::Digest256& mda,
 bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel,
                         std::string* what = nullptr);
 
+// ---- Exchange files (tier wallet multisig export / import) ----
+//
+// Multisig parcels carried by hand (a flash drive, a mail attachment): a text
+// file, a header line "tier-multisig v1 <network>", then one parcel per line
+// in hex - the same bytes that travel over the network, so nothing new to
+// trust: an import checks each one as if it came from the network. Files can
+// be concatenated (a repeated header line is skipped).
+inline constexpr const char* kExchangeHeader = "tier-multisig v1";
+[[nodiscard]] std::string encode_exchange(const std::string& network,
+                                          const std::vector<std::vector<std::uint8_t>>& parcels);
+// The parcels of an exchange file for `network`, in order; a line that is not
+// hex comes back empty (import reports it). std::nullopt, with `err`, when the
+// file does not start with the header or names another network.
+[[nodiscard]] std::optional<std::vector<std::vector<std::uint8_t>>> decode_exchange(
+    const std::string& network, const std::string& text, std::string& err);
+// Everything the wallet holds of one proposal of the multisig: the proposal,
+// its chunks, votes, withdrawals and its payout's anchor.
+[[nodiscard]] std::vector<std::vector<std::uint8_t>> export_proposal(
+    const tier::cli::WalletStore& store, const std::string& mda_hex, const std::string& subject_hex);
+// The multisig's coins the wallet holds as spendable: a certified transfer for
+// a coin a transfer made, the keepers' genesis record for a genesis coin.
+[[nodiscard]] std::vector<std::vector<std::uint8_t>> export_coins(
+    const tier::cli::WalletStore& store, const std::string& mda_hex);
+struct ImportOutcome {
+  bool stored = false;
+  std::string what;  // what it was, or why it was not stored
+};
+// Take one parcel of an exchange file: a coordination parcel as from the
+// network (store_coordination); a certified transfer - the coins it pays a
+// multisig this wallet tracks, and a payout anchor; or a genesis record - a
+// genesis coin of such a multisig.
+ImportOutcome import_parcel(Wallet& w, const std::vector<std::uint8_t>& parcel);
+
 // A proposal and all its payments, when the wallet holds the proposal and every
 // chunk and the payments match its root.
 struct FullProposal {

@@ -1114,6 +1114,213 @@ std::optional<FullProposal> load_proposal(const tier::crypto::Digest256& network
   return f;
 }
 
+// ---- Exchange files ----
+
+namespace {
+
+int hex_nibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+// Hex to bytes; std::nullopt unless it is all hex pairs.
+std::optional<std::vector<std::uint8_t>> bytes_of_hex(const std::string& hex) {
+  if (hex.size() % 2 != 0) {
+    return std::nullopt;
+  }
+  std::vector<std::uint8_t> out;
+  out.reserve(hex.size() / 2);
+  for (std::size_t i = 0; i < hex.size(); i += 2) {
+    const int hi = hex_nibble(hex[i]);
+    const int lo = hex_nibble(hex[i + 1]);
+    if (hi < 0 || lo < 0) {
+      return std::nullopt;
+    }
+    out.push_back(static_cast<std::uint8_t>((hi << 4) | lo));
+  }
+  return out;
+}
+
+}  // namespace
+
+std::string encode_exchange(const std::string& network,
+                            const std::vector<std::vector<std::uint8_t>>& parcels) {
+  std::string out = std::string(kExchangeHeader) + " " + network + "\n";
+  for (const auto& p : parcels) {
+    out += hex_of(tier::crypto::ByteSpan(p.data(), p.size()));
+    out += '\n';
+  }
+  return out;
+}
+
+std::optional<std::vector<std::vector<std::uint8_t>>> decode_exchange(
+    const std::string& network, const std::string& text, std::string& err) {
+  const std::string header = std::string(kExchangeHeader) + " ";
+  std::vector<std::vector<std::uint8_t>> out;
+  bool seen_header = false;
+  std::size_t at = 0;
+  while (at < text.size()) {
+    std::size_t end = text.find('\n', at);
+    if (end == std::string::npos) {
+      end = text.size();
+    }
+    std::string line = text.substr(at, end - at);
+    at = end + 1;
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
+    if (line.empty()) {
+      continue;
+    }
+    if (line.compare(0, header.size(), header) == 0) {
+      if (line.substr(header.size()) != network) {
+        err = "the file is for network '" + line.substr(header.size()) + "', this wallet is on '" +
+              network + "'";
+        return std::nullopt;
+      }
+      seen_header = true;
+      continue;
+    }
+    if (!seen_header) {
+      err = std::string("not a multisig exchange file (no \"") + kExchangeHeader + "\" line first)";
+      return std::nullopt;
+    }
+    auto bytes = bytes_of_hex(line);
+    out.push_back(bytes ? std::move(*bytes) : std::vector<std::uint8_t>{});
+  }
+  if (!seen_header) {
+    err = std::string("not a multisig exchange file (no \"") + kExchangeHeader + "\" line)";
+    return std::nullopt;
+  }
+  return out;
+}
+
+std::vector<std::vector<std::uint8_t>> export_proposal(const tier::cli::WalletStore& store,
+                                                       const std::string& mda_hex,
+                                                       const std::string& subject_hex) {
+  std::vector<std::vector<std::uint8_t>> out;
+  const auto add = [&](const std::string& mda, const char* kind) {
+    for (auto& it : store.ms_items(mda, kind, subject_hex)) {
+      out.push_back(std::move(it.data));
+    }
+  };
+  add(mda_hex, "P");
+  add("", "C");
+  add("", "V");
+  add("", "W");
+  add(mda_hex, "A");
+  return out;
+}
+
+std::vector<std::vector<std::uint8_t>> export_coins(const tier::cli::WalletStore& store,
+                                                    const std::string& mda_hex) {
+  std::vector<std::vector<std::uint8_t>> out;
+  std::set<std::vector<std::uint8_t>> seen;  // one transfer may hold several coins
+  const auto mda = bytes_of_hex(mda_hex);
+  for (auto& c : store.coins()) {
+    if (c.owner_id != mda_hex || c.status != 0) {
+      continue;
+    }
+    if (c.source == 1 && !c.proof.empty() && seen.insert(c.proof).second) {
+      out.push_back(std::move(c.proof));
+    } else if (c.source == 0 && c.genesis_index && mda && mda->size() == 32) {
+      // A genesis coin: the keepers' genesis record for it (the coin itself is
+      // in every wallet's genesis; the record says the multisig still holds it).
+      tier::keeper::Record r;
+      r.type = tier::keeper::RecordType::genesis;
+      std::copy(mda->begin(), mda->end(), r.recipient.begin());
+      r.data = tier::keeper::encode_genesis_data(*c.genesis_index);
+      out.push_back(tier::keeper::encode_record(r));
+    }
+  }
+  return out;
+}
+
+ImportOutcome import_parcel(Wallet& w, const std::vector<std::uint8_t>& parcel) {
+  ImportOutcome r;
+  if (parcel.empty()) {
+    r.what = "not a parcel (not hex)";
+    return r;
+  }
+  const std::uint8_t tag = parcel[0];
+  if (tag == ms::kTagProposal || tag == ms::kTagChunk || tag == ms::kTagVote ||
+      tag == ms::kTagWithdraw) {
+    r.stored = store_coordination(w, parcel, &r.what);
+    if (!r.stored) {
+      r.what = "not stored: known already, or it does not verify on this network";
+    }
+    return r;
+  }
+  if (tag == static_cast<std::uint8_t>(tier::keeper::RecordType::genesis)) {
+    // A genesis coin of a multisig (as export_coins writes it).
+    const auto rec = tier::keeper::decode_record(tier::crypto::ByteSpan(parcel.data(), parcel.size()));
+    const auto index = rec ? tier::keeper::decode_genesis_data(rec->data) : std::nullopt;
+    const std::string owner_hex = rec ? hex_of(rec->recipient) : std::string();
+    if (!rec || rec->type != tier::keeper::RecordType::genesis || !index ||
+        *index >= w.genesis.outputs.size() ||
+        w.genesis.outputs[*index].owner.kind != tier::codec::kOwnerKindModule ||
+        w.genesis.outputs[*index].owner.id != rec->recipient ||
+        !w.store.multisig_by_mda(owner_hex)) {
+      r.what = "not stored: not a genesis coin of a multisig this wallet tracks";
+      return r;
+    }
+    const auto& out = w.genesis.outputs[*index];
+    tier::cli::WalletCoin c;
+    c.coin_id = hex_of(tier::codec::compute_coin_id(w.genesis.committee.network_id, *index));
+    c.owner_id = owner_hex;
+    c.asset_id = out.asset_id;
+    c.amount = out.amount;
+    c.source = 0;
+    c.genesis_index = index;
+    if (w.store.coin(c.coin_id)) {
+      r.what = "not stored: known already (a genesis coin of a multisig)";
+      return r;
+    }
+    w.store.add_coin(c);
+    r.stored = true;
+    r.what = "a genesis coin of a multisig";
+    return r;
+  }
+  if (!verify_parcel(w.genesis, tier::crypto::ByteSpan(parcel.data(), parcel.size()))) {
+    r.what = "not stored: not a parcel, or a transfer this network's committee did not certify";
+    return r;
+  }
+  // What the transfer adds of payout progress (an anchor, a part done):
+  // store_coordination notes it again even when it is known.
+  const auto progress = [&w]() {
+    std::size_t n = 0;
+    for (const auto& m : w.store.multisigs()) {
+      n += w.store.ms_items(m.mda, "A").size() + w.store.ms_items(m.mda, "D").size();
+    }
+    return n;
+  };
+  const std::size_t before = progress();
+  std::size_t coins = 0;
+  for (const auto& m : w.store.multisigs()) {
+    const auto raw = bytes_of_hex(m.mda);
+    tier::crypto::Digest256 mda{};
+    if (!raw || raw->size() != mda.size()) {
+      continue;
+    }
+    std::copy(raw->begin(), raw->end(), mda.begin());
+    coins += ingest_parcel_for(w, parcel, tier::ledger::Owner{tier::codec::kOwnerKindModule, mda})
+                 .size();
+  }
+  std::string anchor;
+  const bool noted = store_coordination(w, parcel, &anchor) && progress() > before;
+  r.stored = coins > 0 || noted;
+  if (coins > 0) {
+    r.what = std::to_string(coins) + " coin(s) of a multisig";
+  } else if (noted) {
+    r.what = anchor;
+  } else {
+    r.what = "not stored: known already, or it pays no multisig this wallet tracks";
+  }
+  return r;
+}
+
 // ---- Assets (tokens) ----
 
 namespace assets = tier::modules::assets;

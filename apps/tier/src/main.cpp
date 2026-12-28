@@ -112,17 +112,29 @@ int usage() {
       "  wallet multisig sync|balance <signer> <multisig>\n"
       "                             fetch its coins and kept parcels from keepers\n"
       "                             (balance: then print its spendable total)\n"
+      "  wallet multisig export <multisig> <id> --out <file>\n"
+      "  wallet multisig export <multisig> --coins --out <file>\n"
+      "                             write a proposal (with its chunks, votes and\n"
+      "                             anchor), or the proofs of the multisig's\n"
+      "                             spendable coins, to a text file to carry by hand\n"
+      "  wallet multisig import <file>\n"
+      "                             take in such a file (several may be joined with\n"
+      "                             cat), each parcel checked as if from the network\n"
       "  wallet multisig propose <signer> <multisig> <address> <amount> [--asset <asset>]\n"
       "  wallet multisig propose <signer> <multisig> --csv <file>\n"
-      "                             [--memo <text>] [--keep] - propose a payment or a\n"
-      "                             payout list (\"<address>,<amount>[,<asset>]\" per\n"
-      "                             line, any length), with your approval; it goes to\n"
-      "                             the other signers (--keep: and to keepers)\n"
-      "  wallet multisig approve|reject <signer> <multisig> <id> [--keep]\n"
+      "                             [--memo <text>] [--keep|--offline] - propose a\n"
+      "                             payment or a payout list (\"<address>,<amount>\n"
+      "                             [,<asset>]\" per line, any length), with your\n"
+      "                             approval; it goes to the other signers (--keep: and\n"
+      "                             to keepers). --offline (here and on approve, reject,\n"
+      "                             withdraw): no network - the signer set saved the\n"
+      "                             last time it was read online, parcels kept in this\n"
+      "                             wallet to carry with export / import\n"
+      "  wallet multisig approve|reject <signer> <multisig> <id> [--keep|--offline]\n"
       "                             vote; at the threshold a signer set / executor\n"
       "                             change or an asset op is applied, a payout\n"
       "                             is the executor's\n"
-      "  wallet multisig withdraw <signer> <multisig> <id> [--keep]\n"
+      "  wallet multisig withdraw <signer> <multisig> <id> [--keep|--offline]\n"
       "                             withdraw your own proposal\n"
       "  wallet multisig cancel <signer> <multisig> <id> [--keep]\n"
       "                             propose an empty payout in the same slot: once\n"
@@ -1314,8 +1326,33 @@ std::optional<std::optional<ms::ConfigView>> registry_lookup(Session* session,
   auto v = ms::decode_config_view(tier::crypto::ByteSpan(r->state.data(), r->state.size()));
   if (!v) {
     std::fputs("tier: the committee's answer about the multisig does not decode\n", stderr);
+  } else if (*v) {
+    // Kept as the snapshot --offline acts on (the last answer seen).
+    if (auto store = unbound_wallet_store()) {
+      (void)store->put_ms_item(
+          tier::cli::MultisigItem{tier::client::to_hex(mda), "R", "", "", r->state,
+                                  static_cast<std::int64_t>(std::time(nullptr))},
+          true);
+    }
   }
   return v;
+}
+
+// The last registry answer about `mda` this wallet saw (registry_lookup keeps
+// it), and when; std::nullopt if there is none.
+std::optional<std::pair<ms::ConfigView, std::int64_t>> config_snapshot(
+    const tier::crypto::Digest256& mda) {
+  auto store = unbound_wallet_store();
+  if (!store) {
+    return std::nullopt;
+  }
+  for (const auto& it : store->ms_items(tier::client::to_hex(mda), "R")) {
+    auto v = ms::decode_config_view(tier::crypto::ByteSpan(it.data.data(), it.data.size()));
+    if (v && *v && (*v)->mda == mda) {
+      return std::make_pair(std::move(**v), it.ts);
+    }
+  }
+  return std::nullopt;
 }
 
 std::optional<ms::ConfigView> registry_config(Session* session, const MultisigRef& ref) {
@@ -1441,22 +1478,46 @@ struct Acting {
 
   tier::crypto::NodeIdentity id;
   tier::client::Wallet wallet;
-  std::unique_ptr<Session> session;
+  std::unique_ptr<Session> session;  // null when offline
   MultisigRef ref;
   ms::ConfigView cfg;
   std::uint16_t member = 0;
   std::string signer;  // the identity's label
+  // --offline: no tierd, the signer set from the last registry snapshot;
+  // parcels are only kept here (to carry with `export`).
+  bool offline = false;
 };
 
 std::unique_ptr<Acting> act_as(const Keyring& ring, const std::string& signer,
-                               const MultisigRef& ref) {
+                               const MultisigRef& ref, bool offline = false) {
   const auto entry = ring.find(signer);
   if (!entry) {
     std::fprintf(stderr, "tier: no wallet identity '%s' (see `tier wallet id ls`)\n",
                  signer.c_str());
     return nullptr;
   }
-  auto cfg = registry_config(nullptr, ref);
+  std::optional<ms::ConfigView> cfg;
+  if (offline) {
+    auto snap = config_snapshot(ref.mda);
+    if (!snap) {
+      std::fprintf(stderr,
+                   "tier: no saved signer set of %s to act on offline: run a multisig\n"
+                   "command for it online once (e.g. `tier wallet multisig show %s`)\n",
+                   display_name(ref).c_str(), display_name(ref).c_str());
+      return nullptr;
+    }
+    std::array<char, 32> when{};
+    const auto t = static_cast<std::time_t>(snap->second);
+    std::tm tm{};
+    (void)gmtime_r(&t, &tm);
+    (void)std::strftime(when.data(), when.size(), "%Y-%m-%d %H:%M UTC", &tm);
+    std::printf("offline: the signer set as of %s (epoch %llu); if it changed since,\n"
+                "these signatures are stale\n",
+                when.data(), static_cast<unsigned long long>(snap->first.epoch));
+    cfg = std::move(snap->first);
+  } else {
+    cfg = registry_config(nullptr, ref);
+  }
   if (!cfg) {
     return nullptr;
   }
@@ -1475,12 +1536,15 @@ std::unique_ptr<Acting> act_as(const Keyring& ring, const std::string& signer,
     return nullptr;
   }
   auto a = std::make_unique<Acting>(std::move(*id), std::move(*w));
-  try {
-    a->session = std::make_unique<Session>(tier::client::client_socket_path(), a->id,
-                                           tier::client::network_name());
-  } catch (const std::exception& e) {
-    std::fprintf(stderr, "tier: %s\n", e.what());
-    return nullptr;
+  a->offline = offline;
+  if (!offline) {
+    try {
+      a->session = std::make_unique<Session>(tier::client::client_socket_path(), a->id,
+                                             tier::client::network_name());
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "tier: %s\n", e.what());
+      return nullptr;
+    }
   }
   a->ref = ref;
   a->cfg = std::move(*cfg);
@@ -1519,6 +1583,15 @@ ms::Signature sign_with(const tier::crypto::NodeIdentity& id,
 // sealed parcels through tierd; queued for `wallet resend`), and with `keep`
 // also to the multisig's keepers (for 30 days).
 void share(Acting& a, const std::vector<std::vector<std::uint8_t>>& parcels, bool keep) {
+  if (a.offline) {
+    for (const auto& p : parcels) {
+      (void)tier::client::store_coordination(a.wallet, p);
+    }
+    std::printf("  kept in this wallet only (offline); carry it to the others with\n"
+                "  tier wallet multisig export %s <id> --out <file>\n",
+                display_name(a.ref).c_str());
+    return;
+  }
   std::size_t sent = 0;
   std::size_t wanted = 0;
   for (const auto& p : parcels) {
@@ -2638,6 +2711,94 @@ bool take_flag(std::vector<std::string>& rest, const std::string& flag) {
   return true;
 }
 
+int cmd_multisig_export(const std::vector<std::string>& args) {
+  // wallet multisig export <multisig> <id> --out <file>
+  // wallet multisig export <multisig> --coins --out <file>
+  std::vector<std::string> rest(args.begin() + 3, args.end());
+  const auto out_path = flag_value(rest, "--out");
+  const bool coins = take_flag(rest, "--coins");
+  if (!out_path || rest.empty() || rest.size() != (coins ? 1U : 2U)) {
+    return usage();
+  }
+  const auto ref = resolve_multisig(rest[0]);
+  if (!ref) {
+    return 1;
+  }
+  auto store = unbound_wallet_store();
+  if (!store) {
+    return 1;
+  }
+  const std::string mda = tier::client::to_hex(ref->mda);
+  std::vector<std::vector<std::uint8_t>> parcels;
+  if (coins) {
+    parcels = tier::client::export_coins(*store, mda);
+    if (parcels.empty()) {
+      std::fprintf(stderr,
+                   "tier: this wallet holds no spendable coins of %s (`sync` fetches them); "
+                   "nothing written\n",
+                   display_name(*ref).c_str());
+      return 1;
+    }
+  } else {
+    const auto subject = find_proposal(*store, mda, rest[1]);
+    if (!subject) {
+      return 1;
+    }
+    parcels = tier::client::export_proposal(*store, mda, *subject);
+  }
+  std::ofstream f(*out_path, std::ios::binary | std::ios::trunc);
+  f << tier::client::encode_exchange(tier::client::network_name(), parcels);
+  f.close();
+  if (!f) {
+    std::fprintf(stderr, "tier: cannot write %s\n", out_path->c_str());
+    return 1;
+  }
+  std::printf("wrote %zu parcel(s) to %s\n", parcels.size(), out_path->c_str());
+  return 0;
+}
+
+int cmd_multisig_import(const std::vector<std::string>& args) {
+  // wallet multisig import <file>
+  if (args.size() != 4) {
+    return usage();
+  }
+  std::ifstream f(args[3], std::ios::binary);
+  if (!f) {
+    std::fprintf(stderr, "tier: cannot read %s\n", args[3].c_str());
+    return 1;
+  }
+  const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  const std::string network = tier::client::network_name();
+  std::string err;
+  const auto parcels = tier::client::decode_exchange(network, text, err);
+  if (!parcels) {
+    std::fprintf(stderr, "tier: %s: %s\n", args[3].c_str(), err.c_str());
+    return 1;
+  }
+  auto genesis = tier::client::load_genesis(network, err);
+  if (!genesis) {
+    std::fprintf(stderr, "tier: %s\n", err.c_str());
+    return 1;
+  }
+  auto store = unbound_wallet_store();
+  if (!store) {
+    return 1;
+  }
+  track_genesis_multisig(*store);
+  tier::client::Wallet w{std::move(*genesis), std::move(*store), {}, {}};
+  const std::size_t total = parcels->size();
+  std::size_t stored = 0;
+  for (std::size_t i = 0; i < total; ++i) {
+    const auto r = tier::client::import_parcel(w, (*parcels)[i]);
+    if (r.stored) {
+      ++stored;
+    }
+    std::printf("[%zu/%zu] %s\n", i + 1, total, r.what.c_str());
+  }
+  std::printf("stored %zu of %zu\n", stored, total);
+  return 0;
+}
+
 // Sign `p` as its creator and share it with our own approval (and its chunks).
 int put_proposal(Acting& a, ms::Proposal p, const std::vector<ms::Payment>& payments, bool keep) {
   p.mda = a.ref.mda;
@@ -2673,6 +2834,11 @@ int put_proposal(Acting& a, ms::Proposal p, const std::vector<ms::Payment>& paym
   std::printf("proposal %s (%s), with your approval\n", id.substr(0, 8).c_str(),
               kind_name(p.kind));
   share(a, parcels, keep);
+  if (a.offline) {
+    std::printf("  other signers: tier wallet multisig approve <signer> %s %s [--offline]\n",
+                display_name(a.ref).c_str(), id.substr(0, 8).c_str());
+    return 0;
+  }
   if (p.kind != ms::kKindPay) {
     return apply_nonpay_proposal(a, p, id);
   }
@@ -2693,6 +2859,11 @@ int cmd_multisig_propose(const Keyring& ring, const std::vector<std::string>& ar
   }
   std::vector<std::string> rest(args.begin() + 5, args.end());
   const bool keep = take_flag(rest, "--keep");
+  const bool offline = take_flag(rest, "--offline");
+  if (keep && offline) {
+    std::fputs("tier: --keep needs the network; drop it with --offline\n", stderr);
+    return 2;
+  }
   const auto memo = flag_value(rest, "--memo");
   const auto csv = flag_value(rest, "--csv");
   const auto asset = flag_value(rest, "--asset");
@@ -2736,7 +2907,7 @@ int cmd_multisig_propose(const Keyring& ring, const std::vector<std::string>& ar
   if (!ref) {
     return 1;
   }
-  auto a = act_as(ring, args[3], *ref);
+  auto a = act_as(ring, args[3], *ref, offline);
   if (!a) {
     return 1;
   }
@@ -2827,26 +2998,33 @@ int cmd_multisig_set_config(const Keyring& ring, const std::vector<std::string>&
 }
 
 int cmd_multisig_vote(const Keyring& ring, const std::vector<std::string>& args, bool approve) {
-  // approve|reject <signer> <multisig> <id> [--keep]
+  // approve|reject <signer> <multisig> <id> [--keep | --offline]
   if (args.size() < 6) {
     return usage();
   }
   std::vector<std::string> rest(args.begin() + 6, args.end());
   const bool keep = take_flag(rest, "--keep");
+  const bool offline = take_flag(rest, "--offline");
   if (!rest.empty()) {
     return usage();
+  }
+  if (keep && offline) {
+    std::fputs("tier: --keep needs the network; drop it with --offline\n", stderr);
+    return 2;
   }
   const auto ref = resolve_multisig(args[4]);
   if (!ref) {
     return 1;
   }
-  auto a = act_as(ring, args[3], *ref);
+  auto a = act_as(ring, args[3], *ref, offline);
   if (!a) {
     return 1;
   }
   auto subject = find_proposal(a->wallet.store, mda_hex(*a), args[5], true);
   if (!subject) {
-    (void)sync_multisig(*a, true);
+    if (!offline) {
+      (void)sync_multisig(*a, true);
+    }
     subject = find_proposal(a->wallet.store, mda_hex(*a), args[5]);
     if (!subject) {
       return 1;
@@ -2881,6 +3059,15 @@ int cmd_multisig_vote(const Keyring& ring, const std::vector<std::string>& args,
     return 0;
   }
   const auto approvals = tier::client::approvals_of(a->wallet.genesis.committee.network_id, a->wallet.store, a->cfg, subj);
+  if (offline) {
+    // Nothing reaches the network offline: a signer set / executor change is
+    // applied, and a payout executed, by a command run online.
+    std::printf("  %zu of %u approvals here; online, %s\n", approvals.size(),
+                static_cast<unsigned>(a->cfg.signers.threshold),
+                fp.proposal.kind == ms::kKindPay ? "the executor runs `execute`"
+                                                 : "an `approve` applies it at the threshold");
+    return 0;
+  }
   if (fp.proposal.kind != ms::kKindPay) {
     return apply_nonpay_proposal(*a, fp.proposal, subject_hex);
   }
@@ -2900,20 +3087,25 @@ int cmd_multisig_vote(const Keyring& ring, const std::vector<std::string>& args,
 }
 
 int cmd_multisig_withdraw(const Keyring& ring, const std::vector<std::string>& args) {
-  // withdraw <signer> <multisig> <id> [--keep]
+  // withdraw <signer> <multisig> <id> [--keep | --offline]
   if (args.size() < 6) {
     return usage();
   }
   std::vector<std::string> rest(args.begin() + 6, args.end());
   const bool keep = take_flag(rest, "--keep");
+  const bool offline = take_flag(rest, "--offline");
   if (!rest.empty()) {
     return usage();
+  }
+  if (keep && offline) {
+    std::fputs("tier: --keep needs the network; drop it with --offline\n", stderr);
+    return 2;
   }
   const auto ref = resolve_multisig(args[4]);
   if (!ref) {
     return 1;
   }
-  auto a = act_as(ring, args[3], *ref);
+  auto a = act_as(ring, args[3], *ref, offline);
   if (!a) {
     return 1;
   }
@@ -4119,6 +4311,12 @@ int cmd_wallet_multisig(const Keyring& ring, const std::vector<std::string>& arg
   }
   if (sub == "sync" || sub == "balance") {
     return cmd_multisig_sync(ring, args);
+  }
+  if (sub == "export") {
+    return cmd_multisig_export(args);
+  }
+  if (sub == "import") {
+    return cmd_multisig_import(args);
   }
   if (sub == "propose") {
     return cmd_multisig_propose(ring, args);
