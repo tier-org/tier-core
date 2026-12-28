@@ -1099,12 +1099,12 @@ std::optional<FullProposal> load_proposal(const tier::crypto::Digest256& network
     }
     slot = std::move(*c);
   }
-  if (std::any_of(got.begin(), got.end(), [](const auto& c) { return !c; })) {
-    return f;
-  }
   std::vector<ms::Payment> all;
   all.reserve(n);
   for (const auto& c : got) {
+    if (!c) {
+      return f;  // a part not here yet
+    }
     all.insert(all.end(), c->payments.begin(), c->payments.end());
   }
   if (ms::payments_match(f.proposal, all)) {
