@@ -151,7 +151,7 @@ void test_allowlist() {
   // The baked lists: mainnet carries the foundation's witnesses, testnet none,
   // a private network none.
   const auto mainnet = tier::core::network_witnesses("mainnet");
-  check(mainnet.size() == 4, "allowlist: mainnet bakes four witnesses");
+  check(mainnet.size() == 3, "allowlist: mainnet bakes three witnesses");
   check(tier::core::network_witnesses("testnet").empty(),
         "allowlist: testnet has none");
   check(tier::core::network_witnesses("my-private-net").empty(),
