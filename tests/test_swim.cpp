@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -308,6 +309,76 @@ int main() {
     check(updates.size() == 1 && updates[0].id == h.self &&
               updates[0].liveness == Liveness::alive && updates[0].incarnation == 8,
           "update hook: our refutation is reported");
+  }
+
+  // 9. Acks are bound to their sender: seqs are sequential and guessable, so an
+  //    ack carrying the right seq from anyone else must not keep a silent peer
+  //    alive, nor be relayed onward.
+  {
+    // Direct probe: a third peer's ack does not clear it.
+    Harness h;
+    const PeerId p = mk(0x02);
+    const PeerId c = mk(0x0c);  // not asked anything
+    h.m.apply(alive_peer(p));
+    h.fd.tick(h.at(0), {p});
+    const auto ping = tier::core::decode_ping(h.outbox.at(0).second);
+    check(ping.has_value(), "ack sender: the ping decodes");
+    if (ping) {
+      h.fd.handle(h.at(10), c, tier::core::encode_ack(ping->seq));
+    }
+    h.fd.tick(h.at(100), {p});
+    const auto info = h.m.find(p);
+    check(info && info->liveness == Liveness::suspect,
+          "ack sender: a stranger's ack does not save a silent peer");
+  }
+  {
+    // Indirect probe: a peer not asked with a ping_req does not clear it.
+    Harness h;
+    const PeerId p = mk(0x02);
+    const PeerId r = mk(0x03);
+    const PeerId c = mk(0x0c);  // known, but not a neighbor: never asked
+    h.m.apply(alive_peer(p));
+    h.m.apply(alive_peer(r));
+    h.m.apply(alive_peer(c));
+    h.fd.tick(h.at(0), {p, r});
+    PeerId target{};
+    std::uint64_t seq = 0;
+    for (const auto& msg : h.outbox) {
+      if (const auto pg = tier::core::decode_ping(msg.second)) {
+        target = msg.first;
+        seq = pg->seq;
+      }
+    }
+    h.fd.tick(h.at(50), {p, r});  // ping_req to the other neighbor
+    h.fd.handle(h.at(60), c, tier::core::encode_ack(seq));
+    h.fd.tick(h.at(100), {p, r});
+    const auto info = h.m.find(target);
+    check(seq != 0 && info && info->liveness == Liveness::suspect,
+          "ack sender: an ack from a peer we did not ask does not count");
+  }
+  {
+    // Relaying: only the pinged target's ack goes back to the requester.
+    Harness h;
+    const PeerId req = mk(0x04);
+    const PeerId tgt = mk(0x05);
+    const PeerId c = mk(0x0c);
+    h.fd.handle(h.at(0), req, tier::core::encode_ping_req(42, tgt));
+    std::uint64_t relay_seq = 0;
+    for (const auto& msg : h.outbox) {
+      if (const auto pg = tier::core::decode_ping(msg.second); pg && msg.first == tgt) {
+        relay_seq = pg->seq;
+      }
+    }
+    check(relay_seq != 0, "ack sender: the relay pings the target");
+    h.outbox.clear();
+    h.fd.handle(h.at(10), c, tier::core::encode_ack(relay_seq));
+    check(h.outbox.empty(), "ack sender: a stranger's ack is not relayed");
+    h.fd.handle(h.at(20), tgt, tier::core::encode_ack(relay_seq));
+    const auto back = h.outbox.empty() ? std::nullopt
+                                       : tier::core::decode_ack(h.outbox[0].second);
+    check(h.outbox.size() == 1 && is_to(h.outbox[0], req, ControlType::ack) && back &&
+              back->seq == 42,
+          "ack sender: the target's ack is relayed to the requester");
   }
 
   if (g_failures == 0) {

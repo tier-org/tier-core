@@ -115,11 +115,14 @@ class FailureDetector {
 
   std::uint64_t next_seq_ = 1;
 
-  // Our outstanding probes, keyed by the seq we put in the ping.
+  // Our outstanding probes, keyed by the seq we put in the ping. An ack counts
+  // only from the target or from a relay we asked (seqs are guessable; the
+  // sender is the authenticated connection's key).
   struct Probe {
     PeerId target{};
     Clock::time_point sent{};
     bool indirect_sent = false;
+    std::vector<PeerId> relays;  // asked with a ping_req (<= indirect_probes)
   };
   std::map<std::uint64_t, Probe> pending_;
 
@@ -129,6 +132,7 @@ class FailureDetector {
     PeerId requester{};
     std::uint64_t orig_seq = 0;
     Clock::time_point when{};
+    PeerId target{};  // the peer we pinged for the requester: its ack only
   };
   std::map<std::uint64_t, Relay> relaying_;
 

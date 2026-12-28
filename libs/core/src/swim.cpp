@@ -1,5 +1,6 @@
 #include "tier/core/swim.hpp"
 
+#include <algorithm>
 #include <utility>
 
 #include "tier/core/control.hpp"
@@ -122,6 +123,7 @@ void FailureDetector::check_probe_timeouts(
           continue;
         }
         send_(relay, encode_ping_req(it->first, pr.target));
+        pr.relays.push_back(relay);
         ++sent;
       }
     }
@@ -225,7 +227,7 @@ void FailureDetector::start_probe(Clock::time_point now) {
       continue;
     }
     const std::uint64_t seq = next_seq_++;
-    pending_[seq] = Probe{cand, now, false};
+    pending_[seq] = Probe{cand, now, false, {}};
     send_(cand, encode_ping(seq));
     rr_ = (rr_ + off + 1) % n;
     return;
@@ -252,10 +254,15 @@ bool FailureDetector::handle(Clock::time_point now, const PeerId& from,
         return true;
       }
       if (const auto itp = pending_.find(a->seq); itp != pending_.end()) {
-        pending_.erase(itp);  // our probe succeeded
-        return true;
+        const Probe& pr = itp->second;
+        if (from == pr.target ||
+            std::find(pr.relays.begin(), pr.relays.end(), from) != pr.relays.end()) {
+          pending_.erase(itp);  // our probe succeeded
+        }
+        return true;  // another peer's ack for this seq proves nothing
       }
-      if (const auto itr = relaying_.find(a->seq); itr != relaying_.end()) {
+      if (const auto itr = relaying_.find(a->seq);
+          itr != relaying_.end() && itr->second.target == from) {
         send_(itr->second.requester, encode_ack(itr->second.orig_seq));
         relaying_.erase(itr);  // relayed the target's ack back to the requester
       }
@@ -265,7 +272,7 @@ bool FailureDetector::handle(Clock::time_point now, const PeerId& from,
       const auto pr = decode_ping_req(msg);
       if (pr) {
         const std::uint64_t relay_seq = next_seq_++;
-        relaying_[relay_seq] = Relay{from, pr->seq, now};
+        relaying_[relay_seq] = Relay{from, pr->seq, now, pr->target};
         send_(pr->target, encode_ping(relay_seq));
       }
       return true;
