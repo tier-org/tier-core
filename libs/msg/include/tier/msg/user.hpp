@@ -106,9 +106,10 @@ struct UserRegister {
 [[nodiscard]] std::vector<Byte> make_user_lookup(const tier::core::PeerId& user_id);
 [[nodiscard]] std::optional<tier::core::PeerId> open_user_lookup(ByteSpan message);
 
-// Size of a device credential that verified: expiry u64, signature length u16,
-// Ed25519 signature. A communicator stores credentials at this fixed size.
-inline constexpr std::size_t kDeviceCredentialSize = 8 + 2 + 64;
+// Largest device credential: expiry u64, signature length u16, a signature of
+// up to 128 bytes (an Ed25519 one is 64; the room is for a later scheme). The
+// wire decoders and a communicator's directory refuse anything longer.
+inline constexpr std::size_t kMaxDeviceCredential = 8 + 2 + 128;
 
 // An enrolled device and the credential its user signed for it.
 struct DeviceProof {

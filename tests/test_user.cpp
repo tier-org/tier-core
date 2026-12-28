@@ -177,8 +177,8 @@ int main() {
     const auto uid = tier::msg::user_id_of(user.public_key());
     const auto device2_id = device_id_of(other_device);
     const auto cred2 = tier::msg::make_device_credential(user, kNet, device2_id, expiry);
-    check(cred.size() == tier::msg::kDeviceCredentialSize,
-          "a credential has the fixed stored size");
+    check(cred.size() <= tier::msg::kMaxDeviceCredential,
+          "a credential fits the stored limit");
     const std::vector<tier::msg::DeviceProof> both = {{device_id, cred},
                                                       {device2_id, cred2}};
     const auto frame = tier::msg::make_user_result(uid, user.public_key(), both);

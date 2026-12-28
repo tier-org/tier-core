@@ -41,9 +41,10 @@ tier::crypto::Ed25519PublicKey pub_from(unsigned idx) {
 
 tier::core::PeerId uid(unsigned idx) { return tier::msg::user_id_of(pub_from(idx)); }
 
-// A credential-sized blob tagged with the device index, to check it round-trips.
+// An Ed25519-credential-sized blob (expiry, length, 64-byte signature) tagged
+// with the device index, to check it round-trips.
 std::vector<std::uint8_t> cred_for(unsigned device) {
-  std::vector<std::uint8_t> c(tier::msg::kDeviceCredentialSize, 0x11);
+  std::vector<std::uint8_t> c(8 + 2 + 64, 0x11);
   c[0] = static_cast<std::uint8_t>(device & 0xFF);
   return c;
 }
@@ -158,11 +159,22 @@ int main() {
               e->devices[0].credential == cred_for(10) &&
               e->devices[1].credential == cred_for(11),
           "lookup returns each device's credential");
-    const std::vector<std::uint8_t> short_cred(tier::msg::kDeviceCredentialSize - 1, 0);
+    const std::vector<std::uint8_t> too_long(tier::msg::kMaxDeviceCredential + 1, 0);
     check(!d.enroll(pub_from(1), id_from(12),
-                    tier::crypto::ByteSpan(short_cred.data(), short_cred.size()), 1, 100, 0),
-          "a credential of the wrong size is refused");
+                    tier::crypto::ByteSpan(too_long.data(), too_long.size()), 1, 100, 0),
+          "a credential over the limit is refused");
+    check(!d.enroll(pub_from(1), id_from(12), tier::crypto::ByteSpan(), 1, 100, 0),
+          "an empty credential is refused");
     check(ids(d, 1, 50).size() == 2, "refused device not added");
+    // A credential longer than an Ed25519 one (a later signature scheme) up to
+    // the limit is kept whole.
+    const std::vector<std::uint8_t> longest(tier::msg::kMaxDeviceCredential, 0x22);
+    check(d.enroll(pub_from(1), id_from(13),
+                   tier::crypto::ByteSpan(longest.data(), longest.size()), 1, 100, 0),
+          "a credential at the limit is stored");
+    const auto e2 = d.lookup(uid(1), 50);
+    check(e2.has_value() && e2->devices.size() == 3 && e2->devices[2].credential == longest,
+          "the longest credential round-trips");
   }
 
   if (g_failures == 0) {

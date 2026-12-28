@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <array>
 #include <map>
 #include <optional>
 #include <vector>
@@ -14,7 +13,7 @@
 
 // A communicator's bounded directory of which device ids are enrolled under a
 // user id (see docs/messenger.md). It keeps the user key and each device's
-// credential (fixed size, stored inline) so a lookup answer can be verified by
+// credential (up to tier::msg::kMaxDeviceCredential bytes) so a lookup answer can be verified by
 // the asker; the node verifies a credential before calling enroll(). No message
 // data, and nothing durable beyond short-lived, expiring enrollments. Bounded in both dimensions (users, and devices per user)
 // so it cannot grow without limit, same spirit as the membership and presence
@@ -37,8 +36,8 @@ class UserDirectory {
   };
 
   // Enroll (or refresh) `device` under the user of `user_pub`, keeping its
-  // `credential` (already verified by the caller; refused unless it is exactly
-  // tier::msg::kDeviceCredentialSize bytes). A per-(user,device) monotonic
+  // `credential` (already verified by the caller; refused if empty or longer
+  // than tier::msg::kMaxDeviceCredential). A per-(user,device) monotonic
   // issue stamp rejects a replayed older enrollment. When the user's device set
   // is full of live entries, or the table is full of users, a new entry is
   // refused rather than evicting a live one; expired entries are reclaimed
@@ -63,7 +62,7 @@ class UserDirectory {
   [[nodiscard]] std::size_t user_count() const noexcept { return users_.size(); }
 
  private:
-  using Credential = std::array<tier::crypto::Byte, tier::msg::kDeviceCredentialSize>;
+  using Credential = std::vector<tier::crypto::Byte>;
   struct Device {
     std::uint64_t issued_unix;
     std::uint64_t expiry_unix;

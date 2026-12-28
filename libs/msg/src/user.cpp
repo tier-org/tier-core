@@ -110,9 +110,7 @@ tier::core::PeerId id_of(const tier::crypto::Ed25519PublicKey& pub) {
 }
 
 // Credential blob layout: [expiry:8][sig_len:2][sig].
-constexpr std::size_t kMaxCredSig = 128;
-// A credential blob on the wire: expiry, signature length, signature.
-constexpr std::size_t kMaxCredential = 8 + 2 + kMaxCredSig;
+constexpr std::size_t kMaxCredSig = kMaxDeviceCredential - 8 - 2;
 
 }  // namespace
 
@@ -346,7 +344,7 @@ std::optional<UserResult> open_user_result(std::string_view network,
     std::uint16_t cred_len = 0;
     ByteSpan cred;
     if (!r.take(d.size(), db) || !r.take_u16(cred_len) ||
-        cred_len > kMaxCredential || !r.take(cred_len, cred)) {
+        cred_len > kMaxDeviceCredential || !r.take(cred_len, cred)) {
       return std::nullopt;
     }
     std::memcpy(d.data(), db.data(), d.size());

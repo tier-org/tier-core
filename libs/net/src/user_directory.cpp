@@ -12,11 +12,10 @@ bool UserDirectory::enroll(const tier::crypto::Ed25519PublicKey& user_pub,
   if (expiry_unix <= now_unix) {
     return false;  // already expired on arrival
   }
-  if (credential.size() != tier::msg::kDeviceCredentialSize) {
+  if (credential.empty() || credential.size() > tier::msg::kMaxDeviceCredential) {
     return false;
   }
-  Credential cred{};
-  std::copy(credential.begin(), credential.end(), cred.begin());
+  Credential cred(credential.begin(), credential.end());
   const tier::core::PeerId user = tier::msg::user_id_of(user_pub);
 
   auto user_it = users_.find(user);
