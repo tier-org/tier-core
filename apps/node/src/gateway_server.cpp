@@ -19,6 +19,12 @@ constexpr std::uint16_t kErrProtocol = 4;
 constexpr std::uint16_t kErrForward = 5;
 constexpr std::uint16_t kErrDelegate = 6;
 
+// Queued mail is pushed to a subscribed client while less than this is waiting
+// on its connection, a few messages per mailbox read; the rest follows as the
+// client reads. Stays under GatewayListener::kMaxQueued with a full read on top.
+constexpr std::size_t kBacklogBatch = std::size_t{8} << 20;
+constexpr int kBacklogFetch = 4;
+
 tier::crypto::Ed25519PublicKey as_pub(const gateway::Pubkey& p) {
   tier::crypto::Ed25519PublicKey k{};
   std::copy(p.begin(), p.end(), k.begin());
@@ -70,12 +76,22 @@ void GatewayServer::reply(ConnId id, const gateway::Message& m) {
   listener_.send(id, bytes);
 }
 
-void GatewayServer::deliver_pending(ConnId id, const gateway::Pubkey& pubkey) {
-  for (const auto& item : mailbox_.pending(span_of(pubkey))) {
-    gateway::Deliver d;
-    d.id = item.id;
-    d.sealed = item.sealed;
-    reply(id, d);
+void GatewayServer::pump(ConnId id, Session& s) {
+  while (s.subscribed && s.more && listener_.queued(id) < kBacklogBatch) {
+    const auto items = mailbox_.pending(span_of(s.pubkey), kBacklogFetch, s.cursor);
+    for (const auto& item : items) {
+      if (listener_.queued(id) >= kBacklogBatch) {
+        return;  // the rest after the client reads (s.more stays set)
+      }
+      gateway::Deliver d;
+      d.id = item.id;
+      d.sealed = item.sealed;
+      reply(id, d);
+      s.cursor = item.seq;
+    }
+    if (items.size() < static_cast<std::size_t>(kBacklogFetch)) {
+      s.more = false;  // caught up; a new message sets it again
+    }
   }
 }
 
@@ -87,7 +103,8 @@ void GatewayServer::queue_and_maybe_deliver(const gateway::Pubkey& recipient,
     for (const ConnId conn : oit->second) {
       const auto sit = sessions_.find(conn);
       if (sit != sessions_.end() && sit->second.subscribed) {
-        deliver_pending(conn, recipient);
+        sit->second.more = true;
+        pump(conn, sit->second);
       }
     }
   }
@@ -137,6 +154,9 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
           }
           s.pubkey = msg.pubkey;
           s.authed = false;
+          s.subscribed = false;
+          s.more = false;
+          s.cursor = 0;
           tier::crypto::random_bytes(s.challenge);
           reply(id, gateway::Challenge{s.challenge});
         } else if constexpr (std::is_same_v<T, gateway::Auth>) {
@@ -236,8 +256,13 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
             reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
             return;
           }
-          s.subscribed = true;
-          deliver_pending(id, s.pubkey);
+          // Once per session: a repeated Subscribe does not queue the backlog
+          // again (what was sent and not acked comes on the next session).
+          if (!s.subscribed) {
+            s.subscribed = true;
+            s.more = true;
+            pump(id, s);
+          }
         } else if constexpr (std::is_same_v<T, gateway::Ack>) {
           if (!s.authed) {
             reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
@@ -327,6 +352,9 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
 void GatewayServer::poll() {
   listener_.poll([this](ConnId id, std::span<const Byte> f) { handle(id, f); },
                  [this](ConnId id) { on_close(id); });
+  for (auto& [id, s] : sessions_) {
+    pump(id, s);  // top up a backlog the client has been reading
+  }
 }
 
 }  // namespace tier::node

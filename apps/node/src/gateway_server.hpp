@@ -138,6 +138,8 @@ class GatewayServer {
     gateway::Nonce challenge{};
     bool authed = false;
     bool subscribed = false;
+    bool more = false;         // mailbox may hold mail not yet sent here
+    std::int64_t cursor = 0;   // MailItem::seq of the last message sent here
   };
 
   // Delegated-to by the public constructor: opens the mailbox (throwing on
@@ -151,7 +153,9 @@ class GatewayServer {
   void handle(ConnId id, std::span<const Byte> frame);
   void on_close(ConnId id);
   void reply(ConnId id, const gateway::Message& m);
-  void deliver_pending(ConnId id, const gateway::Pubkey& pubkey);
+  // Send a subscribed session queued mail it has not had yet, while its
+  // connection holds less than a batch; poll() continues as the client reads.
+  void pump(ConnId id, Session& s);
   // Queue a sealed blob for a recipient and flush it if that recipient is
   // attached and subscribed here.
   void queue_and_maybe_deliver(const gateway::Pubkey& recipient,

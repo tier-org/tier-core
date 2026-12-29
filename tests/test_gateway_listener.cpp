@@ -2,6 +2,7 @@
 // messages (including two frames in one write and a frame split across writes),
 // the daemon can push a frame back, and on_close fires when the peer goes away.
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -141,10 +142,104 @@ void run() {
   std::filesystem::remove(path);
 }
 
+// The socket is open to every local user: connections per uid are capped, and
+// a connection that does not read is closed once kMaxQueued bytes wait for it,
+// while one that reads gets any amount.
+void run_limits() {
+  const std::string path =
+      (std::filesystem::temp_directory_path() / "tier_gw_lim.sock").string();
+  std::filesystem::remove(path);
+  GatewayListener gw(path);
+  std::vector<GatewayListener::ConnId> ids;
+  std::vector<GatewayListener::ConnId> closed;
+  const auto on_msg = [&](GatewayListener::ConnId id, std::span<const Byte>) {
+    ids.push_back(id);
+  };
+  const auto on_close = [&](GatewayListener::ConnId id) { closed.push_back(id); };
+
+  // This process is one uid: kMaxConnectionsPerUid connections are kept.
+  std::vector<int> fds;
+  for (std::size_t i = 0; i < GatewayListener::kMaxConnectionsPerUid; ++i) {
+    fds.push_back(dial(path));
+    for (int k = 0; k < 3; ++k) {
+      gw.poll(on_msg, on_close);
+    }
+    write_all(fds.back(), framed({static_cast<Byte>(i)}));  // learn its id
+    for (int k = 0; k < 10 && ids.size() <= i; ++k) {
+      gw.poll(on_msg, on_close);
+    }
+  }
+  check(gw.connection_count() == GatewayListener::kMaxConnectionsPerUid &&
+            ids.size() == fds.size(),
+        "limits: connections up to the per-uid cap are kept");
+  const int extra = dial(path);
+  for (int k = 0; k < 10; ++k) {
+    gw.poll(on_msg, on_close);
+  }
+  timeval tv{};
+  tv.tv_sec = 1;
+  ::setsockopt(extra, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  std::array<Byte, 8> rb{};
+  check(extra >= 0 && ::recv(extra, rb.data(), rb.size(), 0) == 0 &&
+            gw.connection_count() == GatewayListener::kMaxConnectionsPerUid &&
+            closed.empty(),
+        "limits: one more from the same uid is closed at once");
+  ::close(extra);
+
+  // A client that does not read: closed when kMaxQueued would be passed.
+  const std::vector<Byte> mib(std::size_t{1} << 20, 0x5A);
+  const GatewayListener::ConnId deaf = ids[0];
+  std::size_t frames = 0;
+  while (gw.queued(deaf) < GatewayListener::kMaxQueued) {
+    gw.send(deaf, mib);
+    ++frames;
+  }
+  check(frames == GatewayListener::kMaxQueued / (mib.size() + 4) + 1,
+        "limits: frames are queued up to kMaxQueued");
+  for (int k = 0; k < 3; ++k) {
+    gw.poll(on_msg, on_close);
+  }
+  check(closed.size() == 1 && closed[0] == deaf &&
+            gw.connection_count() == GatewayListener::kMaxConnectionsPerUid - 1,
+        "limits: a client that does not read is closed past kMaxQueued");
+  ::close(fds[0]);
+
+  // A client that reads gets far more than kMaxQueued, kept topped up.
+  const GatewayListener::ConnId reader = ids[1];
+  // Three times kMaxQueued, in whole frames.
+  const std::size_t want =
+      (3 * GatewayListener::kMaxQueued / (mib.size() + 4) + 1) * (mib.size() + 4);
+  std::size_t queued_total = 0;
+  std::size_t read_total = 0;
+  std::vector<Byte> buf(std::size_t{1} << 16);
+  for (int round = 0; round < 100000 && read_total < want; ++round) {
+    while (queued_total < want && gw.queued(reader) < GatewayListener::kMaxQueued / 2) {
+      gw.send(reader, mib);
+      queued_total += mib.size() + 4;
+    }
+    gw.poll(on_msg, on_close);
+    for (;;) {
+      const ssize_t n = ::recv(fds[1], buf.data(), buf.size(), MSG_DONTWAIT);
+      if (n <= 0) {
+        break;
+      }
+      read_total += static_cast<std::size_t>(n);
+    }
+  }
+  check(read_total == want && closed.size() == 1,
+        "limits: a reading client gets everything and stays connected");
+
+  for (std::size_t i = 1; i < fds.size(); ++i) {
+    ::close(fds[i]);
+  }
+  std::filesystem::remove(path);
+}
+
 }  // namespace
 
 int main() {
   run();
+  run_limits();
   if (g_failures == 0) {
     std::puts("gateway_listener: all checks passed");
   }

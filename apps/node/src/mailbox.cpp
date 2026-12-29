@@ -100,17 +100,19 @@ MailId MailboxStore::enqueue(std::span<const std::uint8_t> recipient,
 }
 
 std::vector<MailItem> MailboxStore::pending(
-    std::span<const std::uint8_t> recipient, int limit) const {
+    std::span<const std::uint8_t> recipient, int limit,
+    std::int64_t after_seq) const {
   std::vector<MailItem> out;
   sqlite3_stmt* st = nullptr;
   if (sqlite3_prepare_v2(db_,
-                         "SELECT msg_id, sealed, ts FROM mailbox "
-                         "WHERE recipient=?1 ORDER BY seq LIMIT ?2",
+                         "SELECT msg_id, sealed, ts, seq FROM mailbox "
+                         "WHERE recipient=?1 AND seq>?3 ORDER BY seq LIMIT ?2",
                          -1, &st, nullptr) != SQLITE_OK) {
     return out;
   }
   bind_blob(st, 1, recipient);
   sqlite3_bind_int(st, 2, limit);
+  sqlite3_bind_int64(st, 3, static_cast<sqlite3_int64>(after_seq));
   while (sqlite3_step(st) == SQLITE_ROW) {
     MailItem it;
     const void* id_blob = sqlite3_column_blob(st, 0);
@@ -126,6 +128,7 @@ std::vector<MailItem> MailboxStore::pending(
       it.sealed.assign(p, p + s_len);
     }
     it.ts = sqlite3_column_int64(st, 2);
+    it.seq = sqlite3_column_int64(st, 3);
     out.push_back(std::move(it));
   }
   sqlite3_finalize(st);

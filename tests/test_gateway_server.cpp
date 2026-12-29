@@ -485,6 +485,124 @@ void run_two_sessions(const std::string& sock, const std::string& mbox) {
   for (int i = 0; i < 5; ++i) gw.poll();
 }
 
+// Poll the server and read whatever the client gets, frame by frame, until
+// nothing more comes for a while (big frames need the server polled meanwhile).
+std::vector<Message> drain(tier::node::GatewayServer& gw, int fd) {
+  std::vector<Message> out;
+  std::vector<Byte> in;
+  std::vector<Byte> buf(std::size_t{1} << 16);
+  for (int idle = 0; idle < 50;) {
+    gw.poll();
+    bool got = false;
+    for (;;) {
+      const ssize_t n = ::recv(fd, buf.data(), buf.size(), MSG_DONTWAIT);
+      if (n <= 0) {
+        break;
+      }
+      in.insert(in.end(), buf.begin(), buf.begin() + n);
+      got = true;
+    }
+    std::size_t off = 0;
+    while (in.size() - off >= 4) {
+      const std::uint32_t len = (static_cast<std::uint32_t>(in[off]) << 24) |
+                                (static_cast<std::uint32_t>(in[off + 1]) << 16) |
+                                (static_cast<std::uint32_t>(in[off + 2]) << 8) |
+                                static_cast<std::uint32_t>(in[off + 3]);
+      if (in.size() - off - 4 < len) {
+        break;
+      }
+      const auto m = decode(std::span<const Byte>(in.data() + off + 4, len));
+      if (m) {
+        out.push_back(*m);
+      }
+      off += 4 + len;
+    }
+    in.erase(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(off));
+    if (got) {
+      idle = 0;
+    } else {
+      ++idle;
+      ::usleep(1000);
+    }
+  }
+  return out;
+}
+
+std::size_t delivers(const std::vector<Message>& ms) {
+  std::size_t n = 0;
+  for (const auto& m : ms) {
+    if (std::holds_alternative<Deliver>(m)) {
+      ++n;
+    }
+  }
+  return n;
+}
+
+// Queued mail goes out once per session: a repeated Subscribe does not queue it
+// again, and a new message is sent alone, not with everything still unacked. A
+// backlog larger than a connection may hold (GatewayListener::kMaxQueued) comes
+// whole, in order, to a client that reads.
+void run_backlog(const std::string& sock, const std::string& mbox) {
+  tier::node::GatewayServer gw(sock, mbox);
+  const auto carol = tier::crypto::NodeIdentity::generate();
+  Pubkey carol_pk{};
+  std::copy(carol.public_key().begin(), carol.public_key().end(), carol_pk.begin());
+  const std::vector<std::vector<Byte>> small = {{0x01}, {0x02}, {0x03}};
+  for (const auto& m : small) {
+    gw.accept_incoming(carol_pk, m);
+  }
+  const int c = dial(sock);
+  check(handshake(gw, c, carol), "backlog: carol authenticated");
+  send_msg(c, Subscribe{});
+  send_msg(c, Subscribe{});
+  send_msg(c, Subscribe{});
+  const auto first = drain(gw, c);
+  check(delivers(first) == small.size(),
+        "backlog: queued mail sent once despite repeated Subscribe");
+  gw.accept_incoming(carol_pk, std::vector<Byte>{0x04});
+  const auto next = drain(gw, c);
+  check(delivers(next) == 1 && next.size() == 1 &&
+            std::holds_alternative<Deliver>(next[0]) &&
+            std::get<Deliver>(next[0]).sealed == std::vector<Byte>{0x04},
+        "backlog: a new message is sent alone");
+  ::close(c);
+  for (int i = 0; i < 5; ++i) gw.poll();
+
+  // A fresh session gets again everything not acked.
+  const int c2 = dial(sock);
+  check(handshake(gw, c2, carol), "backlog: carol reconnected");
+  send_msg(c2, Subscribe{});
+  check(delivers(drain(gw, c2)) == small.size() + 1,
+        "backlog: a new session gets all unacked mail again");
+  ::close(c2);
+  for (int i = 0; i < 5; ++i) gw.poll();
+
+  // Dave: 20 messages of almost 1 MiB, more than a connection may hold.
+  const auto dave = tier::crypto::NodeIdentity::generate();
+  Pubkey dave_pk{};
+  std::copy(dave.public_key().begin(), dave.public_key().end(), dave_pk.begin());
+  const std::size_t big_n = 20;
+  for (std::size_t i = 0; i < big_n; ++i) {
+    std::vector<Byte> m((std::size_t{1} << 20) - 2048, static_cast<Byte>(i));
+    gw.accept_incoming(dave_pk, m);
+  }
+  const int d = dial(sock);
+  check(handshake(gw, d, dave), "backlog: dave authenticated");
+  send_msg(d, Subscribe{});
+  const auto got = drain(gw, d);
+  bool in_order = delivers(got) == big_n;
+  std::size_t k = 0;
+  for (const auto& m : got) {
+    if (std::holds_alternative<Deliver>(m)) {
+      in_order = in_order && std::get<Deliver>(m).sealed.front() == static_cast<Byte>(k++);
+    }
+  }
+  check(in_order, "backlog: a 20 MiB backlog arrives whole and in order");
+  check(gw.session_count() == 1, "backlog: the reading client stays connected");
+  ::close(d);
+  for (int i = 0; i < 5; ++i) gw.poll();
+}
+
 void cleanup(const std::string& sock, const std::string& mbox) {
   std::filesystem::remove(sock);
   std::filesystem::remove(mbox);
@@ -508,6 +626,8 @@ int main() {
   run_delegate(sock, mbox);
   cleanup(sock, mbox);
   run_two_sessions(sock, mbox);
+  cleanup(sock, mbox);
+  run_backlog(sock, mbox);
   cleanup(sock, mbox);
   if (g_failures == 0) {
     std::puts("gateway_server: all checks passed");

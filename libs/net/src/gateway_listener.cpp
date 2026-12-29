@@ -20,6 +20,7 @@ namespace {
 // this many chunks per connection, so a flood can never monopolise the loop.
 constexpr int kMaxAcceptPerPass = 8;
 constexpr int kReadChunk = 16384;
+constexpr std::size_t kCompactAt = std::size_t{1} << 20;
 
 std::array<GatewayListener::Byte, 4> u32_be(std::uint32_t v) {
   return {static_cast<GatewayListener::Byte>((v >> 24) & 0xFF),
@@ -102,10 +103,29 @@ void GatewayListener::send(ConnId id, std::span<const Byte> payload) {
   if (payload.size() > kMaxFrame) {
     return;  // never emit a frame we would ourselves reject
   }
+  Conn& c = it->second;
+  if (c.overflow) {
+    return;
+  }
+  if (c.wbuf.size() - c.wsent + 4 + payload.size() > kMaxQueued) {
+    // A client that does not read: free what it holds, close it next poll.
+    c.overflow = true;
+    std::vector<Byte>().swap(c.wbuf);
+    c.wsent = 0;
+    return;
+  }
   const auto len = u32_be(static_cast<std::uint32_t>(payload.size()));
-  auto& w = it->second.wbuf;
+  auto& w = c.wbuf;
   w.insert(w.end(), len.begin(), len.end());
   w.insert(w.end(), payload.begin(), payload.end());
+}
+
+std::size_t GatewayListener::queued(ConnId id) const {
+  const auto it = conns_.find(id);
+  if (it == conns_.end() || it->second.overflow) {
+    return kMaxQueued;  // nothing more goes there
+  }
+  return it->second.wbuf.size() - it->second.wsent;
 }
 
 void GatewayListener::close(ConnId id) {
@@ -123,8 +143,25 @@ void GatewayListener::poll(const OnMessage& on_message,
     if (c < 0) {
       break;  // EAGAIN: no more pending
     }
+    ucred cred{};
+    socklen_t cl = sizeof(cred);
+    if (::getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cred, &cl) != 0) {
+      ::close(c);
+      continue;
+    }
+    std::size_t same_uid = 0;
+    for (const auto& [cid, conn] : conns_) {
+      if (conn.uid == cred.uid) {
+        ++same_uid;
+      }
+    }
+    if (conns_.size() >= kMaxConnections || same_uid >= kMaxConnectionsPerUid) {
+      ::close(c);  // over the limit: never announced, so no on_close
+      continue;
+    }
     const ConnId id = next_id_++;
     conns_[id].fd = c;
+    conns_[id].uid = cred.uid;
   }
 
   // 2. Build a pollfd set: each connection wants read, and write when it has
@@ -157,6 +194,10 @@ void GatewayListener::poll(const OnMessage& on_message,
       continue;
     }
     Conn& c = it->second;
+    if (c.overflow) {
+      to_drop.push_back(id);
+      continue;
+    }
     const short re = pfds[k].revents;
 
     // Writable: flush as much of wbuf as the socket accepts.
@@ -177,6 +218,12 @@ void GatewayListener::poll(const OnMessage& on_message,
       }
       if (c.wsent == c.wbuf.size()) {
         c.wbuf.clear();
+        c.wsent = 0;
+      } else if (c.wsent >= kCompactAt && c.wsent * 2 >= c.wbuf.size()) {
+        // Kept topped up, wbuf may never drain: drop the written prefix so it
+        // holds only what is queued.
+        c.wbuf.erase(c.wbuf.begin(),
+                     c.wbuf.begin() + static_cast<std::ptrdiff_t>(c.wsent));
         c.wsent = 0;
       }
     }

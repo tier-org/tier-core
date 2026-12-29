@@ -40,6 +40,14 @@ class GatewayListener {
   // plus header margin.
   static constexpr std::size_t kMaxFrame = (1u << 20) + 1024;
 
+  // The socket is open to every local user, so what one may hold is bounded:
+  // connections in all and per local uid (SO_PEERCRED; one over is closed at
+  // once), and bytes queued to a connection that does not read (over it the
+  // connection is closed; queued mail stays in the mailbox for the next one).
+  static constexpr std::size_t kMaxConnections = 64;
+  static constexpr std::size_t kMaxConnectionsPerUid = 8;
+  static constexpr std::size_t kMaxQueued = std::size_t{16} << 20;
+
   explicit GatewayListener(std::string path);
   ~GatewayListener();
   GatewayListener(const GatewayListener&) = delete;
@@ -62,6 +70,10 @@ class GatewayListener {
     return conns_.size();
   }
 
+  // Bytes queued to `id` and not yet written; kMaxQueued for an unknown
+  // connection or one closed for not reading (nothing more goes there).
+  [[nodiscard]] std::size_t queued(ConnId id) const;
+
  private:
   struct Conn {
     int fd = -1;
@@ -69,6 +81,8 @@ class GatewayListener {
     std::vector<Byte> wbuf;      // bytes queued to write
     std::size_t wsent = 0;       // how much of wbuf already written
     bool want_close = false;     // close after wbuf drains
+    bool overflow = false;       // kMaxQueued passed: dropped on the next poll
+    std::uint32_t uid = 0;       // the peer's local uid (SO_PEERCRED)
   };
 
   void drop(ConnId id, const OnClose& on_close);

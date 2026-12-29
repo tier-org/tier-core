@@ -188,6 +188,13 @@ not that a person has read it. See
 [Messenger](messenger.md) and [Agent](agent.md) for application-specific
 behavior.
 
+`tier` clients attach to the node's client socket, normally
+`/run/tierd/client.sock`. Any local user may connect; a client proves that it
+holds its key. The node keeps at most 64 client connections, at most 8 from one
+local user, and closes a connection that stops reading once 16 MiB wait for
+it. Queued mail stays in the mailbox and comes again on the next connection; a
+client that reads gets all of it, in order.
+
 ## Node administration
 
 The daemon exposes a local Unix admin socket, normally

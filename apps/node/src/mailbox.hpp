@@ -20,6 +20,7 @@ struct MailItem {
   MailId id{};
   std::vector<std::uint8_t> sealed;  // the E2E-sealed body, opaque to the node
   std::int64_t ts = 0;               // enqueue time (unix seconds)
+  std::int64_t seq = 0;              // queue position, increasing
 };
 
 // Persistent per-recipient mailbox (SQLite): when a thin client (wallet or
@@ -42,9 +43,11 @@ class MailboxStore {
   [[nodiscard]] MailId enqueue(std::span<const std::uint8_t> recipient,
                                std::span<const std::uint8_t> sealed);
 
-  // Pending messages for `recipient` in FIFO (enqueue) order, up to `limit`.
+  // Pending messages for `recipient` in FIFO (enqueue) order, up to `limit`,
+  // those queued after `after_seq` (a MailItem::seq) only.
   [[nodiscard]] std::vector<MailItem> pending(
-      std::span<const std::uint8_t> recipient, int limit = 64) const;
+      std::span<const std::uint8_t> recipient, int limit = 64,
+      std::int64_t after_seq = 0) const;
 
   // Remove one delivered message. Returns true if a row was removed.
   [[nodiscard]] bool ack(std::span<const std::uint8_t> recipient,
