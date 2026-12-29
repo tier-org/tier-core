@@ -449,6 +449,28 @@ void run_multisig(const fs::path& dir) {
     return;
   }
   check(valid(anchor->transfer), "anchor passes the ledger with the registry");
+  {
+    // Part 0 sent but not committed (kept as an unconfirmed spend, its coins
+    // reserved): planning it again would pick other coins with the same slot
+    // marker - a different spend of the marker that can freeze it. Refused;
+    // the part is only ever sent again as itself.
+    tier::cli::PendingSpend pend;
+    pend.tx_hash = tier::client::to_hex(tier::ledger::transfer_hash(anchor->transfer));
+    pend.owner_id = mda_hex;
+    pend.transfer = tier::ledger::encode_transfer_submit(anchor->transfer);
+    std::vector<std::string> coin_ids;
+    for (const auto& in : anchor->transfer.body.inputs) {
+      if (in.source != tier::codec::InputSource::marker) {
+        coin_ids.push_back(tier::client::to_hex(in.coin_id));
+      }
+    }
+    check(w1->store.reserve_spend(pend, coin_ids), "anchor kept as an unconfirmed spend");
+    std::string why;
+    check(!tier::client::plan_multisig_part(*w1, *cfg, p, pays, 0, approvals, {}, m1, why) &&
+              why.find("not committed") != std::string::npos,
+          "a part still unconfirmed is not planned again");
+    check(w1->store.abandon_pending(pend.tx_hash), "unconfirmed anchor abandoned");
+  }
   check(!tier::client::plan_multisig_part(*w1, *cfg, p, pays, 1, approvals, {}, m1, err),
         "part 1 needs the anchor");
   const auto anchor_parcel = certify(c, anchor->transfer);

@@ -68,6 +68,9 @@ bool pump_until(std::initializer_list<tier::net::Node*> nodes, Done done,
 // makes sure only the node's own seed retry can find a seed that comes back.
 constexpr auto kDialLifetime = std::chrono::seconds(33);
 
+// Longer than the longest seed backoff step (30 s +25% jitter) plus a handshake.
+constexpr auto kSeedRetryWait = std::chrono::seconds(45);
+
 // Two partial restarts at once (they share the long wait above):
 //  - edge: an edge node reattached to a single backbone peer which does not
 //    know the rest of the network (the first node back after the whole backbone
@@ -101,18 +104,22 @@ void test_partial_reattach() {
 
   // The missing seeds come back. Neither has seeds of its own, and the lone
   // nodes do not know them, so only the retry of the node that lists them as a
-  // seed can find them.
+  // seed can find them. By now the seed backoff may have reached its longest
+  // step (30 s +25% = 37.5 s), so wait longer than that for the next retry.
   tier::net::Node other_a = make_backbone(other_a_port);
   tier::net::Node other_b = make_backbone(other_b_port);
   bool edge_ok = false;
   bool backbone_ok = false;
-  pump_until({&edge_a, &lone_a, &other_a, &edge_b, &lone_b, &other_b}, [&] {
-    edge_ok = connected_to(edge_a, other_a.peer_id()) &&
-              edge_a.membership().find(other_a.peer_id()).has_value();
-    backbone_ok = connected_to(lone_b, other_b.peer_id()) &&
-                  lone_b.membership().find(other_b.peer_id()).has_value();
-    return edge_ok && backbone_ok;
-  });
+  pump_until(
+      {&edge_a, &lone_a, &other_a, &edge_b, &lone_b, &other_b},
+      [&] {
+        edge_ok = connected_to(edge_a, other_a.peer_id()) &&
+                  edge_a.membership().find(other_a.peer_id()).has_value();
+        backbone_ok = connected_to(lone_b, other_b.peer_id()) &&
+                      lone_b.membership().find(other_b.peer_id()).has_value();
+        return edge_ok && backbone_ok;
+      },
+      kSeedRetryWait);
   check(edge_ok,
         "edge: dials its other seed while it has fewer backbone connections "
         "than its fanout");

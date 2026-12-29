@@ -797,6 +797,31 @@ std::optional<PlannedSpend> plan_multisig_part(const Wallet& w, const ms::Config
   const std::string mda_hex = hex_of(cfg.mda);
   const auto& mine = parts[index];
 
+  tier::codec::InputRef marker;
+  marker.source = tier::codec::InputSource::marker;
+  marker.module_id = cfg.mda;
+  marker.marker = index == 0 ? ms::slot_marker(p.slot) : ms::part_marker(iid, index);
+  marker.coin_id = tier::codec::compute_marker_coin_id(cfg.mda, marker.marker);
+  // A spend of this marker sent but not committed may hold locks on some
+  // validators: a different spend of the marker (other coins, or a cancel in
+  // the slot) could split the committee and freeze it for good. That spend is
+  // only ever sent again as itself.
+  for (const auto& pend : w.store.pending_spends(mda_hex)) {
+    const auto t = tier::ledger::decode_transfer_submit(
+        tier::crypto::ByteSpan(pend.transfer.data(), pend.transfer.size()));
+    if (!t) {
+      continue;
+    }
+    for (const auto& in : t->body.inputs) {
+      if (in.source == tier::codec::InputSource::marker && in.coin_id == marker.coin_id) {
+        err = (index == 0 ? std::string("the slot") : "part " + std::to_string(index)) +
+              " is in spend " + pend.tx_hash.substr(0, 16) +
+              ", sent and not committed yet; it is only ever sent again as itself";
+        return std::nullopt;
+      }
+    }
+  }
+
   // The coins: per asset, what the part pays; a cancel (no payments) carries
   // one coin through unchanged (a transfer has at least one output).
   auto pool = w.store.spendable(mda_hex);
@@ -842,11 +867,6 @@ std::optional<PlannedSpend> plan_multisig_part(const Wallet& w, const ms::Config
   tier::ledger::Transfer t;
   t.body.network_id = w.genesis.committee.network_id;
   t.body.committee_hash = tier::codec::committee_version_hash(w.genesis.committee);
-  tier::codec::InputRef marker;
-  marker.source = tier::codec::InputSource::marker;
-  marker.module_id = cfg.mda;
-  marker.marker = index == 0 ? ms::slot_marker(p.slot) : ms::part_marker(iid, index);
-  marker.coin_id = tier::codec::compute_marker_coin_id(cfg.mda, marker.marker);
   t.body.inputs.push_back(marker);
   std::map<tier::codec::AssetId, std::uint64_t> have;
   for (const auto& c : chosen) {
