@@ -1,6 +1,9 @@
 #include "tier/net/node.hpp"
 
+#include <arpa/inet.h>
+
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -31,11 +34,6 @@ namespace tier::net {
 namespace {
 
 using detail::split_host_port;
-
-// How many distinct peers must agree on our observed address before we adopt
-// it. One is enough to bootstrap from a single seed; raising it hardens against
-// a lying peer, and belongs with signed membership (not yet in place).
-constexpr std::size_t kAddressConfirmations = 1;
 
 // Wall-clock unix seconds. Presence records carry an issue stamp and an expiry
 // in wall-clock time (they are relayed and cached across nodes), unlike the
@@ -298,7 +296,7 @@ Node::Node(tier::crypto::NodeIdentity identity, tier::core::RoleSet roles,
     const tier::core::PeerId from = tier::crypto::sha256(key);
     const auto ctype = tier::core::peek_control_type(payload);
     if (ctype == tier::core::ControlType::observed_addr) {
-      handle_observed(from, payload);
+      handle_observed(from, conn, payload);
       return;
     }
     if (ctype == tier::core::ControlType::enc_keys) {
@@ -484,6 +482,10 @@ void Node::poll(int timeout_ms) {
   service_send_outcomes();  // after the refresh: a dead connection is gone
 
   const auto now = std::chrono::steady_clock::now();
+  if (!observed_.empty()) {
+    const std::set<tier::core::PeerId> live(neighbors.begin(), neighbors.end());
+    age_address_reports(observed_, live, now);
+  }
   autodial(now);
   fd_.tick(now, neighbors);
 
@@ -839,24 +841,130 @@ bool Node::pushback_due(const tier::core::PeerId& id,
   return true;
 }
 
-std::vector<std::string> Node::confirmed_addresses(
-    const std::map<tier::core::PeerId, std::set<std::string>>& observed,
-    std::size_t threshold) {
-  // Count distinct reporting peers per address. A peer's set contributes each
-  // of its addresses once, so a single dual-stack peer backs both families.
-  std::map<std::string, std::size_t> tally;
-  for (const auto& [peer, addrs] : observed) {
-    for (const std::string& addr : addrs) {
-      ++tally[addr];
-    }
+std::optional<std::string> Node::address_network(const std::string& addr) {
+  const auto hp = split_host_port(addr);
+  if (!hp) {
+    return std::nullopt;
   }
-  std::vector<std::string> confirmed;
-  for (const auto& [addr, n] : tally) {
-    if (n >= threshold) {
-      confirmed.push_back(addr);  // std::map keeps these sorted and unique
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::array<unsigned char, 16> raw{};
+  std::string out;
+  if (inet_pton(AF_INET, hp->first.c_str(), raw.data()) == 1) {
+    out = "4:";
+    for (std::size_t i = 0; i < 3; ++i) {  // the /24
+      out += kHex[raw[i] >> 4U];
+      out += kHex[raw[i] & 0x0FU];
     }
+    return out;
   }
-  return confirmed;
+  if (inet_pton(AF_INET6, hp->first.c_str(), raw.data()) == 1) {
+    out = "6:";
+    for (std::size_t i = 0; i < 6; ++i) {  // the /48
+      out += kHex[raw[i] >> 4U];
+      out += kHex[raw[i] & 0x0FU];
+    }
+    return out;
+  }
+  return std::nullopt;
+}
+
+std::vector<std::string> Node::advertised_addresses(
+    const std::map<tier::core::PeerId, AddressReport>& reports,
+    const std::string& bind) {
+  std::vector<std::string> out;
+  for (const bool v6 : {false, true}) {
+    const auto pick = [v6](const AddressReport& r) -> const std::string& {
+      return v6 ? r.v6 : r.v4;
+    };
+    // Live reports decide while a live peer reports this family; the kept
+    // reports of gone peers only stand in when none does.
+    bool any_live = false;
+    for (const auto& [peer, r] : reports) {
+      if (!r.gone_since && !pick(r).empty()) {
+        any_live = true;
+        break;
+      }
+    }
+    // Per network, how many of its peers report each address.
+    std::map<std::string, std::map<std::string, std::size_t>> by_network;
+    for (const auto& [peer, r] : reports) {
+      if (r.gone_since.has_value() == any_live || pick(r).empty()) {
+        continue;
+      }
+      ++by_network[r.network][pick(r)];
+    }
+    // Each network backs one address: the one most of its peers report (the
+    // smaller string on a tie). Many ids in one network naming many addresses
+    // still back only one.
+    std::map<std::string, std::size_t> tally;
+    for (const auto& [net, counts] : by_network) {
+      const auto top = std::max_element(
+          counts.begin(), counts.end(),
+          [](const auto& x, const auto& y) { return x.second < y.second; });
+      ++tally[top->first];
+    }
+    std::size_t best = 0;
+    for (const auto& [addr, n] : tally) {
+      best = std::max(best, n);
+    }
+    const std::size_t threshold =
+        best >= kAddressConfirmations ? kAddressConfirmations : 1;
+    std::vector<std::pair<std::size_t, std::string>> ranked;
+    for (const auto& [addr, n] : tally) {
+      if (n >= threshold && addr != bind) {
+        ranked.emplace_back(n, addr);
+      }
+    }
+    // Most-confirmed first; the address string only breaks ties.
+    std::sort(ranked.begin(), ranked.end(), [](const auto& x, const auto& y) {
+      return x.first != y.first ? x.first > y.first : x.second < y.second;
+    });
+    std::vector<std::string> family;
+    if (is_dialable(bind) && is_ipv6(bind) == v6) {
+      family.push_back(bind);
+    }
+    for (auto& [n, addr] : ranked) {
+      if (family.size() >= kAddressesPerFamily) {
+        break;
+      }
+      family.push_back(std::move(addr));
+    }
+    out.insert(out.end(), family.begin(), family.end());
+  }
+  return out;
+}
+
+void Node::age_address_reports(std::map<tier::core::PeerId, AddressReport>& reports,
+                               const std::set<tier::core::PeerId>& connected,
+                               std::chrono::steady_clock::time_point now) {
+  std::size_t gone = 0;
+  for (auto it = reports.begin(); it != reports.end();) {
+    AddressReport& r = it->second;
+    if (connected.count(it->first) != 0) {
+      r.gone_since.reset();
+    } else if (!r.gone_since) {
+      r.gone_since = now;
+    } else if (now - *r.gone_since >= kAddressReportTtl) {
+      it = reports.erase(it);
+      continue;
+    }
+    if (r.gone_since) {
+      ++gone;
+    }
+    ++it;
+  }
+  while (gone > kMaxGoneAddressReports) {
+    auto oldest = reports.end();
+    for (auto it = reports.begin(); it != reports.end(); ++it) {
+      if (it->second.gone_since &&
+          (oldest == reports.end() ||
+           *it->second.gone_since < *oldest->second.gone_since)) {
+        oldest = it;
+      }
+    }
+    reports.erase(oldest);
+    --gone;
+  }
 }
 
 std::vector<tier::core::PeerId> Node::ring_dial_targets(
@@ -911,34 +1019,30 @@ std::vector<tier::core::PeerId> Node::ring_dial_targets(
   return out;
 }
 
-void Node::handle_observed(const tier::core::PeerId& from,
+void Node::handle_observed(const tier::core::PeerId& from, ConnId conn,
                            std::span<const tier::crypto::Byte> payload) {
   const auto msg = tier::core::decode_observed_addr(payload);
-  if (!msg || !is_dialable(msg->address)) {
+  if (!msg || !is_dialable(msg->address) ||
+      !address_network(msg->address).has_value()) {
     return;
   }
-  // Accumulate every address a peer reports, not just the last one. A peer that
-  // has connected to us over both families reports each; overwriting here would
-  // collapse a dial-only node (one that only ever receives connections, e.g. the
-  // highest-id peer) to whichever family it was most recently dialed over, so it
-  // would advertise a single family even though both are reachable.
-  observed_[from].insert(msg->address);
+  const auto remote = endpoint_.remote_address(conn);
+  const auto network =
+      remote ? address_network(*remote) : std::optional<std::string>{};
+  if (!network) {
+    return;  // cannot tell where the report comes from: do not count it
+  }
+  // One address per family per peer, the latest winning: a dual-stack peer
+  // backs both families, and a peer sending many addresses holds two slots.
+  AddressReport& report = observed_[from];
+  report.network = *network;
+  report.gone_since.reset();
+  (is_ipv6(msg->address) ? report.v6 : report.v4) = msg->address;
 
-  // Advertise every address confirmed by enough peers, not just one: a
-  // dual-stack node is seen at its IPv4 address by IPv4 peers and at its IPv6
-  // address by IPv6 peers, and must advertise both so either family can reach it.
   std::vector<std::string> confirmed =
-      confirmed_addresses(observed_, kAddressConfirmations);
+      advertised_addresses(observed_, self_address_);
   if (confirmed.empty()) {
     return;
-  }
-  // Keep any dialable address we were started with (e.g. a concrete bind IP)
-  // alongside the observed ones.
-  if (is_dialable(self_address_) &&
-      std::find(confirmed.begin(), confirmed.end(), self_address_) ==
-          confirmed.end()) {
-    confirmed.push_back(self_address_);
-    std::sort(confirmed.begin(), confirmed.end());
   }
 
   const auto self = membership_.find(self_id_);

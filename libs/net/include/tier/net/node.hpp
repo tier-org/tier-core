@@ -354,13 +354,54 @@ class Node {
       std::chrono::steady_clock::time_point now,
       std::chrono::steady_clock::duration retry);
 
-  // Addresses observed by at least `threshold` distinct peers, sorted and
-  // unique. A single dual-stack peer that has seen us over both families
-  // contributes both, so a node reachable over IPv4 and IPv6 advertises both
-  // (not just whichever family it was most recently dialed over).
-  static std::vector<std::string> confirmed_addresses(
-      const std::map<tier::core::PeerId, std::set<std::string>>& observed,
-      std::size_t threshold);
+  // One reporting peer's view of where it sees us (observed_addr): the network
+  // it reports from and at most one address per family, a later report of a
+  // family replacing the earlier one. `gone_since` is set while no connection
+  // to the reporter is live; such a report is kept for kAddressReportTtl as a
+  // fallback for a family no live peer reports, then dropped.
+  struct AddressReport {
+    std::string network;  // the reporter's network, see address_network
+    std::string v4;       // empty: none reported
+    std::string v6;
+    std::optional<std::chrono::steady_clock::time_point> gone_since;
+  };
+  // At most this many addresses of one family are advertised (two families
+  // fill the record's limit of tier::core::kMaxAddressesPerPeer).
+  static constexpr std::size_t kAddressesPerFamily = 4;
+  // Once some address of a family is reported from this many distinct
+  // networks, addresses of that family reported from fewer are not advertised.
+  static constexpr std::size_t kAddressConfirmations = 2;
+  // How long the report of a disconnected peer is kept.
+  static constexpr std::chrono::hours kAddressReportTtl{1};
+  // At most this many reports of disconnected peers are kept; past it the
+  // oldest go first.
+  static constexpr std::size_t kMaxGoneAddressReports = 64;
+
+  // The network an "ip:port" belongs to, for counting address confirmations:
+  // "4:" and the first 24 bits for IPv4, "6:" and the first 48 bits for IPv6.
+  // Many peer ids from one host or one provider block count once. std::nullopt
+  // if the host is not an IP literal or the port is invalid.
+  static std::optional<std::string> address_network(const std::string& addr);
+
+  // The addresses to advertise, from the reports (static and pure, exposed for
+  // testing). Per family: only live reports count while there is one,
+  // otherwise the kept reports of disconnected peers; each reporting network
+  // backs one address, the one most of its peers report; past kAddressConfirmations, less-confirmed
+  // addresses drop out; the rest go most-confirmed first, at most
+  // kAddressesPerFamily. A dialable `bind` address leads its family. IPv4 first,
+  // then IPv6. So one peer, or many ids from one network, cannot crowd the real
+  // addresses out of the signed record.
+  static std::vector<std::string> advertised_addresses(
+      const std::map<tier::core::PeerId, AddressReport>& reports,
+      const std::string& bind);
+
+  // Mark the reports of peers with no live connection as gone, drop those gone
+  // for kAddressReportTtl and the oldest past kMaxGoneAddressReports (static,
+  // exposed for testing).
+  static void age_address_reports(
+      std::map<tier::core::PeerId, AddressReport>& reports,
+      const std::set<tier::core::PeerId>& connected,
+      std::chrono::steady_clock::time_point now);
 
   // Which backbone peers this node should hold a connection to, given the sorted
   // list of live backbone ids (docs/network.md, Phase 2). Instead of a full
@@ -442,9 +483,10 @@ class Node {
   // signed record with a new liveness) from costing a signature check per
   // record per message.
   [[nodiscard]] bool already_verified(const tier::core::PeerInfo& p) const;
-  // Record a peer's report of the address it observes us at; adopt it as our
-  // advertised address once enough peers agree.
-  void handle_observed(const tier::core::PeerId& from,
+  // Record a peer's report of the address it observes us at (it came over
+  // `conn`, whose remote address gives the reporter's network) and re-sign our
+  // record if the advertised set changes (advertised_addresses).
+  void handle_observed(const tier::core::PeerId& from, ConnId conn,
                        std::span<const tier::crypto::Byte> payload);
   // Verify a peer's signed enc_keys announce (against the identity key it
   // authenticated with) and cache its encryption keys, so we can send it
@@ -821,10 +863,9 @@ class Node {
   void service_send_outcomes();
   // [kAppKindClient][user][src][blob]: queue the blob for the undelivered hook.
   void note_undelivered_blob(const std::vector<tier::crypto::Byte>& plaintext);
-  // Per reporting peer, the set of addresses it has observed us at
-  // (observed_addr). A peer that has connected to us over both IPv4 and IPv6
-  // reports each, so this accumulates rather than overwrites.
-  std::map<tier::core::PeerId, std::set<std::string>> observed_;
+  // Per reporting peer, where it observes us (observed_addr), see
+  // AddressReport. Aged in poll (age_address_reports).
+  std::map<tier::core::PeerId, AddressReport> observed_;
   // Per dialed "ip:port", when we last issued a connect, to rate-limit redials
   // and avoid a duplicate connection to a peer whose handshake is still pending.
   std::map<std::string, std::chrono::steady_clock::time_point> dialed_;

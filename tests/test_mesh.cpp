@@ -1,4 +1,9 @@
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <map>
+#include <set>
+#include <string>
 #include <vector>
 
 #include "tier/core/control.hpp"
@@ -45,12 +50,161 @@ void codec_roundtrip() {
         "observed_addr with trailing byte rejected");
 }
 
+// Our advertised address set from peers' observed_addr reports (№11): one peer,
+// or many ids from one network, must not crowd the real addresses out of the
+// signed record, and reports of gone peers must age out.
+using Node = tier::net::Node;
+using Report = Node::AddressReport;
+using Reports = std::map<tier::core::PeerId, Report>;
+
+tier::core::PeerId pid(unsigned n) {
+  tier::core::PeerId id{};
+  id[0] = static_cast<std::uint8_t>(n >> 8U);
+  id[1] = static_cast<std::uint8_t>(n);
+  return id;
+}
+
+Report v4_report(const std::string& from, const std::string& addr) {
+  Report r;
+  r.network = Node::address_network(from).value_or("");
+  r.v4 = addr;
+  return r;
+}
+
+const std::string kReal = "203.0.113.7:7777";
+const std::string kWildcard = "0.0.0.0:7777";
+
+void address_selection() {
+  // Networks: /24 for IPv4, /48 for IPv6; only IP literals with a valid port.
+  check(Node::address_network("1.2.3.4:7777") == "4:010203", "IPv4 network is the /24");
+  check(Node::address_network("1.2.3.250:1") == Node::address_network("1.2.3.4:7777"),
+        "one /24 is one network");
+  check(Node::address_network("1.2.4.4:7777") != Node::address_network("1.2.3.4:7777"),
+        "another /24 is another network");
+  check(Node::address_network("[2001:db8:1:ffff::1]:7777") == "6:20010db80001",
+        "IPv6 network is the /48");
+  check(!Node::address_network("example.org:7777").has_value(), "a host name is no network");
+  check(!Node::address_network("1.2.3.4:0").has_value(), "port 0 is rejected");
+  check(!Node::address_network("1.2.3.4").has_value(), "no port is rejected");
+
+  // Bootstrap from a single seed: one report is enough.
+  {
+    Reports r{{pid(1), v4_report("198.51.100.1:7777", kReal)}};
+    check(Node::advertised_addresses(r, kWildcard) == std::vector<std::string>{kReal},
+          "one report is adopted at bootstrap");
+  }
+  // A real address confirmed from two networks drops a lie from a third.
+  {
+    Reports r{{pid(1), v4_report("198.51.100.1:7777", kReal)},
+              {pid(2), v4_report("192.0.2.1:7777", kReal)},
+              {pid(3), v4_report("100.64.0.1:7777", "1.1.1.1:1")}};
+    check(Node::advertised_addresses(r, kWildcard) == std::vector<std::string>{kReal},
+          "a lie from one network is dropped once the real address is confirmed");
+  }
+  // Many ids in one network, each naming a different address that sorts before
+  // the real one, against a single honest peer: the network backs only one of
+  // them, so the real address stays in the record.
+  {
+    Reports r{{pid(1), v4_report("198.51.100.1:7777", kReal)}};
+    for (unsigned i = 0; i < 50; ++i) {
+      r[pid(100 + i)] = v4_report("100.64.0." + std::to_string(i + 1) + ":7777",
+                                  "1.0.0." + std::to_string(i + 1) + ":1");
+    }
+    const auto adv = Node::advertised_addresses(r, kWildcard);
+    check(adv.size() == 2, "a sybil network backs one address");
+    check(std::find(adv.begin(), adv.end(), kReal) != adv.end(),
+          "sybils from one network do not crowd out the real address");
+  }
+  // Lies from many networks, none confirmed twice, the real one confirmed
+  // twice: only the real one.
+  {
+    Reports r{{pid(1), v4_report("198.51.100.1:7777", kReal)},
+              {pid(2), v4_report("192.0.2.1:7777", kReal)}};
+    for (unsigned i = 0; i < 20; ++i) {
+      r[pid(100 + i)] = v4_report("10." + std::to_string(i) + ".0.1:7777",
+                                  "1.0.0." + std::to_string(i + 1) + ":1");
+    }
+    check(Node::advertised_addresses(r, kWildcard) == std::vector<std::string>{kReal},
+          "unconfirmed lies from many networks are dropped");
+  }
+  // Unconfirmed addresses: at most kAddressesPerFamily, the configured bind first.
+  {
+    Reports r;
+    for (unsigned i = 0; i < 10; ++i) {
+      r[pid(i)] = v4_report("10." + std::to_string(i) + ".0.1:7777",
+                            "1.0.0." + std::to_string(i + 1) + ":1");
+    }
+    const auto adv = Node::advertised_addresses(r, "9.9.9.9:7777");
+    check(adv.size() == Node::kAddressesPerFamily, "at most kAddressesPerFamily per family");
+    check(!adv.empty() && adv.front() == "9.9.9.9:7777", "the bind address leads");
+  }
+  // A dual-stack peer backs both families: IPv4 first, then IPv6.
+  {
+    Report rep = v4_report("198.51.100.1:7777", kReal);
+    rep.v6 = "[2001:db8::7]:7777";
+    Reports r{{pid(1), rep}};
+    check(Node::advertised_addresses(r, kWildcard) ==
+              std::vector<std::string>({kReal, "[2001:db8::7]:7777"}),
+          "a dual-stack peer backs both families");
+  }
+  // The IPv6 peers are gone, an IPv4 peer reports: IPv6 stays, from the kept
+  // reports. The old IPv4 address of gone peers yields to the new live one at
+  // once (an IP change), even though more networks backed the old one.
+  {
+    const auto t = std::chrono::steady_clock::now();
+    Report g1 = v4_report("198.51.100.1:7777", "203.0.113.1:7777");
+    g1.v6 = "[2001:db8::7]:7777";
+    g1.gone_since = t;
+    Report g2 = v4_report("192.0.2.1:7777", "203.0.113.1:7777");
+    g2.gone_since = t;
+    Reports r{{pid(1), g1}, {pid(2), g2},
+              {pid(3), v4_report("100.64.0.1:7777", kReal)}};
+    check(Node::advertised_addresses(r, kWildcard) ==
+              std::vector<std::string>({kReal, "[2001:db8::7]:7777"}),
+          "a live report replaces the gone peers' address; gone IPv6 kept");
+  }
+
+  // Aging: a connected peer's report stays live; a disconnected one is marked,
+  // kept for kAddressReportTtl, then dropped.
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    Reports r{{pid(1), v4_report("198.51.100.1:7777", kReal)},
+              {pid(2), v4_report("192.0.2.1:7777", kReal)}};
+    const std::set<tier::core::PeerId> live{pid(1)};
+    Node::age_address_reports(r, live, t0);
+    check(r.size() == 2 && !r[pid(1)].gone_since && r[pid(2)].gone_since == t0,
+          "a disconnected peer's report is marked gone");
+    Node::age_address_reports(r, live, t0 + Node::kAddressReportTtl - std::chrono::seconds(1));
+    check(r.count(pid(2)) == 1, "a gone report is kept within the ttl");
+    Node::age_address_reports(r, live, t0 + Node::kAddressReportTtl);
+    check(r.count(pid(2)) == 0 && r.count(pid(1)) == 1, "a gone report is dropped after the ttl");
+  }
+  // Churned ids: at most kMaxGoneAddressReports gone reports, the oldest go.
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::size_t extra = 6;
+    const std::size_t total = Node::kMaxGoneAddressReports + extra;
+    Reports r;
+    for (std::size_t i = 0; i < total; ++i) {
+      Report rep = v4_report("10.0.0.1:7777", kReal);
+      rep.gone_since = t0 + std::chrono::seconds(static_cast<long>(i));
+      r[pid(static_cast<unsigned>(i))] = rep;
+    }
+    Node::age_address_reports(r, {}, t0 + std::chrono::seconds(static_cast<long>(total)));
+    check(r.size() == Node::kMaxGoneAddressReports, "gone reports are capped");
+    check(r.count(pid(0)) == 0 && r.count(pid(static_cast<unsigned>(extra) - 1)) == 0 &&
+              r.count(pid(static_cast<unsigned>(extra))) == 1,
+          "the oldest gone reports go first");
+  }
+}
+
 }  // namespace
 
 int main() {
   using tier::core::Role;
 
   codec_roundtrip();
+  address_selection();
 
   // Same star bootstrap as the gossip test - B and C only dial the seed A - but
   // here we require an actual full mesh: once B and C learn each other's real

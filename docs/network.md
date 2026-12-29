@@ -178,6 +178,16 @@ communicator presence service, then tries a direct connection. Hole punching
 helps when both clients are behind NAT. If a direct path cannot be established,
 a communicator may relay the end-to-end sealed message.
 
+A node learns its own reachable addresses from its peers: each peer tells it
+the address it sees the node at, and the node signs them into its record (with
+any concrete bind address first). Peers vote by network, a /24 for IPv4 and a
+/48 for IPv6, so many keys from one network count once. Once an address of one
+family is confirmed from two networks, addresses of that family seen from only
+one are not advertised; at most 4 addresses of each family are advertised,
+the most confirmed first. A peer that disconnected still counts for an hour,
+but only for a family that no connected peer reports, so after an IP change
+the new address replaces the old one as soon as a peer sees it.
+
 Messages from `tier` clients (the messenger, the wallet's parcels) reach
 offline recipients: the recipient's home node keeps them in its mailbox, or
 keepers keep them for up to 30 days (see [Nodes and roles](#nodes-and-roles)), until the client
