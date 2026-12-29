@@ -195,6 +195,7 @@ std::optional<std::string> json_field(std::string_view doc, std::string_view key
     if (!k) {
       return std::nullopt;
     }
+    const bool key_matches = (*k == key);
     while (i < doc.size() && json_space(doc[i])) {
       ++i;
     }
@@ -210,7 +211,7 @@ std::optional<std::string> json_field(std::string_view doc, std::string_view key
     if (!v) {
       return std::nullopt;
     }
-    if (*k == key) {
+    if (key_matches) {
       was_string = is_str;
       return v;
     }
