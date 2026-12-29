@@ -1690,7 +1690,7 @@ int cmd_wallet_pay(const std::string& sock,
   if (!parsed) {
     return 2;
   }
-  const std::vector<std::pair<std::string, std::uint16_t>> peers = *parsed;
+  const std::vector<std::pair<std::string, std::uint16_t>>& peers = *parsed;
   const std::string owner_hex = hex_of(owner_id);
 
   // Our unconfirmed spends first, each sent again only as itself: one that
