@@ -10,6 +10,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "tier/core/membership.hpp"
@@ -403,6 +404,57 @@ class Node {
       const std::set<tier::core::PeerId>& connected,
       std::chrono::steady_clock::time_point now);
 
+  // Limits on hole punching, so a punch signal or request cannot be used to
+  // make nodes dial arbitrary addresses at will (a reflection of traffic onto
+  // third parties). Pure state, exposed for testing.
+  class PunchGuard {
+   public:
+    using Clock = std::chrono::steady_clock;
+    // One initiate per origin per this interval, and one relayed request per
+    // sender and target. An honest node retries a punch to one target every
+    // 3 s (kPunchRetryInterval); the margin keeps a retry that arrives a little
+    // early through network jitter from being dropped.
+    static constexpr auto kRepeatInterval = std::chrono::seconds(2);
+    // A respond is taken only within this long after our own initiate to its
+    // origin.
+    static constexpr auto kRespondWindow = std::chrono::seconds(10);
+    // At most this many punch signals per second make us dial.
+    static constexpr std::size_t kDialsPerSecond = 10;
+    // A communicator relays at most this many requests per second per sender.
+    static constexpr std::size_t kRelaysPerSecond = 10;
+
+    // We sent an initiate toward `target`.
+    void note_initiated(const tier::core::PeerId& target, Clock::time_point now);
+    // Whether a signal (a respond if `respond`, else an initiate) naming
+    // `origin` may make us dial; `from_communicator`: it came from a peer our
+    // membership lists as a communicator. Counts the dial when it says yes.
+    bool allow_signal(const tier::core::PeerId& origin, bool respond,
+                      bool from_communicator, Clock::time_point now);
+    // Whether a communicator may relay `from`'s request toward `target`.
+    // Counts the relay when it says yes.
+    bool allow_relay(const tier::core::PeerId& from, const tier::core::PeerId& target,
+                     Clock::time_point now);
+    // Forget what no longer limits anything.
+    void prune(Clock::time_point now);
+    // Entries held, for testing that prune bounds them.
+    [[nodiscard]] std::size_t size() const noexcept;
+
+   private:
+    struct Window {
+      Clock::time_point start{};
+      std::size_t count = 0;
+    };
+    static bool take(Window& w, std::size_t limit, Clock::time_point now);
+    std::map<tier::core::PeerId, Clock::time_point> initiated_;
+    std::map<tier::core::PeerId, Clock::time_point> initiates_;
+    Window dials_{};
+    std::map<std::pair<tier::core::PeerId, tier::core::PeerId>, Clock::time_point>
+        relays_;
+    std::map<tier::core::PeerId, Window> relay_windows_;
+  };
+  // Dial history (dialed_) older than this is dropped.
+  static constexpr auto kDialedTtl = std::chrono::minutes(10);
+
   // Which backbone peers this node should hold a connection to, given the sorted
   // list of live backbone ids (docs/network.md, Phase 2). Instead of a full
   // mesh among infrastructure, a backbone node connects to its ring neighbors -
@@ -590,7 +642,7 @@ class Node {
                                  std::span<const tier::crypto::Byte> payload);
   // Target side: dial the origin's candidates and, on an initiate, reply so the
   // origin dials ours too (coordinated simultaneous open).
-  void handle_hole_punch_signal(ConnId conn,
+  void handle_hole_punch_signal(ConnId conn, const tier::core::PeerId& from,
                                 std::span<const tier::crypto::Byte> payload,
                                 std::chrono::steady_clock::time_point now);
   // Our own candidate addresses (what we advertise), for a punch.
@@ -815,6 +867,8 @@ class Node {
   // punch request for it (rate-limit).
   std::map<tier::core::PeerId, std::chrono::steady_clock::time_point> punch_grace_;
   std::map<tier::core::PeerId, std::chrono::steady_clock::time_point> punch_sent_;
+  PunchGuard punch_guard_;
+  std::chrono::steady_clock::time_point last_punch_prune_{};
   // Target id -> earliest time to fall back to a relay through a communicator
   // when neither the direct dial nor the hole punch has connected (set when we
   // first initiate a punch). The floor under symmetric NAT / CGNAT.

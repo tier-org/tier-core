@@ -340,7 +340,7 @@ Node::Node(tier::crypto::NodeIdentity identity, tier::core::RoleSet roles,
       return;
     }
     if (ctype == tier::core::ControlType::hole_punch_signal) {
-      handle_hole_punch_signal(conn, payload, std::chrono::steady_clock::now());
+      handle_hole_punch_signal(conn, from, payload, std::chrono::steady_clock::now());
       return;
     }
     if (ctype == tier::core::ControlType::relay_data) {
@@ -485,6 +485,11 @@ void Node::poll(int timeout_ms) {
   if (!observed_.empty()) {
     const std::set<tier::core::PeerId> live(neighbors.begin(), neighbors.end());
     age_address_reports(observed_, live, now);
+  }
+  if (now - last_punch_prune_ >= std::chrono::seconds(1)) {
+    last_punch_prune_ = now;
+    punch_guard_.prune(now);
+    std::erase_if(dialed_, [&](const auto& e) { return now - e.second >= kDialedTtl; });
   }
   autodial(now);
   fd_.tick(now, neighbors);
@@ -965,6 +970,83 @@ void Node::age_address_reports(std::map<tier::core::PeerId, AddressReport>& repo
     reports.erase(oldest);
     --gone;
   }
+}
+
+bool Node::PunchGuard::take(Window& w, std::size_t limit, Clock::time_point now) {
+  if (now - w.start >= std::chrono::seconds(1)) {
+    w.start = now;
+    w.count = 0;
+  }
+  if (w.count >= limit) {
+    return false;
+  }
+  ++w.count;
+  return true;
+}
+
+void Node::PunchGuard::note_initiated(const tier::core::PeerId& target,
+                                      Clock::time_point now) {
+  initiated_[target] = now;
+}
+
+bool Node::PunchGuard::allow_signal(const tier::core::PeerId& origin, bool respond,
+                                    bool from_communicator, Clock::time_point now) {
+  if (!from_communicator) {
+    return false;
+  }
+  if (respond) {
+    const auto it = initiated_.find(origin);
+    if (it == initiated_.end() || now - it->second > kRespondWindow) {
+      return false;  // we did not ask this peer to punch
+    }
+  } else {
+    const auto it = initiates_.find(origin);
+    if (it != initiates_.end() && now - it->second < kRepeatInterval) {
+      return false;
+    }
+  }
+  if (!take(dials_, kDialsPerSecond, now)) {
+    return false;
+  }
+  if (respond) {
+    initiated_.erase(origin);  // one respond per initiate
+  } else {
+    initiates_[origin] = now;
+  }
+  return true;
+}
+
+bool Node::PunchGuard::allow_relay(const tier::core::PeerId& from,
+                                   const tier::core::PeerId& target,
+                                   Clock::time_point now) {
+  const auto key = std::make_pair(from, target);
+  const auto it = relays_.find(key);
+  if (it != relays_.end() && now - it->second < kRepeatInterval) {
+    return false;
+  }
+  if (!take(relay_windows_[from], kRelaysPerSecond, now)) {
+    return false;
+  }
+  relays_[key] = now;
+  return true;
+}
+
+void Node::PunchGuard::prune(Clock::time_point now) {
+  // Each entry is dropped once past the time it limits anything.
+  std::erase_if(initiated_,
+                [&](const auto& e) { return now - e.second > kRespondWindow; });
+  std::erase_if(initiates_,
+                [&](const auto& e) { return now - e.second >= kRepeatInterval; });
+  std::erase_if(relays_,
+                [&](const auto& e) { return now - e.second >= kRepeatInterval; });
+  std::erase_if(relay_windows_, [&](const auto& e) {
+    return now - e.second.start >= std::chrono::seconds(1);
+  });
+}
+
+std::size_t Node::PunchGuard::size() const noexcept {
+  return initiated_.size() + initiates_.size() + relays_.size() +
+         relay_windows_.size();
 }
 
 std::vector<tier::core::PeerId> Node::ring_dial_targets(
@@ -1546,16 +1628,30 @@ void Node::handle_hole_punch_request(ConnId conn, const tier::core::PeerId& from
   if (target_conn == conn_by_peer_.end()) {
     return;
   }
+  if (!punch_guard_.allow_relay(from, req->target, std::chrono::steady_clock::now())) {
+    return;  // this sender asks too often
+  }
   (void)conn;  // the originator's connection; the origin id is `from`
   endpoint_.send(target_conn->second,
                  tier::msg::make_hole_punch_signal(from, req->phase, req->addresses));
 }
 
-void Node::handle_hole_punch_signal(ConnId conn,
+void Node::handle_hole_punch_signal(ConnId conn, const tier::core::PeerId& from,
                                     std::span<const tier::crypto::Byte> payload,
                                     std::chrono::steady_clock::time_point now) {
   const auto sig = tier::msg::open_hole_punch_signal(payload);
   if (!sig) {
+    return;
+  }
+  // Only a communicator relays punches, a respond answers only our own recent
+  // initiate, and the dials are rate limited: otherwise any peer could make us
+  // dial addresses of its choosing.
+  const auto sender = membership_.find(from);
+  const bool from_communicator =
+      sender && tier::core::has_role(sender->roles, tier::core::Role::communicator);
+  if (!punch_guard_.allow_signal(sig->origin,
+                                 sig->phase == tier::msg::PunchPhase::respond,
+                                 from_communicator, now)) {
     return;
   }
   // Dial the origin's candidates now: our outbound opens our NAT for it, and it
@@ -1587,6 +1683,7 @@ void Node::initiate_hole_punch(const tier::core::PeerId& target,
     }
   }
   punch_sent_[target] = now;
+  punch_guard_.note_initiated(target, now);
 }
 
 void Node::handle_relay_data(const tier::core::PeerId& from,

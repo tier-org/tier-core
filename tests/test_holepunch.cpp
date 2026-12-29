@@ -3,7 +3,10 @@
 //   2. the simulated restricted NAT really blocks a one-sided dial (so the test
 //      is meaningful);
 //   3. with a communicator to coordinate, two NAT'd clients complete a direct
-//      connection by a simultaneous open and the message arrives.
+//      connection by a simultaneous open and the message arrives;
+//   4. the punch limits (Node::PunchGuard): only a communicator's signal, a
+//      respond only to our own initiate, and rate limits on dials and relays.
+#include <chrono>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -83,12 +86,85 @@ void test_codec() {
   }
 }
 
+tier::core::PeerId pid(unsigned n) {
+  tier::core::PeerId id{};
+  id[0] = static_cast<Byte>(n >> 8U);
+  id[1] = static_cast<Byte>(n);
+  return id;
+}
+
+void test_guard() {
+  using Guard = tier::net::Node::PunchGuard;
+  using std::chrono::milliseconds;
+  using std::chrono::seconds;
+  const auto t0 = std::chrono::steady_clock::now();
+
+  {
+    Guard g;
+    check(!g.allow_signal(pid(1), false, false, t0),
+          "a signal not from a communicator makes no dial");
+    check(g.allow_signal(pid(1), false, true, t0), "a communicator's initiate dials");
+    check(!g.allow_signal(pid(1), false, true, t0 + milliseconds(1900)),
+          "a repeated initiate from one origin is refused within the interval");
+    check(g.allow_signal(pid(1), false, true, t0 + Guard::kRepeatInterval),
+          "an initiate after the interval dials again");
+  }
+  {
+    Guard g;
+    check(!g.allow_signal(pid(2), true, true, t0), "an unasked respond makes no dial");
+    g.note_initiated(pid(2), t0);
+    check(!g.allow_signal(pid(3), true, true, t0),
+          "a respond from a peer we did not ask makes no dial");
+    check(g.allow_signal(pid(2), true, true, t0 + seconds(1)),
+          "a respond to our initiate dials");
+    check(!g.allow_signal(pid(2), true, true, t0 + seconds(2)),
+          "one respond per initiate");
+    g.note_initiated(pid(2), t0);
+    check(!g.allow_signal(pid(2), true, true, t0 + Guard::kRespondWindow + seconds(1)),
+          "a respond after the window makes no dial");
+  }
+  {
+    Guard g;
+    std::size_t allowed = 0;
+    const std::size_t sent = Guard::kDialsPerSecond + 5;
+    for (std::size_t i = 0; i < sent; ++i) {
+      if (g.allow_signal(pid(static_cast<unsigned>(100 + i)), false, true, t0)) {
+        ++allowed;
+      }
+    }
+    check(allowed == Guard::kDialsPerSecond, "at most kDialsPerSecond dials a second");
+    check(g.allow_signal(pid(999), false, true, t0 + seconds(1)),
+          "dials resume the next second");
+  }
+  {
+    Guard g;
+    check(g.allow_relay(pid(1), pid(2), t0), "a request is relayed");
+    check(!g.allow_relay(pid(1), pid(2), t0 + seconds(1)),
+          "the same request again is refused within the interval");
+    check(g.allow_relay(pid(2), pid(1), t0 + seconds(1)),
+          "the other direction is a different request");
+    std::size_t allowed = 1;
+    const std::size_t sent = Guard::kRelaysPerSecond + 5;
+    for (std::size_t i = 0; i < sent; ++i) {
+      if (g.allow_relay(pid(1), pid(static_cast<unsigned>(100 + i)), t0)) {
+        ++allowed;
+      }
+    }
+    check(allowed == Guard::kRelaysPerSecond, "at most kRelaysPerSecond relays per sender");
+    check(g.allow_relay(pid(7), pid(100), t0), "another sender has its own budget");
+    check(g.size() > 0, "the guard holds entries");
+    g.prune(t0 + Guard::kRespondWindow + seconds(1));
+    check(g.size() == 0, "prune forgets what no longer limits anything");
+  }
+}
+
 }  // namespace
 
 int main() {
   using tier::core::Role;
 
   test_codec();
+  test_guard();
 
   // --- the simulated NAT must block a one-sided dial ---
   {

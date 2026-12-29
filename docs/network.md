@@ -178,6 +178,14 @@ communicator presence service, then tries a direct connection. Hole punching
 helps when both clients are behind NAT. If a direct path cannot be established,
 a communicator may relay the end-to-end sealed message.
 
+Punching is limited so that it cannot be used to make nodes dial addresses of
+someone else's choosing. A node dials on a punch signal only if the signal
+comes from a communicator, a reply only answers its own punch request of the
+last 10 seconds, it takes one request from the same peer at most every 2
+seconds, and it dials on at most 10 signals a second. A communicator relays
+the same request (sender and target) at most every 2 seconds and at most 10
+requests a second from one sender.
+
 A node learns its own reachable addresses from its peers: each peer tells it
 the address it sees the node at, and the node signs them into its record (with
 any concrete bind address first). Peers vote by network, a /24 for IPv4 and a
