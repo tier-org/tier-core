@@ -1023,9 +1023,12 @@ Existing existing_at(const fs::path& path, const std::optional<HomeUser>& user) 
 bool move_aside_at(int dir, const std::string& name, const std::string& stamp) {
   for (const char* side : {"", "-wal", "-shm", "-journal", "-lock"}) {
     const std::string from = name + side;
+    std::string to = from;
+    to += ".bak-";
+    to += stamp;
     struct stat st {};
     if (::fstatat(dir, from.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
-        ::renameat(dir, from.c_str(), dir, (from + ".bak-" + stamp).c_str()) != 0) {
+        ::renameat(dir, from.c_str(), dir, to.c_str()) != 0) {
       return false;
     }
   }
@@ -1297,7 +1300,12 @@ namespace {
 bool restore_home_file(const Entry& e, const Target& t, bool set_owner, bool replace,
                        const fs::path& staged, const std::string& stamp,
                        std::string& err) {
-  const fs::path rel = t.path.lexically_relative(t.user->home);
+  if (!t.user) {
+    err = "not a home target: " + t.path.string();
+    return false;
+  }
+  const HomeUser& user = *t.user;
+  const fs::path rel = t.path.lexically_relative(user.home);
   if (rel.empty() || *rel.begin() == "..") {
     err = "cannot place " + t.path.string();
     return false;
@@ -1305,19 +1313,19 @@ bool restore_home_file(const Entry& e, const Target& t, bool set_owner, bool rep
   std::optional<Owner> dir_owner;
   std::optional<Owner> file_owner;
   if (set_owner) {
-    dir_owner = Owner{t.user->uid, t.user->gid};
+    dir_owner = Owner{user.uid, user.gid};
     Owner o;
     owner_ids(e, t.user, o.uid, o.gid);
     file_owner = o;
   }
   // A home not there yet is made as before (its parents are not the user's).
   std::error_code hec;
-  if (!fs::exists(t.user->home, hec) &&
-      !make_parents(fs::path(t.user->home) / ".", t.user, set_owner)) {
-    err = "cannot create the home " + t.user->home;
+  if (!fs::exists(user.home, hec) &&
+      !make_parents(fs::path(user.home) / ".", t.user, set_owner)) {
+    err = "cannot create the home " + user.home;
     return false;
   }
-  const Fd dir = open_dir_under(t.user->home, rel.parent_path(), true, dir_owner);
+  const Fd dir = open_dir_under(user.home, rel.parent_path(), true, dir_owner);
   if (!dir.ok()) {
     err = "cannot open the directory for " + t.path.string() + ": " +
           std::strerror(errno) + " (a symbolic link in the home is not followed)";
