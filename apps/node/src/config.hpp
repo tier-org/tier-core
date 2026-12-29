@@ -471,7 +471,7 @@ inline std::optional<Config> parse_config(std::string_view text,
       if (!n) {
         return fail("'" + std::string(key) + "' must be a positive integer");
       }
-      *field = *n;
+      *field = n;
       continue;
     }
 
