@@ -961,9 +961,12 @@ void Node::age_address_reports(std::map<tier::core::PeerId, AddressReport>& repo
   while (gone > kMaxGoneAddressReports) {
     auto oldest = reports.end();
     for (auto it = reports.begin(); it != reports.end(); ++it) {
-      if (it->second.gone_since &&
-          (oldest == reports.end() ||
-           *it->second.gone_since < *oldest->second.gone_since)) {
+      const auto& since = it->second.gone_since;
+      if (!since.has_value()) {
+        continue;
+      }
+      if (oldest == reports.end() ||
+          since.value() < oldest->second.gone_since.value_or(since.value())) {
         oldest = it;
       }
     }

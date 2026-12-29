@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -83,9 +84,13 @@ int main() {
     PeerId p2{};
     p2[0] = 2;
 
-    std::map<PeerId, std::set<std::string>> observed;
-    observed[p1] = {"[2604:4500:9:7::2]:7777", "66.165.245.6:7777"};
-    const auto both = tier::net::Node::confirmed_addresses(observed, 1);
+    using Report = tier::net::Node::AddressReport;
+    const std::string bind = "0.0.0.0:7777";  // wildcard: never advertised
+
+    std::map<PeerId, Report> observed;
+    observed[p1] = Report{"4:0a0000", "66.165.245.6:7777", "[2604:4500:9:7::2]:7777",
+                          std::nullopt};
+    const auto both = tier::net::Node::advertised_addresses(observed, bind);
     check(both.size() == 2, "one dual-stack peer confirms both families");
     check(std::find(both.begin(), both.end(), "66.165.245.6:7777") != both.end(),
           "IPv4 confirmed from a dual-stack peer");
@@ -93,14 +98,17 @@ int main() {
               both.end(),
           "IPv6 confirmed from a dual-stack peer");
 
-    // Threshold still honored: an address seen by too few distinct peers is
-    // withheld, and one seen by enough is kept.
-    std::map<PeerId, std::set<std::string>> sparse;
-    sparse[p1] = {"10.0.0.1:7777", "10.0.0.9:7777"};
-    sparse[p2] = {"10.0.0.1:7777"};
-    const auto quorum = tier::net::Node::confirmed_addresses(sparse, 2);
+    // Threshold still honored: once an address is backed by two reporters in
+    // distinct networks, one seen by a single reporter is withheld.
+    PeerId p3{};
+    p3[0] = 3;
+    std::map<PeerId, Report> sparse;
+    sparse[p1] = Report{"4:0a0001", "10.0.0.1:7777", "", std::nullopt};
+    sparse[p2] = Report{"4:0a0002", "10.0.0.1:7777", "", std::nullopt};
+    sparse[p3] = Report{"4:0a0003", "10.0.0.9:7777", "", std::nullopt};
+    const auto quorum = tier::net::Node::advertised_addresses(sparse, bind);
     check(quorum.size() == 1 && quorum.front() == "10.0.0.1:7777",
-          "only an address backed by >= threshold distinct peers is confirmed");
+          "only an address backed by >= threshold distinct networks is confirmed");
   }
 
   // Version policy: a node refuses to admit a gossiped peer whose advertised
