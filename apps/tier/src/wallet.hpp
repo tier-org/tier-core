@@ -224,6 +224,14 @@ void note_executed_part(Wallet& w, const tier::crypto::Digest256& mda,
                         const tier::ledger::TransferBody& body,
                         const tier::codec::Certificate& cert);
 
+// A committed spend of the multisig `mda` (`parcel`, a commit), however it
+// committed (the planning run, or a later resend of the unconfirmed spend): its
+// coins spent, its change to the multisig recorded, and an executed part of a
+// payout the wallet knows recorded as done (part 0 also as the anchor). The
+// part's index if it was one; nullopt otherwise (or the commit does not verify).
+std::optional<std::uint32_t> ingest_multisig_commit(Wallet& w, const tier::crypto::Digest256& mda,
+                                                    const std::vector<std::uint8_t>& parcel);
+
 // Approvals of `subject` among the votes the wallet holds, valid under `cfg`.
 [[nodiscard]] std::vector<tier::modules::multisig::Approval> approvals_of(
     const tier::crypto::Digest256& network_id, const tier::cli::WalletStore& store, const tier::modules::multisig::ConfigView& cfg,

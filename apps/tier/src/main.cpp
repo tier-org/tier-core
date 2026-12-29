@@ -745,7 +745,13 @@ std::optional<std::vector<std::uint8_t>> send_pending(
                stderr);
     return std::nullopt;
   }
-  (void)tier::client::ingest_parcel(w, outcome->detail);
+  if (p.owner_id == w.owner_hex) {
+    (void)tier::client::ingest_parcel(w, outcome->detail);
+  } else if (const auto mda = digest_from_hex(p.owner_id)) {
+    // A multisig's spend: its change goes to the multisig, and an executed
+    // part of a payout is recorded as done (else it would be planned again).
+    (void)tier::client::ingest_multisig_commit(w, *mda, outcome->detail);
+  }
   w.store.drop_pending(p.tx_hash);
   std::vector<tier::crypto::Ed25519PublicKey> to;
   for (const auto& r : p.recipients) {
@@ -2261,7 +2267,22 @@ int execute_payout(Acting& a, const std::string& subject_hex, bool keep) {
       return 1;
     }
   }
-  resend_pending_spends(*a.session, a.wallet, owner, a.id.public_key(), hint);
+  // Unconfirmed spends of the multisig go again, each only as itself. One that
+  // commits now is taken in by send_pending; if it was a payout's first part,
+  // the other members (and a later executor) need its anchor.
+  for (const auto& pend : a.wallet.store.pending_spends(owner)) {
+    std::printf("sending unconfirmed spend %s again\n", pend.tx_hash.c_str());
+    const auto parcel = send_pending(*a.session, a.wallet, pend, a.id.public_key(), hint);
+    if (!parcel) {
+      continue;
+    }
+    const auto commit = tier::client::decode_commit_any(
+        tier::crypto::ByteSpan(parcel->data(), parcel->size()));
+    if (commit && tier::client::ingest_multisig_commit(a.wallet, a.ref.mda, *parcel) ==
+                      std::optional<std::uint32_t>(0)) {
+      share(a, {tier::client::encode_bare_commit(commit->transfer.body, commit->cert)}, keep);
+    }
+  }
   const auto parts = ms::split_parts(tier::client::outputs_of(payments), p.part_size);
   const tier::ledger::Owner self{tier::codec::kOwnerKindModule, a.ref.mda};
   std::size_t paid = 0;

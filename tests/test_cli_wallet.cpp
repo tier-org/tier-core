@@ -7,6 +7,11 @@
 #include <cstdio>
 #include <string>
 
+#include "tier/codec/certificate.hpp"
+#include "tier/codec/coin.hpp"
+#include "tier/ledger/payment_client.hpp"
+#include "tier/ledger/spend.hpp"
+#include "wallet_pay.hpp"
 #include "wallet_store.hpp"
 
 namespace {
@@ -36,6 +41,96 @@ WalletCoin genesis_coin(const std::string& id, std::uint64_t amount,
   c.genesis_index = gidx;
   c.status = 0;
   return c;
+}
+
+std::string hex32(const tier::crypto::Digest256& d) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  for (const auto b : d) {
+    out.push_back(kHex[(b >> 4) & 0xF]);
+    out.push_back(kHex[b & 0xF]);
+  }
+  return out;
+}
+
+// A spend of genesis coin `coin_id` (owned by `owner`): `pay` to another owner,
+// `change` back to `owner`. Unsigned: the wallet's protocol does not verify.
+tier::ledger::Transfer spend_of(const tier::crypto::Digest256& coin_id,
+                                const tier::crypto::Digest256& owner, std::uint64_t pay,
+                                std::uint64_t change) {
+  tier::ledger::Transfer t;
+  tier::codec::InputRef in;
+  in.coin_id = coin_id;
+  in.source = tier::codec::InputSource::genesis;
+  t.body.inputs.push_back(in);
+  tier::codec::AssetId tier_asset{};
+  tier_asset[31] = 1;
+  tier::crypto::Digest256 other{};
+  other[0] = 0x77;
+  t.body.outputs.push_back(tier::codec::Output{tier::codec::Owner{1, other}, tier_asset, pay});
+  t.body.outputs.push_back(tier::codec::Output{tier::codec::Owner{1, owner}, tier_asset, change});
+  t.witnesses.assign(1, tier::ledger::Signature{});
+  return t;
+}
+
+// tierctl wallet pay's unconfirmed-spend protocol: a spend is kept, its coin
+// reserved, before it is sent; another spend of that coin is refused; the
+// commit records the change and drops the pending entry.
+void test_pay_protocol(const std::string& path) {
+  std::remove(path.c_str());
+  auto store = WalletStore::open(path);
+  check(store.has_value(), "pay: wallet opens");
+  if (!store) {
+    return;
+  }
+  tier::crypto::Digest256 owner{};
+  owner[0] = 0x11;
+  tier::crypto::Digest256 coin_id{};
+  coin_id[0] = 0x22;
+  WalletCoin c = genesis_coin(hex32(coin_id), 150, 0);
+  c.owner_id = hex32(owner);
+  store->add_coin(c);
+  tier::crypto::Digest256 coin2{};
+  coin2[0] = 0x33;
+  WalletCoin c2 = genesis_coin(hex32(coin2), 500, 1);
+  c2.owner_id = hex32(owner);
+  store->add_coin(c2);
+
+  const auto first = spend_of(coin_id, owner, 100, 50);
+  check(tier::cli::reserve_own_spend(*store, owner, first, {std::string(64, 'b')}),
+        "pay: the spend is kept before it is sent");
+  const auto pending = store->pending_spends(hex32(owner));
+  check(pending.size() == 1 && pending[0].recipients.size() == 1,
+        "pay: one unconfirmed spend, with its recipient");
+  const auto again = pending.empty() ? std::nullopt : tier::cli::pending_transfer(pending[0]);
+  check(again && tier::ledger::transfer_hash(*again) == tier::ledger::transfer_hash(first),
+        "pay: the kept spend decodes to the same transfer");
+  const auto free_coins = store->spendable(hex32(owner));
+  check(free_coins.size() == 1 && free_coins[0].coin_id == hex32(coin2),
+        "pay: its coin is reserved (not spendable)");
+  // A retry with another amount is another spend of the same coin: refused.
+  const auto other = spend_of(coin_id, owner, 90, 60);
+  check(!tier::cli::reserve_own_spend(*store, owner, other, {}),
+        "pay: a different spend of a reserved coin is refused");
+  check(tier::cli::reserve_own_spend(*store, owner, first, {std::string(64, 'b')}),
+        "pay: the same spend again is fine");
+
+  tier::codec::Certificate cert;
+  cert.tx_hash = tier::ledger::transfer_hash(first);
+  const auto parcel = tier::cli::record_own_commit(*store, owner, first, cert);
+  check(!parcel.empty(), "pay: the commit parcel is returned");
+  check(store->pending_spends(hex32(owner)).empty(), "pay: committed, the spend is no longer kept");
+  const auto spent = store->coin(hex32(coin_id));
+  check(spent && spent->status == 2, "pay: the coin is spent");
+  const auto owned = tier::ledger::scan_owned_outputs(first.body, owner);
+  const auto change =
+      owned.size() == 1 ? store->coin(hex32(owned[0].coin_id)) : std::nullopt;
+  check(change && change->status == 0 && change->amount == 50 && change->proof == parcel,
+        "pay: the change is spendable, the commit its proof");
+  // Taken in twice (a resend after a crash past the quorum): nothing doubles.
+  (void)tier::cli::record_own_commit(*store, owner, first, cert);
+  check(store->spendable(hex32(owner)).size() == 2, "pay: a second record changes nothing");
+  std::remove(path.c_str());
 }
 
 }  // namespace
@@ -157,6 +252,7 @@ int main() {
   }
 
   std::remove(path.c_str());
+  test_pay_protocol(path + "-pay");
   if (g_failures == 0) {
     std::puts("cli_wallet: all checks passed");
   }

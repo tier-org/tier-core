@@ -504,10 +504,12 @@ std::optional<std::uint16_t> executor_check(const ms::ConfigView& cfg,
 // A committed transfer of the multisig `mda_hex` that executed a part of one
 // of its payouts the wallet knows: record the part as done ("D") and, for the
 // first part, keep the transfer as the payout's anchor ("A"). Returns whether
-// it was one.
-bool note_parts(const tier::crypto::Digest256& network_id, tier::cli::WalletStore& store,
-                const std::string& mda_hex,
-                const tier::ledger::TransferBody& body, const std::vector<std::uint8_t>& bare) {
+// the part's index if it was one.
+std::optional<std::uint32_t> note_parts(const tier::crypto::Digest256& network_id,
+                                        tier::cli::WalletStore& store,
+                                        const std::string& mda_hex,
+                                        const tier::ledger::TransferBody& body,
+                                        const std::vector<std::uint8_t>& bare) {
   std::vector<tier::crypto::Digest256> markers;
   for (const auto& in : body.inputs) {
     if (in.source == tier::codec::InputSource::marker && hex_of(in.module_id) == mda_hex) {
@@ -515,7 +517,7 @@ bool note_parts(const tier::crypto::Digest256& network_id, tier::cli::WalletStor
     }
   }
   if (markers.empty()) {
-    return false;
+    return std::nullopt;
   }
   const auto tx = hex_of(tier::codec::transfer_tx_hash(body));
   const auto now = static_cast<std::int64_t>(std::time(nullptr));
@@ -541,10 +543,10 @@ bool note_parts(const tier::crypto::Digest256& network_id, tier::cli::WalletStor
       (void)store.put_ms_item(tier::cli::MultisigItem{
           mda_hex, "D", pi.subject, chunk_key(part), std::vector<std::uint8_t>(tx.begin(), tx.end()),
           now});
-      return true;
+      return part;
     }
   }
-  return false;
+  return std::nullopt;
 }
 
 }  // namespace
@@ -553,6 +555,17 @@ void note_executed_part(Wallet& w, const tier::crypto::Digest256& mda,
                         const tier::ledger::TransferBody& body, const tier::codec::Certificate& cert) {
   (void)note_parts(w.genesis.committee.network_id, w.store, hex_of(mda), body,
                    encode_bare_commit(body, cert));
+}
+
+std::optional<std::uint32_t> ingest_multisig_commit(Wallet& w, const tier::crypto::Digest256& mda,
+                                                    const std::vector<std::uint8_t>& parcel) {
+  const auto msg = verify_parcel(w.genesis, tier::crypto::ByteSpan(parcel.data(), parcel.size()));
+  if (!msg) {
+    return std::nullopt;
+  }
+  (void)ingest_parcel_for(w, parcel, tier::ledger::Owner{tier::codec::kOwnerKindModule, mda});
+  return note_parts(w.genesis.committee.network_id, w.store, hex_of(mda), msg->transfer.body,
+                    encode_bare_commit(msg->transfer.body, msg->cert));
 }
 
 std::vector<tier::ledger::GenesisModule> genesis_multisigs(
@@ -1065,7 +1078,8 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
       }
       for (const auto& m : w.store.multisigs()) {
         if (note_parts(w.genesis.committee.network_id, w.store, m.mda, msg->transfer.body,
-                       encode_bare_commit(msg->transfer.body, msg->cert))) {
+                       encode_bare_commit(msg->transfer.body, msg->cert))
+                .has_value()) {
           set_what("a committed part of a payout of " + m.label);
           return true;
         }

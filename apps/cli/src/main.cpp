@@ -56,6 +56,7 @@
 #include "tier/msg/registration.hpp"
 #include "tier/net/node.hpp"
 #include "backup.hpp"
+#include "wallet_pay.hpp"
 #include "wallet_store.hpp"
 
 namespace {
@@ -1585,6 +1586,38 @@ bool deliver_parcel(const std::string& sock, const tier::core::PeerId& from_user
 // Spends a coin the wallet owns (auto-selected), commits it with the validators,
 // records the change, and delivers the payment parcel to the recipient user over
 // the messaging path. --to is the recipient's user id (= the coin owner id).
+// Deliver payment `parcel` to user `to_hex` over the messaging path. It is
+// recorded in the outgoing queue first, so an undelivered parcel can be resent
+// later (wallet resend) once the recipient comes online.
+bool deliver_payment(const std::string& sock, tier::cli::WalletStore& store,
+                     const tier::core::PeerId& from_user, const std::string& to_hex,
+                     const std::vector<std::uint8_t>& parcel) {
+  const auto to_id = parse_hex32(to_hex);
+  if (!to_id) {
+    return false;
+  }
+  std::array<std::uint8_t, tier::app::kMsgIdLen> msg_id{};
+  {
+    std::random_device rd;
+    for (auto& b : msg_id) {
+      b = static_cast<std::uint8_t>(rd());
+    }
+  }
+  tier::cli::OutgoingParcel op;
+  op.msg_id = hex_of(msg_id);
+  op.to_user = to_hex;
+  op.parcel = parcel;
+  op.ts = static_cast<std::int64_t>(std::time(nullptr));
+  op.delivered = false;
+  store.add_outgoing(op);
+  const bool delivered =
+      deliver_parcel(sock, from_user, *to_id, msg_id, parcel, std::chrono::seconds(5));
+  if (delivered) {
+    store.mark_delivered(op.msg_id);
+  }
+  return delivered;
+}
+
 int cmd_wallet_pay(const std::string& sock,
                    const std::vector<std::string_view>& args) {
   std::string key_file;
@@ -1642,6 +1675,7 @@ int cmd_wallet_pay(const std::string& sock,
   // analysis across this long function.
   const tier::core::PeerId from_user = *from_user_opt;
   const tier::crypto::Digest256 to_id = *to_id_opt;
+  const std::uint64_t pay_amount = *amount;
 
   tier::crypto::NodeIdentity identity = tier::crypto::NodeIdentity::generate();
   tier::ledger::GenesisFile gen;
@@ -1652,16 +1686,56 @@ int cmd_wallet_pay(const std::string& sock,
     return 2;
   }
 
+  const auto parsed = parse_validators(validators, "wallet pay");
+  if (!parsed) {
+    return 2;
+  }
+  const std::vector<std::pair<std::string, std::uint16_t>> peers = *parsed;
+  const std::string owner_hex = hex_of(owner_id);
+
+  // Our unconfirmed spends first, each sent again only as itself: one that
+  // missed quorum may hold locks on some validators, and a different spend of
+  // its coin could split the committee and freeze the coin for good.
+  for (const auto& p : store->pending_spends(owner_hex)) {
+    const auto t = tier::cli::pending_transfer(p);
+    if (!t) {
+      std::fprintf(stderr, "wallet pay: unconfirmed spend %s is unreadable; skipped\n",
+                   p.tx_hash.c_str());
+      continue;
+    }
+    std::printf("sending unconfirmed spend %s again\n", p.tx_hash.c_str());
+    std::size_t votes = 0;
+    std::size_t reached = 0;
+    const auto cert =
+        submit_and_commit(current_network(), gen.committee, *t, peers, votes, reached);
+    if (!cert) {
+      std::fprintf(stderr,
+                   "wallet pay: spend %s not committed - %zu vote(s) from %zu validator(s);\n"
+                   "  it is kept and its coin stays reserved; the next wallet pay sends it\n"
+                   "  again\n",
+                   p.tx_hash.c_str(), votes, reached);
+      continue;
+    }
+    const auto parcel = tier::cli::record_own_commit(*store, owner_id, *t, *cert);
+    const std::string to = p.recipients.empty() ? std::string() : p.recipients.front();
+    const bool delivered = !to.empty() && deliver_payment(sock, *store, from_user, to, parcel);
+    std::printf("committed tx %s\n  %zu vote(s), %zu validator(s); delivery %s\n",
+                p.tx_hash.c_str(), votes, reached,
+                delivered ? "confirmed"
+                          : "pending (recipient offline? run wallet resend later to retry)");
+  }
+
   // Conservation check up front (amount + fee must not overflow).
-  if (fee > std::numeric_limits<std::uint64_t>::max() - *amount) {
+  if (fee > std::numeric_limits<std::uint64_t>::max() - pay_amount) {
     std::fputs("wallet pay: amount + fee overflows\n", stderr);
     return 2;
   }
-  const std::uint64_t need_total = *amount + fee;
+  const std::uint64_t need_total = pay_amount + fee;
 
-  // Select one spendable coin that covers amount + fee (smallest-first).
+  // Select one spendable coin that covers amount + fee (smallest-first). A
+  // coin in an unconfirmed spend is not spendable.
   std::optional<tier::cli::WalletCoin> chosen;
-  for (const auto& c : store->spendable(hex_of(owner_id))) {
+  for (const auto& c : store->spendable(owner_hex)) {
     if (c.asset_id == tier::codec::kTierAsset && c.amount >= need_total) {
       chosen = c;
       break;
@@ -1682,7 +1756,7 @@ int cmd_wallet_pay(const std::string& sock,
         tier::ledger::Owner{1, owner_id}, chosen->asset_id, chosen->amount};
     transfer = tier::ledger::build_genesis_spend(
         gen.committee, identity.signer(),
-        chosen->genesis_index.value_or(0), coin, recipient, *amount, fee);
+        chosen->genesis_index.value_or(0), coin, recipient, pay_amount, fee);
   } else {
     const auto parent = tier::ledger::decode_transfer_commit(
         tier::crypto::ByteSpan(chosen->proof.data(), chosen->proof.size()));
@@ -1692,73 +1766,36 @@ int cmd_wallet_pay(const std::string& sock,
     }
     transfer = tier::ledger::build_tx_spend(
         gen.committee, identity.signer(), parent->transfer.body, parent->cert,
-        chosen->output_index.value_or(0), recipient, *amount, fee);
+        chosen->output_index.value_or(0), recipient, pay_amount, fee);
   }
   if (!transfer) {
     std::fputs("wallet pay: cannot build transfer\n", stderr);
     return 1;
   }
 
-  const auto parsed = parse_validators(validators, "wallet pay");
-  if (!parsed) {
-    return 2;
+  // Kept, its coin reserved, BEFORE it is sent.
+  if (!tier::cli::reserve_own_spend(*store, owner_id, *transfer, {to_hex})) {
+    std::fputs("wallet pay: the coin is already spent or in an unconfirmed spend\n", stderr);
+    return 1;
   }
+  const std::string tx_hex = hex_of(tier::ledger::transfer_hash(*transfer));
   std::size_t n_votes = 0;
   std::size_t n_reached = 0;
   const auto cert = submit_and_commit(current_network(), gen.committee,
-                                      *transfer, *parsed, n_votes, n_reached);
+                                      *transfer, peers, n_votes, n_reached);
   if (!cert) {
     std::fprintf(stderr,
-                 "wallet pay: no quorum - %zu vote(s) from %zu validator(s)\n",
-                 n_votes, n_reached);
+                 "wallet pay: no quorum - %zu vote(s) from %zu validator(s)\n"
+                 "  spend %s is kept and its coin stays reserved; the next wallet pay\n"
+                 "  sends it again (a different spend of that coin could freeze it)\n",
+                 n_votes, n_reached, tx_hex.c_str());
     return 1;
   }
 
-  const auto tx_hash = tier::ledger::transfer_hash(*transfer);
-  const std::string tx_hex = hex_of(tx_hash);
-  store->mark_spent(chosen->coin_id, tx_hex);
-
-  // Record our own change outputs as new spendable coins, with the committed
-  // parcel as their proof (the input proof a later spend will need).
-  const auto parcel = tier::ledger::encode_transfer_commit(*transfer, *cert);
-  for (const auto& owned :
-       tier::ledger::scan_owned_outputs(transfer->body, owner_id)) {
-    tier::cli::WalletCoin c;
-    c.coin_id = hex_of(owned.coin_id);
-    c.owner_id = hex_of(owner_id);
-    c.asset_id = owned.output.asset_id;
-    c.amount = owned.output.amount;
-    c.source = 1;
-    c.output_index = owned.output_index;
-    c.proof = parcel;
-    c.status = 0;
-    store->add_coin(c);
-  }
-
-  // Deliver the parcel to the recipient over the messaging path. Record it in
-  // the outgoing queue first so an undelivered parcel can be resent later
-  // (wallet resend) once the recipient comes online.
-  std::array<std::uint8_t, tier::app::kMsgIdLen> msg_id{};
-  {
-    std::random_device rd;
-    for (auto& b : msg_id) {
-      b = static_cast<std::uint8_t>(rd());
-    }
-  }
-  tier::cli::OutgoingParcel op;
-  op.msg_id = hex_of(msg_id);
-  op.to_user = to_hex;
-  op.parcel = parcel;
-  op.ts = static_cast<std::int64_t>(std::time(nullptr));
-  op.delivered = false;
-  store->add_outgoing(op);
-  const bool delivered =
-      deliver_parcel(sock, from_user, to_id, msg_id, parcel,
-                     std::chrono::seconds(5));
-  if (delivered) {
-    store->mark_delivered(op.msg_id);
-  }
-
+  // Our change becomes spendable, with the committed parcel as its proof (the
+  // input proof a later spend will need).
+  const auto parcel = tier::cli::record_own_commit(*store, owner_id, *transfer, *cert);
+  const bool delivered = deliver_payment(sock, *store, from_user, to_hex, parcel);
   std::printf("committed tx %s\n  %zu vote(s), %zu validator(s); delivery %s\n",
               tx_hex.c_str(), n_votes, n_reached,
               delivered ? "confirmed"
@@ -2443,7 +2480,11 @@ int usage() {
       "  wallet pay --key <seed> --wallet <db> --from-user <user-id>\n"
       "      --to <user-id> --amount <n> [--fee <n>] --validator <ip:port>...\n"
       "                             spend a coin, commit it, and deliver the "
-      "parcel\n"
+      "parcel;\n"
+      "                             a spend without quorum is kept (its coin "
+      "reserved)\n"
+      "                             and sent again, as itself, by the next "
+      "wallet pay\n"
       "  wallet receive --key <seed> --wallet <db> --user <user-id>\n"
       "                             subscribe and ingest incoming payments\n"
       "                             (network from TIER_NETWORK; genesis via "

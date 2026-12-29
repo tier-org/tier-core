@@ -176,11 +176,13 @@ add_executable(test_shard_service test_shard_service.cpp ${CMAKE_SOURCE_DIR}/app
 target_link_libraries(test_shard_service PRIVATE tier::consensus tier::module_multisig tier::module_system tier::state tier::ledger tier::core tier::codec tier::crypto tier::options)
 add_test(NAME shard_service COMMAND test_shard_service)
 
-# tierctl wallet store (SQLite), compiled straight from the CLI source.
+# tierctl wallet store (SQLite), compiled straight from the CLI source, and
+# the unconfirmed-spend protocol of tierctl wallet pay on it.
 add_executable(test_cli_wallet test_cli_wallet.cpp
-  "${CMAKE_SOURCE_DIR}/apps/cli/src/wallet_store.cpp")
+  "${CMAKE_SOURCE_DIR}/apps/cli/src/wallet_store.cpp"
+  "${CMAKE_SOURCE_DIR}/apps/cli/src/wallet_pay.cpp")
 target_include_directories(test_cli_wallet PRIVATE "${CMAKE_SOURCE_DIR}/apps/cli/src")
-target_link_libraries(test_cli_wallet PRIVATE tier::sqlite tier::options)
+target_link_libraries(test_cli_wallet PRIVATE tier::ledger tier::codec tier::crypto tier::sqlite tier::options)
 add_test(NAME cli_wallet COMMAND test_cli_wallet)
 
 add_executable(test_sealed test_sealed.cpp)

@@ -489,6 +489,34 @@ void run_multisig(const fs::path& dir) {
             !w1->store.ms_items(mda_hex, "D", subject_hex).empty(),
         "the anchor and part 0 are recorded");
 
+  {
+    // The same commit coming back from a resend of the unconfirmed spend (not
+    // from the planning run): taken in for the multisig - the part noted done,
+    // the anchor kept, the change to the multisig recorded. A fresh wallet of
+    // the multisig shows what the commit alone records.
+    auto w4 = tier::client::open_wallet((dir / "m4.db").string(), kNetwork, gen,
+                                        NodeIdentity::generate().public_key(), err);
+    check(w4.has_value(), "a fresh wallet opens");
+    if (!w4) {
+      return;
+    }
+    check(tier::client::store_coordination(*w4, proposal), "the fresh wallet holds the proposal");
+    std::size_t to_multisig = 0;
+    for (const auto& o : anchor->transfer.body.outputs) {
+      if (o.owner.kind == tier::codec::kOwnerKindModule && o.owner.id == mod.mda) {
+        ++to_multisig;
+      }
+    }
+    check(to_multisig > 0, "the anchor pays change back to the multisig");
+    const std::size_t before = w4->store.spendable(mda_hex).size();
+    const auto part = tier::client::ingest_multisig_commit(*w4, mod.mda, anchor_parcel);
+    check(part.has_value() && *part == 0, "a committed anchor is taken in as part 0");
+    check(!w4->store.ms_items(mda_hex, "A", subject_hex).empty() &&
+              !w4->store.ms_items(mda_hex, "D", subject_hex).empty(),
+          "the fresh wallet recorded the anchor and part 0");
+    check(w4->store.spendable(mda_hex).size() == before + to_multisig,
+          "the change to the multisig is recorded");
+  }
   // The keepers now hold the anchor (change to the multisig) and the coins it
   // did not spend; the spent genesis coin is gone.
   const auto bare_anchor = tier::client::encode_bare_commit(anchor->transfer.body, anchor_msg->cert);
