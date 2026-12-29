@@ -33,6 +33,7 @@
 #include "session.hpp"
 #include "tier/app/registry.hpp"
 #include "tier/core/address.hpp"
+#include "tier/core/printable.hpp"
 #include "tier/core/version.hpp"
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/random.hpp"
@@ -528,7 +529,8 @@ int cmd_msg_recv(const Keyring& ring, const std::vector<std::string>& args) {
     if (in.frame.type == tier::app::AppType::text) {
       const std::string text(in.frame.payload.begin(), in.frame.payload.end());
       std::printf("msg %s from %s (%s)%s: %s\n", tier::client::to_hex(in.frame.msg_id).c_str(),
-                  from.c_str(), suite_name(in.suite), kept, text.c_str());
+                  from.c_str(), suite_name(in.suite), kept,
+                  tier::core::printable(text).c_str());
       (void)sess.send_receipt(in);
     } else if (in.frame.type == tier::app::AppType::delivery_receipt) {
       std::printf("receipt from %s for %s%s\n", from.c_str(),
@@ -2531,7 +2533,7 @@ void print_proposal_line(const tier::crypto::Digest256& network_id,
     std::printf(" [withdrawn]");
   }
   if (!p.memo.empty()) {
-    std::printf("  \"%s\"", p.memo.c_str());
+    std::printf("  \"%s\"", tier::core::printable(p.memo).c_str());
   }
   std::printf("\n");
 }
@@ -2621,7 +2623,7 @@ int cmd_multisig_proposal(const Keyring& ring, const std::vector<std::string>& a
               kind_name(p.kind), display_name(*ref_opt).c_str(), who(keys, p.creator).c_str(),
               static_cast<unsigned long long>(p.epoch));
   if (!p.memo.empty()) {
-    std::printf("  memo: %s\n", p.memo.c_str());
+    std::printf("  memo: %s\n", tier::core::printable(p.memo).c_str());
   }
   if (p.kind == ms::kKindPay) {
     std::printf("  %u payment(s) in %u part(s), slot %llu%s\n", p.payments, p.parts,

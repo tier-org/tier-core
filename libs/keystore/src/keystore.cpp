@@ -95,33 +95,10 @@ void append_json_string(std::string& out, std::string_view s) {
   out.push_back('"');
 }
 
-// Tolerant reader for a flat JSON object: return the value of `key`. On return
-// `was_string` says whether the value was quoted; a quoted value is unescaped.
-// nullopt if the key is absent or the document is malformed. Not a general
-// parser - only what this fixed schema needs, but it never throws or overruns.
-std::optional<std::string> json_field(std::string_view doc, std::string_view key,
+// One JSON value at doc[i] (a string, unescaped, or a bare token); `i` ends
+// just past it. `was_string` says whether it was quoted.
+std::optional<std::string> json_value(std::string_view doc, std::size_t& i,
                                       bool& was_string) {
-  std::string needle = "\"";
-  needle.append(key);
-  needle.push_back('"');
-  const std::size_t kpos = doc.find(needle);
-  if (kpos == std::string_view::npos) {
-    return std::nullopt;
-  }
-  std::size_t i = kpos + needle.size();
-  // skip spaces, require ':'
-  while (i < doc.size() && (doc[i] == ' ' || doc[i] == '\t' || doc[i] == '\n' ||
-                            doc[i] == '\r')) {
-    ++i;
-  }
-  if (i >= doc.size() || doc[i] != ':') {
-    return std::nullopt;
-  }
-  ++i;
-  while (i < doc.size() && (doc[i] == ' ' || doc[i] == '\t' || doc[i] == '\n' ||
-                            doc[i] == '\r')) {
-    ++i;
-  }
   if (i >= doc.size()) {
     return std::nullopt;
   }
@@ -186,6 +163,65 @@ std::optional<std::string> json_field(std::string_view doc, std::string_view key
     return std::nullopt;
   }
   return out;
+}
+
+bool json_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+// Tolerant reader for a flat JSON object: return the value of `key`. On return
+// `was_string` says whether the value was quoted; a quoted value is unescaped.
+// nullopt if the key is absent or the document is malformed. Not a general
+// parser - only what this fixed schema needs, but it never throws or overruns.
+// It walks the object key by key, so a value that reads like a key (a label
+// named "salt") is never taken for one.
+std::optional<std::string> json_field(std::string_view doc, std::string_view key,
+                                      bool& was_string) {
+  std::size_t i = 0;
+  while (i < doc.size() && json_space(doc[i])) {
+    ++i;
+  }
+  if (i >= doc.size() || doc[i] != '{') {
+    return std::nullopt;
+  }
+  ++i;
+  for (;;) {
+    while (i < doc.size() && json_space(doc[i])) {
+      ++i;
+    }
+    if (i >= doc.size() || doc[i] != '"') {
+      return std::nullopt;  // '}' (key absent) or malformed
+    }
+    bool key_is_string = false;
+    const auto k = json_value(doc, i, key_is_string);
+    if (!k) {
+      return std::nullopt;
+    }
+    while (i < doc.size() && json_space(doc[i])) {
+      ++i;
+    }
+    if (i >= doc.size() || doc[i] != ':') {
+      return std::nullopt;
+    }
+    ++i;
+    while (i < doc.size() && json_space(doc[i])) {
+      ++i;
+    }
+    bool is_str = false;
+    auto v = json_value(doc, i, is_str);
+    if (!v) {
+      return std::nullopt;
+    }
+    if (*k == key) {
+      was_string = is_str;
+      return v;
+    }
+    while (i < doc.size() && json_space(doc[i])) {
+      ++i;
+    }
+    if (i >= doc.size() || doc[i] != ',') {
+      return std::nullopt;  // end of the object: key absent
+    }
+    ++i;
+  }
 }
 
 std::optional<std::uint32_t> parse_u32(const std::string& s) {

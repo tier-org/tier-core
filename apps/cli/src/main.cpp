@@ -41,6 +41,7 @@
 #include "tier/core/control.hpp"
 #include "tier/core/genesis_path.hpp"
 #include "tier/core/membership.hpp"
+#include "tier/core/printable.hpp"
 #include "tier/core/seeds.hpp"
 #include "tier/core/version.hpp"
 #include "tier/crypto/hash.hpp"
@@ -500,7 +501,8 @@ int cmd_inbox(const std::string& path) {
                          : std::string();
     std::printf("from %s (%s)%s  suite=%s  %zu bytes: %s\n",
                 short_id(m.sender).c_str(), user.c_str(), to.c_str(),
-                suite_name(m.suite), m.plaintext.size(), text.c_str());
+                suite_name(m.suite), m.plaintext.size(),
+                tier::core::printable(text).c_str());
   }
   return 0;
 }
@@ -642,7 +644,7 @@ int cmd_stream(const std::string& path, std::string_view user_hex) {
           std::printf("from user %s  to-user %s  suite=%s  type=0x%04x  %zu bytes: %s\n",
                       short_id(ev->message.sender_user).c_str(), me.c_str(),
                       suite_name(ev->message.suite), ev->message.type,
-                      ev->message.payload.size(), text.c_str());
+                      ev->message.payload.size(), tier::core::printable(text).c_str());
           // Acknowledge chat text end to end (receipts are not themselves acked).
           if (ev->message.type ==
               static_cast<std::uint16_t>(tier::app::AppType::text)) {

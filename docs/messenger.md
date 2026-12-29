@@ -30,6 +30,11 @@ For scripts, `tier messenger send` and `tier messenger recv` send and print mess
 the interface (see `tier` with no arguments). `tier wallet` uses the same
 addresses: `tier wallet pay <label> <address> <amount>`.
 
+`tier messenger recv` prints each message on one line. Control characters in
+the text, which could drive your terminal (for example write its clipboard),
+are shown escaped: a line break as `\n`, others as `\x1b` or `\u009b`. The
+same holds for `tierctl` message output and multisig proposal memos.
+
 ## Using the interface
 
 The interface is keyboard-driven and modal:

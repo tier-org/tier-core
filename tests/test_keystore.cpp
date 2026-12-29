@@ -109,6 +109,24 @@ void test_distinct_ciphertexts() {
             tier::keystore::decrypt(b, "p").has_value(),
         "both still decrypt");
 }
+// A label that is also a field name ("salt", "ct", ...) is written before that
+// field; the file must still open, header and seed alike.
+void test_label_named_like_a_field() {
+  const auto id = tier::crypto::NodeIdentity::generate();
+  const std::vector<std::string> labels = {"v",     "label",  "pubkey", "kdf", "iter",
+                                           "salt",  "cipher", "nonce",  "ct"};
+  for (const auto& label : labels) {
+    const auto doc = tier::keystore::encrypt(label, id.seed(), "p");
+    const auto hdr = tier::keystore::read_header(doc);
+    const auto got = tier::keystore::decrypt(doc, "p");
+    const bool ok = hdr && hdr->label == label && hdr->pubkey == id.public_key() && got &&
+                    std::equal(got->begin(), got->end(), id.seed().begin());
+    if (!ok) {
+      std::fprintf(stderr, "  label \"%s\"\n", label.c_str());
+    }
+    check(ok, "a label named like a field opens");
+  }
+}
 
 }  // namespace
 
@@ -118,6 +136,7 @@ int main() {
   test_tamper();
   test_malformed();
   test_distinct_ciphertexts();
+  test_label_named_like_a_field();
   if (g_failures == 0) {
     std::puts("keystore: all checks passed");
   }

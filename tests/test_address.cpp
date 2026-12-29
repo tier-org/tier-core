@@ -6,6 +6,7 @@
 
 #include "tier/core/address.hpp"
 #include "tier/core/membership.hpp"
+#include "tier/core/printable.hpp"
 
 namespace {
 
@@ -40,7 +41,26 @@ const char* const kForeign =
 
 }  // namespace
 
+// tier::core::printable: someone else's text, safe for a terminal.
+void test_printable() {
+  using tier::core::printable;
+  check(printable("hello, \xd0\xbc\xd0\xb8\xd1\x80 \xe2\x82\xac \xf0\x9f\x98\x80\tok") ==
+            "hello, \xd0\xbc\xd0\xb8\xd1\x80 \xe2\x82\xac \xf0\x9f\x98\x80\tok",
+        "printable: UTF-8 text and tab pass unchanged");
+  // OSC 52 (write the clipboard), terminated by BEL.
+  check(printable("pay \x1b]52;c;dGllcg==\x07now") == "pay \\x1b]52;c;dGllcg==\\x07now",
+        "printable: ESC and BEL are shown, not sent");
+  check(printable("a\nPASS: fake\rb") == "a\\nPASS: fake\\rb",
+        "printable: a newline cannot fake a line of output");
+  check(printable(std::string("x\0y\x7f", 4)) == "x\\x00y\\x7f", "printable: NUL and DEL");
+  check(printable("\xc2\x9b" "31m") == "\\u009b31m", "printable: C1 CSI (U+009B) is shown");
+  check(printable("\x9b" "31m") == "\\x9b31m", "printable: a raw 0x9B byte is shown");
+  check(printable("\xc0\xaf \xed\xa0\x80 \xe2\x82") == "\\xc0\\xaf \\xed\\xa0\\x80 \\xe2\\x82",
+        "printable: overlong, surrogate and cut sequences are shown byte by byte");
+}
+
 int main() {
+  test_printable();
   const PeerId vec = id_from_hex(kVecHex);
 
   // --- module (multisig) addresses: same length, never a key address ---

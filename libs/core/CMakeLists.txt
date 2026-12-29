@@ -51,7 +51,8 @@ add_library(tier_core STATIC
   src/control.cpp
   src/admin.cpp
   src/swim.cpp
-  src/witness.cpp)
+  src/witness.cpp
+  src/printable.cpp)
 add_library(tier::core ALIAS tier_core)
 
 target_include_directories(tier_core PUBLIC include)
