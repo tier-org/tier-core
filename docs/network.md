@@ -195,6 +195,15 @@ local user, and closes a connection that stops reading once 16 MiB wait for
 it. Queued mail stays in the mailbox and comes again on the next connection; a
 client that reads gets all of it, in order.
 
+The mailbox has limits, set in the `[mailbox]` table of `/etc/tier/tierd.toml`.
+Defaults: 64 MiB and 10000 messages queued per recipient (`max_bytes`,
+`max_messages`), a queued message is kept 30 days (`ttl_days`), and the node
+keeps records of at most 10000 clients, and as many delegations
+(`max_clients`). A message that does not fit is refused, and nothing queued
+earlier is dropped for it. A `tier` client whose message is refused leaves it
+with the recipient's keepers. A message relayed from another node into a full
+mailbox is dropped, and the node logs the count once an hour.
+
 ## Node administration
 
 The daemon exposes a local Unix admin socket, normally

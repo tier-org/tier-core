@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -90,9 +91,15 @@ class GatewayServer {
                 SubmitFn submit = {}, RegisterFn on_register = {},
                 ForwardFn forward = {}, LookupFn lookup = {});
 
+  // The mailbox limits (the [mailbox] table of the node config). Set before
+  // the first poll(): the first poll drops what is older than ttl_seconds.
+  void set_mailbox_limits(const MailboxLimits& limits) { mailbox_.set_limits(limits); }
+  [[nodiscard]] const MailboxLimits& mailbox_limits() const { return mailbox_.limits(); }
+
   // Egress entry: a sealed blob arrived from the network for a client of this
   // node. Queue it and deliver now if that client is attached and subscribed.
-  // The blob is opaque; the node never opened it.
+  // The blob is opaque; the node never opened it. One that does not fit the
+  // recipient's mailbox is dropped (counted, reported hourly in the log).
   void accept_incoming(const gateway::Pubkey& recipient,
                        std::span<const Byte> sealed);
   GatewayServer(const GatewayServer&) = delete;
@@ -158,8 +165,12 @@ class GatewayServer {
   void pump(ConnId id, Session& s);
   // Queue a sealed blob for a recipient and flush it if that recipient is
   // attached and subscribed here.
-  void queue_and_maybe_deliver(const gateway::Pubkey& recipient,
-                               std::span<const Byte> sealed);
+  // attached and subscribed. false: the recipient's mailbox is full.
+  [[nodiscard]] bool queue_and_maybe_deliver(const gateway::Pubkey& recipient,
+                                             std::span<const Byte> sealed);
+  // Once an hour (and on the first poll): drop expired mail, log what was
+  // dropped or refused since the last time.
+  void housekeep();
 
   net::GatewayListener listener_;
   MailboxStore mailbox_;
@@ -177,6 +188,9 @@ class GatewayServer {
   // to every subscribed one, so a short-lived extra session cannot steal it.
   std::map<gateway::Pubkey, std::set<ConnId>> online_;
   std::set<gateway::Pubkey> local_registered_;  // clients that registered here
+  std::chrono::steady_clock::time_point last_housekeep_{};
+  bool housekept_ = false;
+  std::uint64_t refused_mail_ = 0;  // since the last housekeep
 };
 
 }  // namespace tier::node

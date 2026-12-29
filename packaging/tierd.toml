@@ -66,6 +66,18 @@ preset = "client"
 # sent on the wire. Unset uses the baked per-network default.
 #version_range = "1.4.0,1.5.0"
 
+# Mailbox limits: what this node keeps for its `tier` clients (messages and
+# payment parcels waiting until the client takes them). A message that does not
+# fit is refused (the sending client leaves it with the recipient's keepers);
+# nothing queued earlier is dropped for it. Positive integers; an unset key
+# keeps the default shown. A [table] line starts a table: put the active one
+# after every top-level key, as with [witness] below.
+#[mailbox]
+#max_bytes = 67108864    # bytes queued per recipient (64 MiB)
+#max_messages = 10000    # messages queued per recipient
+#ttl_days = 30           # a queued message older than this is dropped
+#max_clients = 10000     # client records kept, and as many delegations
+
 # Witness status endpoint (foundation nodes only). The witness probes every
 # backbone node and serves the result as JSON at http://<listen>:<port>/status.
 # It runs only when this section is present, the node holds the witness role

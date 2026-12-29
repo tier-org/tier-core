@@ -1,6 +1,8 @@
 #include "gateway_server.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <ctime>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -18,6 +20,11 @@ constexpr std::uint16_t kErrAuthFailed = 3;
 constexpr std::uint16_t kErrProtocol = 4;
 constexpr std::uint16_t kErrForward = 5;
 constexpr std::uint16_t kErrDelegate = 6;
+constexpr std::uint16_t kErrMailboxFull = 7;
+constexpr std::uint16_t kErrNodeFull = 8;
+
+// How often poll() drops expired mail.
+constexpr auto kHousekeepEvery = std::chrono::hours(1);
 
 // Queued mail is pushed to a subscribed client while less than this is waiting
 // on its connection, a few messages per mailbox read; the rest follows as the
@@ -95,9 +102,12 @@ void GatewayServer::pump(ConnId id, Session& s) {
   }
 }
 
-void GatewayServer::queue_and_maybe_deliver(const gateway::Pubkey& recipient,
+bool GatewayServer::queue_and_maybe_deliver(const gateway::Pubkey& recipient,
                                             std::span<const Byte> sealed) {
-  (void)mailbox_.enqueue(span_of(recipient), sealed);
+  if (!mailbox_.enqueue(span_of(recipient), sealed)) {
+    ++refused_mail_;
+    return false;
+  }
   const auto oit = online_.find(recipient);
   if (oit != online_.end()) {
     for (const ConnId conn : oit->second) {
@@ -108,11 +118,14 @@ void GatewayServer::queue_and_maybe_deliver(const gateway::Pubkey& recipient,
       }
     }
   }
+  return true;
 }
 
 void GatewayServer::accept_incoming(const gateway::Pubkey& recipient,
                                     std::span<const Byte> sealed) {
-  queue_and_maybe_deliver(recipient, sealed);
+  // A full mailbox drops it: the sender's copy with the keepers (or its own
+  // resend) is what reaches the client then.
+  (void)queue_and_maybe_deliver(recipient, sealed);
 }
 
 void GatewayServer::on_close(ConnId id) {
@@ -180,6 +193,11 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
             reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
             return;
           }
+          if (!mailbox_.has_record_room(span_of(s.pubkey))) {
+            reply(id, gateway::Error{kErrNodeFull,
+                                     "this node keeps no more client records"});
+            return;
+          }
           local_registered_.insert(s.pubkey);
           // Keep the record so other clients can Lookup this one, also while
           // it is offline and after a restart. Opaque: the node does not parse
@@ -201,7 +219,10 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
                                  local_registered_.end() ||
                              online_.find(msg.recipient) != online_.end();
           if (local || !forward_) {
-            queue_and_maybe_deliver(msg.recipient, msg.sealed);
+            if (!queue_and_maybe_deliver(msg.recipient, msg.sealed)) {
+              reply(id, gateway::Error{kErrMailboxFull,
+                                       "the recipient's mailbox is full"});
+            }
           } else if (!forward_(msg.recipient, s.pubkey, msg.sealed)) {
             reply(id, gateway::Error{kErrForward, "no route to recipient"});
           }
@@ -242,6 +263,11 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
         } else if constexpr (std::is_same_v<T, gateway::Delegate>) {
           if (!s.authed) {
             reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
+            return;
+          }
+          if (!mailbox_.has_delegation_room(span_of(s.pubkey))) {
+            reply(id, gateway::Error{kErrNodeFull,
+                                     "this node keeps no more delegations"});
             return;
           }
           // Only a verified credential is kept; a bad one is reported but does
@@ -349,7 +375,32 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
       *decoded);
 }
 
+void GatewayServer::housekeep() {
+  const auto now = std::chrono::steady_clock::now();
+  if (housekept_ && now - last_housekeep_ < kHousekeepEvery) {
+    return;
+  }
+  housekept_ = true;
+  last_housekeep_ = now;
+  const std::size_t expired =
+      mailbox_.purge_expired(static_cast<std::int64_t>(std::time(nullptr)));
+  if (expired > 0) {
+    std::printf("client gateway: dropped %zu expired message(s) from the mailbox\n",
+                expired);
+  }
+  const std::uint64_t refused = refused_mail_;
+  refused_mail_ = 0;
+  if (refused > 0) {
+    std::printf("client gateway: refused %llu message(s) for a full mailbox\n",
+                static_cast<unsigned long long>(refused));
+  }
+  if (expired > 0 || refused > 0) {
+    std::fflush(stdout);
+  }
+}
+
 void GatewayServer::poll() {
+  housekeep();
   listener_.poll([this](ConnId id, std::span<const Byte> f) { handle(id, f); },
                  [this](ConnId id) { on_close(id); });
   for (auto& [id, s] : sessions_) {

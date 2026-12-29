@@ -139,6 +139,43 @@ int main() {
         "removed shard members key rejected");
   check(parse_fails("[shard]\n[shard]\n"), "duplicate shard table rejected");
 
+  // The [mailbox] table: positive integers, each optional.
+  {
+    const auto cfg = parse_ok(
+        "[mailbox]\n"
+        "max_bytes = 1048576   # 1 MiB\n"
+        "max_messages = 50\n"
+        "ttl_days = 7\n"
+        "max_clients = 3\n");
+    check(cfg.mailbox.has_value(), "mailbox table present");
+    check(cfg.mailbox && cfg.mailbox->max_bytes == 1048576u &&
+              cfg.mailbox->max_messages == 50u && cfg.mailbox->ttl_days == 7u &&
+              cfg.mailbox->max_clients == 3u,
+          "mailbox limits parsed");
+  }
+  {
+    const auto cfg = parse_ok("[mailbox]\nttl_days = 90\n");
+    check(cfg.mailbox && cfg.mailbox->ttl_days == 90u && !cfg.mailbox->max_bytes &&
+              !cfg.mailbox->max_messages && !cfg.mailbox->max_clients,
+          "an unset mailbox key stays unset");
+    check(!parse_ok("network = \"testnet\"\n").mailbox.has_value(),
+          "mailbox absent stays unset");
+  }
+  check(parse_fails("[mailbox]\nmax_bytes = 0\n"), "zero mailbox limit rejected");
+  check(parse_fails("[mailbox]\nmax_bytes = -1\n"), "negative mailbox limit rejected");
+  check(parse_fails("[mailbox]\nmax_bytes = 1k\n"), "non-numeric mailbox limit rejected");
+  check(parse_fails("[mailbox]\nmax_bytes = 9223372036854775808\n"),
+        "mailbox limit past int64 rejected");
+  check(parse_fails("[mailbox]\nttl_days = 106751991167301\n"),
+        "ttl_days past int64 seconds rejected");
+  check(!parse_fails("[mailbox]\nttl_days = 106751991167300\n"),
+        "largest ttl_days accepted");
+  check(parse_fails("[mailbox]\nmax_messages = 1\nmax_messages = 2\n"),
+        "duplicate mailbox key rejected");
+  check(parse_fails("[mailbox]\nbogus = 1\n"), "unknown mailbox key rejected");
+  check(parse_fails("[mailbox]\nmax_bytes = [1]\n"), "mailbox key given array rejected");
+  check(parse_fails("[mailbox]\n[mailbox]\n"), "duplicate mailbox table rejected");
+
   // Error cases, each fails closed with a diagnostic.
   check(parse_fails("bogus = 1\n"), "unknown key rejected");
   check(parse_fails("network\n"), "line without '=' rejected");

@@ -1686,6 +1686,18 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
     gateway.emplace(client_sock, mailbox_path, std::move(submit_fn),
                     std::move(on_register), std::move(forward),
                     std::move(lookup));
+    // The [mailbox] limits, set before the first poll (which drops expired mail).
+    tier::node::MailboxLimits limits;
+    if (config->mailbox) {
+      const tier::node::MailboxConfig& mc = *config->mailbox;
+      limits.max_bytes = mc.max_bytes.value_or(limits.max_bytes);
+      limits.max_messages = mc.max_messages.value_or(limits.max_messages);
+      if (mc.ttl_days) {
+        limits.ttl_seconds = *mc.ttl_days * 86400;
+      }
+      limits.max_clients = mc.max_clients.value_or(limits.max_clients);
+    }
+    gateway->set_mailbox_limits(limits);
     // Clients learn our device id after AuthOk and delegate to it.
     gateway->set_node_id(node.peer_id());
     // Live state of a module (the foundation multisig), agreed by > 1/3 of the
@@ -1760,8 +1772,16 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
             gateway->accept_incoming(it->second, sealed);
           }
         });
-    std::printf("client gateway: %s (mailbox %s)\n", client_sock.c_str(),
-                mailbox_path.c_str());
+    {
+      const tier::node::MailboxLimits& l = gateway->mailbox_limits();
+      std::printf("client gateway: %s (mailbox %s: per recipient %llu bytes, "
+                  "%llu messages, kept %llu days; %llu clients)\n",
+                  client_sock.c_str(), mailbox_path.c_str(),
+                  static_cast<unsigned long long>(l.max_bytes),
+                  static_cast<unsigned long long>(l.max_messages),
+                  static_cast<unsigned long long>(l.ttl_seconds / 86400),
+                  static_cast<unsigned long long>(l.max_clients));
+    }
   } catch (const std::exception& e) {
     std::printf("client gateway disabled (%s)\n", e.what());
   }

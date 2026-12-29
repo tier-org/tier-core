@@ -2,6 +2,7 @@
 #define TIER_NODE_CONFIG_HPP
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -30,8 +31,16 @@
 //   [shard]                        # the stateful-module shard (foundation multisig)
 //   log = "/var/lib/tier/shard.db" # durable committed log (SQLite) path
 //
+//   [mailbox]                      # what the node keeps for its thin clients
+//   max_bytes = 67108864           # queued bytes per recipient
+//   max_messages = 10000           # queued messages per recipient
+//   ttl_days = 30                  # a queued message older than this is dropped
+//   max_clients = 10000            # client records, and delegations, kept
+//
 // Top-level keys must come before the first table header, as in TOML. The
-// tables are [witness], [payments] and [shard]. The presence of [witness]
+// tables are [witness], [payments], [shard] and [mailbox]. [mailbox] values
+// are positive decimal integers; an absent key keeps the built-in default
+// (tier::node::MailboxLimits). The presence of [witness]
 // enables the witness (see tier::core::witness_activation), so an empty
 // [witness] section enables it with the defaults above. [payments] declares the
 // payment layer; it still needs the validator role, a `store` path, and a
@@ -84,6 +93,15 @@ struct ShardConfig {
   std::string log;  // SQLite committed-log path
 };
 
+// The [mailbox] table: limits of the thin-client mailbox (gateway). Each key is
+// optional; an unset one keeps its MailboxLimits default (mailbox.hpp).
+struct MailboxConfig {
+  std::optional<std::uint64_t> max_bytes;
+  std::optional<std::uint64_t> max_messages;
+  std::optional<std::uint64_t> ttl_days;
+  std::optional<std::uint64_t> max_clients;
+};
+
 struct Config {
   std::optional<std::string> network;
   std::optional<std::string> preset;
@@ -93,6 +111,7 @@ struct Config {
   std::optional<WitnessConfig> witness;
   std::optional<PaymentsConfig> payments;
   std::optional<ShardConfig> shard;
+  std::optional<MailboxConfig> mailbox;
 };
 
 namespace detail {
@@ -198,6 +217,29 @@ inline std::optional<std::uint16_t> parse_port(std::string_view v) {
   return static_cast<std::uint16_t>(value);
 }
 
+// A positive decimal integer no larger than `max`, nothing else.
+inline std::optional<std::uint64_t> parse_positive(std::string_view v,
+                                                   std::uint64_t max) {
+  if (v.empty() || v.size() > 20) {
+    return std::nullopt;
+  }
+  std::uint64_t value = 0;
+  for (const char c : v) {
+    if (c < '0' || c > '9') {
+      return std::nullopt;
+    }
+    const auto digit = static_cast<std::uint64_t>(c - '0');
+    if (value > (max - digit) / 10) {
+      return std::nullopt;
+    }
+    value = (value * 10) + digit;
+  }
+  if (value == 0) {
+    return std::nullopt;
+  }
+  return value;
+}
+
 }  // namespace detail
 
 // Parse the config text. On success returns the Config; on a malformed line or
@@ -237,20 +279,24 @@ inline std::optional<Config> parse_config(std::string_view text,
         return fail("malformed table header");
       }
       const std::string name(detail::trim(header.substr(1, header.size() - 2)));
-      if (name != "witness" && name != "payments" && name != "shard") {
+      if (name != "witness" && name != "payments" && name != "shard" &&
+          name != "mailbox") {
         return fail("unknown table [" + name + "]");
       }
       if ((name == "witness" && cfg.witness.has_value()) ||
           (name == "payments" && cfg.payments.has_value()) ||
-          (name == "shard" && cfg.shard.has_value())) {
+          (name == "shard" && cfg.shard.has_value()) ||
+          (name == "mailbox" && cfg.mailbox.has_value())) {
         return fail("duplicate table [" + name + "]");
       }
       if (name == "witness") {
         cfg.witness = WitnessConfig{};
       } else if (name == "payments") {
         cfg.payments = PaymentsConfig{};
-      } else {
+      } else if (name == "shard") {
         cfg.shard = ShardConfig{};
+      } else {
+        cfg.mailbox = MailboxConfig{};
       }
       table = name;
       continue;
@@ -389,6 +435,43 @@ inline std::optional<Config> parse_config(std::string_view text,
       } else {
         return fail("unknown key '" + std::string(key) + "' in [shard]");
       }
+      continue;
+    }
+
+    if (table == "mailbox") {
+      if (is_array) {
+        return fail("key '" + std::string(key) + "' expects a number");
+      }
+      bool ok = false;
+      const std::string v = detail::parse_scalar(value, ok);
+      if (!ok) {
+        return fail("unterminated string");
+      }
+      std::optional<std::uint64_t>* field = nullptr;
+      // Bounds keep every value, and ttl_days in seconds, within int64 (SQLite).
+      constexpr auto kInt64Max =
+          static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+      std::uint64_t max = kInt64Max;
+      if (key == "max_bytes") {
+        field = &cfg.mailbox->max_bytes;
+      } else if (key == "max_messages") {
+        field = &cfg.mailbox->max_messages;
+      } else if (key == "ttl_days") {
+        field = &cfg.mailbox->ttl_days;
+        max = kInt64Max / 86400;
+      } else if (key == "max_clients") {
+        field = &cfg.mailbox->max_clients;
+      } else {
+        return fail("unknown key '" + std::string(key) + "' in [mailbox]");
+      }
+      if (field->has_value()) {
+        return fail("duplicate key '" + std::string(key) + "'");
+      }
+      const auto n = detail::parse_positive(v, max);
+      if (!n) {
+        return fail("'" + std::string(key) + "' must be a positive integer");
+      }
+      *field = *n;
       continue;
     }
 

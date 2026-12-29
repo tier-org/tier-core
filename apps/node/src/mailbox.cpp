@@ -27,6 +27,7 @@ constexpr const char* kSchema =
     ");"
     "CREATE INDEX IF NOT EXISTS idx_mailbox_recipient"
     "  ON mailbox(recipient, seq);"
+    "CREATE INDEX IF NOT EXISTS idx_mailbox_ts ON mailbox(ts);"
     "CREATE TABLE IF NOT EXISTS client_records("
     "  pubkey BLOB PRIMARY KEY,"  // 32-byte client identity pubkey
     "  record BLOB NOT NULL,"     // opaque published record (enc_keys announce)
@@ -40,6 +41,31 @@ constexpr const char* kSchema =
 
 void bind_blob(sqlite3_stmt* st, int idx, std::span<const std::uint8_t> b) {
   sqlite3_bind_blob(st, idx, b.data(), static_cast<int>(b.size()), kTransient);
+}
+
+// One more row for `pubkey` in `table` (client_records or client_delegations)
+// fits: it is already there (a replace), or fewer than `max` rows are.
+bool has_room(sqlite3* db, const char* exists_sql, const char* count_sql,
+              std::span<const std::uint8_t> pubkey, std::uint64_t max) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db, exists_sql, -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  bind_blob(st, 1, pubkey);
+  const bool exists = sqlite3_step(st) == SQLITE_ROW;
+  sqlite3_finalize(st);
+  if (exists) {
+    return true;
+  }
+  if (sqlite3_prepare_v2(db, count_sql, -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  std::uint64_t n = 0;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    n = static_cast<std::uint64_t>(sqlite3_column_int64(st, 0));
+  }
+  sqlite3_finalize(st);
+  return n < max;
 }
 
 }  // namespace
@@ -57,7 +83,8 @@ std::optional<MailboxStore> MailboxStore::open(const std::string& path) {
   return MailboxStore(db);
 }
 
-MailboxStore::MailboxStore(MailboxStore&& o) noexcept : db_(o.db_) {
+MailboxStore::MailboxStore(MailboxStore&& o) noexcept
+    : db_(o.db_), limits_(o.limits_) {
   o.db_ = nullptr;
 }
 
@@ -67,6 +94,7 @@ MailboxStore& MailboxStore::operator=(MailboxStore&& o) noexcept {
       sqlite3_close(db_);
     }
     db_ = o.db_;
+    limits_ = o.limits_;
     o.db_ = nullptr;
   }
   return *this;
@@ -78,25 +106,63 @@ MailboxStore::~MailboxStore() {
   }
 }
 
-MailId MailboxStore::enqueue(std::span<const std::uint8_t> recipient,
-                             std::span<const std::uint8_t> sealed) {
+std::optional<MailId> MailboxStore::enqueue(std::span<const std::uint8_t> recipient,
+                                            std::span<const std::uint8_t> sealed) {
+  // What the recipient already has queued, against its quota.
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "SELECT COUNT(*), COALESCE(SUM(LENGTH(sealed)), 0) "
+                         "FROM mailbox WHERE recipient=?1",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return std::nullopt;
+  }
+  bind_blob(st, 1, recipient);
+  std::uint64_t queued = 0;
+  std::uint64_t bytes = 0;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    queued = static_cast<std::uint64_t>(sqlite3_column_int64(st, 0));
+    bytes = static_cast<std::uint64_t>(sqlite3_column_int64(st, 1));
+  }
+  sqlite3_finalize(st);
+  if (queued >= limits_.max_messages || sealed.size() > limits_.max_bytes ||
+      bytes > limits_.max_bytes - sealed.size()) {
+    return std::nullopt;
+  }
+
   MailId id{};
   tier::crypto::random_bytes(id);
-  sqlite3_stmt* st = nullptr;
   if (sqlite3_prepare_v2(
           db_,
           "INSERT INTO mailbox(recipient, msg_id, sealed, ts) "
           "VALUES(?1,?2,?3,?4)",
           -1, &st, nullptr) != SQLITE_OK) {
-    return id;
+    return std::nullopt;
   }
   bind_blob(st, 1, recipient);
   bind_blob(st, 2, id);
   bind_blob(st, 3, sealed);
   sqlite3_bind_int64(st, 4, static_cast<sqlite3_int64>(std::time(nullptr)));
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  if (!ok) {
+    return std::nullopt;
+  }
+  return id;
+}
+
+std::size_t MailboxStore::purge_expired(std::int64_t now) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_, "DELETE FROM mailbox WHERE ts <= ?1", -1, &st,
+                         nullptr) != SQLITE_OK) {
+    return 0;
+  }
+  // ttl_seconds comes from the config parser, which keeps it within int64.
+  sqlite3_bind_int64(st, 1,
+                     static_cast<sqlite3_int64>(now) -
+                         static_cast<sqlite3_int64>(limits_.ttl_seconds));
   sqlite3_step(st);
   sqlite3_finalize(st);
-  return id;
+  return static_cast<std::size_t>(sqlite3_changes(db_));
 }
 
 std::vector<MailItem> MailboxStore::pending(
@@ -165,8 +231,17 @@ std::size_t MailboxStore::count(std::span<const std::uint8_t> recipient) const {
   return n;
 }
 
+bool MailboxStore::has_record_room(std::span<const std::uint8_t> pubkey) const {
+  return has_room(db_, "SELECT 1 FROM client_records WHERE pubkey=?1",
+                  "SELECT COUNT(*) FROM client_records", pubkey,
+                  limits_.max_clients);
+}
+
 bool MailboxStore::put_record(std::span<const std::uint8_t> pubkey,
                               std::span<const std::uint8_t> record) {
+  if (!has_record_room(pubkey)) {
+    return false;
+  }
   sqlite3_stmt* st = nullptr;
   if (sqlite3_prepare_v2(db_,
                          "INSERT INTO client_records(pubkey, record, ts) "
@@ -228,8 +303,17 @@ std::vector<std::array<std::uint8_t, 32>> MailboxStore::record_pubkeys() const {
   return out;
 }
 
+bool MailboxStore::has_delegation_room(std::span<const std::uint8_t> pubkey) const {
+  return has_room(db_, "SELECT 1 FROM client_delegations WHERE pubkey=?1",
+                  "SELECT COUNT(*) FROM client_delegations", pubkey,
+                  limits_.max_clients);
+}
+
 bool MailboxStore::put_delegation(std::span<const std::uint8_t> pubkey,
                                   std::span<const std::uint8_t> credential) {
+  if (!has_delegation_room(pubkey)) {
+    return false;
+  }
   sqlite3_stmt* st = nullptr;
   if (sqlite3_prepare_v2(db_,
                          "INSERT INTO client_delegations(pubkey, credential, ts) "

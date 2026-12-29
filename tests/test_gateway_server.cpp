@@ -603,6 +603,62 @@ void run_backlog(const std::string& sock, const std::string& mbox) {
   for (int i = 0; i < 5; ++i) gw.poll();
 }
 
+// The [mailbox] limits at the gateway: a SendSealed into a full mailbox is
+// answered with an Error (the client then leaves it with the keepers), and a
+// Register past max_clients is refused and does not make a local client.
+void run_limits(const std::string& sock, const std::string& mbox) {
+  tier::node::GatewayServer gw(sock, mbox);
+  tier::node::MailboxLimits lim;
+  lim.max_messages = 1;
+  lim.max_clients = 1;
+  gw.set_mailbox_limits(lim);
+  check(gw.mailbox_limits().max_messages == 1, "limits: set on the server");
+
+  const auto alice = tier::crypto::NodeIdentity::generate();
+  const auto bob = tier::crypto::NodeIdentity::generate();
+  Pubkey alice_pk{};
+  std::copy(alice.public_key().begin(), alice.public_key().end(), alice_pk.begin());
+
+  const int a = dial(sock);
+  check(a >= 0 && handshake(gw, a, alice), "limits: alice authenticated");
+  const int b = dial(sock);
+  check(b >= 0 && handshake(gw, b, bob), "limits: bob authenticated");
+
+  Register r;
+  r.record = {0x01};
+  send_msg(a, r);
+  for (int i = 0; i < 5; ++i) gw.poll();
+  check(gw.local_clients().size() == 1, "limits: alice registered");
+
+  // Bob is the second client of a node that keeps one: refused.
+  send_msg(b, r);
+  const auto full = recv_msg(gw, b);
+  check(full && std::holds_alternative<Error>(*full), "limits: a second Register refused");
+  check(gw.local_clients().size() == 1 && gw.local_clients()[0] == alice_pk,
+        "limits: the refused client is not local");
+
+  // Alice (offline for delivery: not subscribed) takes one message, not two.
+  SendSealed ss;
+  ss.recipient = alice_pk;
+  ss.sealed = {0xAB};
+  send_msg(b, ss);
+  for (int i = 0; i < 5; ++i) gw.poll();
+  send_msg(b, ss);
+  const auto refused = recv_msg(gw, b);
+  check(refused && std::holds_alternative<Error>(*refused),
+        "limits: a SendSealed into a full mailbox answered with Error");
+
+  // The one queued message is what she gets.
+  send_msg(a, Subscribe{});
+  const auto got = recv_msg(gw, a);
+  check(got && std::holds_alternative<Deliver>(*got) &&
+            std::get<Deliver>(*got).sealed == std::vector<Byte>({0xAB}),
+        "limits: the queued message delivered");
+  ::close(a);
+  ::close(b);
+  for (int i = 0; i < 5; ++i) gw.poll();
+}
+
 void cleanup(const std::string& sock, const std::string& mbox) {
   std::filesystem::remove(sock);
   std::filesystem::remove(mbox);
@@ -628,6 +684,8 @@ int main() {
   run_two_sessions(sock, mbox);
   cleanup(sock, mbox);
   run_backlog(sock, mbox);
+  cleanup(sock, mbox);
+  run_limits(sock, mbox);
   cleanup(sock, mbox);
   if (g_failures == 0) {
     std::puts("gateway_server: all checks passed");
