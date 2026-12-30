@@ -986,7 +986,16 @@ bool Node::age_address_reports(std::map<tier::core::PeerId, AddressReport>& repo
   return changed;
 }
 
-bool Node::AddressPacer::try_now(Clock::time_point now) {
+bool Node::AddressPacer::try_now(Clock::time_point now,
+                                 const std::vector<std::string>& advertised,
+                                 const std::vector<std::string>& next) {
+  const bool adds_only = std::all_of(advertised.begin(), advertised.end(), [&](const auto& a) {
+    return std::find(next.begin(), next.end(), a) != next.end();
+  });
+  if (adds_only) {
+    owed_ = false;
+    return true;
+  }
   if (last_ && now - *last_ < kInterval) {
     owed_ = true;
     return false;
@@ -1151,10 +1160,12 @@ void Node::handle_observed(const tier::core::PeerId& from, ConnId conn,
     return;
   }
   const auto remote = endpoint_.remote_address(conn);
-  const auto network =
-      remote ? address_network(*remote) : std::optional<std::string>{};
-  if (!network) {
+  if (!remote) {
     return;  // cannot tell where the report comes from: do not count it
+  }
+  const auto network = address_network(*remote);
+  if (!network) {
+    return;
   }
   // A peer sees our address of a family only over a connection of that
   // family: an IPv6 address reported over IPv4 (or the reverse) is not an
@@ -1185,7 +1196,8 @@ void Node::adopt_observed_addresses() {
     address_pacer_.settle();
     return;  // already advertising exactly this set
   }
-  if (!address_pacer_.try_now(std::chrono::steady_clock::now())) {
+  if (!address_pacer_.try_now(std::chrono::steady_clock::now(), self->addresses,
+                              confirmed)) {
     return;  // owed: poll adopts it once the interval is over
   }
   // Adopt it: raise our incarnation so the new address set supersedes the old

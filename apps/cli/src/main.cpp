@@ -2033,18 +2033,19 @@ int cmd_wallet_abandon(const std::vector<std::string_view>& args) {
   tier::crypto::NodeIdentity identity = tier::crypto::NodeIdentity::generate();
   tier::ledger::GenesisFile gen;
   tier::crypto::Digest256 owner_id{};
-  auto store = wallet_prologue(key_file, wallet_db, "wallet abandon", identity, gen,
-                               owner_id);
-  if (!store) {
+  auto opened = wallet_prologue(key_file, wallet_db, "wallet abandon", identity, gen,
+                                owner_id);
+  if (!opened) {
     return 2;
   }
+  tier::cli::WalletStore& store = *opened;
   std::string lower = tx;
   for (char& ch : lower) {
     if (ch >= 'A' && ch <= 'F') {
       ch = static_cast<char>(ch - 'A' + 'a');
     }
   }
-  const auto pending = store->pending_spend(lower);
+  const auto pending = store.pending_spend(lower);
   if (!pending || pending->owner_id != hex_of(owner_id)) {
     std::fprintf(stderr, "wallet abandon: no unconfirmed spend %s of this key\n",
                  tx.c_str());
@@ -2071,7 +2072,7 @@ int cmd_wallet_abandon(const std::vector<std::string_view>& args) {
       return 1;
     }
   }
-  if (!tier::cli::abandon_own_spend(*store, owner_id, lower)) {
+  if (!tier::cli::abandon_own_spend(store, owner_id, lower)) {
     std::fputs("wallet abandon: the spend is gone already\n", stderr);
     return 1;
   }

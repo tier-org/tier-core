@@ -205,27 +205,46 @@ void address_selection() {
 
 }  // namespace
 
-// Re-signing for a new address set is paced: a change within the interval is
-// owed, not lost, and goes once the interval is over.
+// Re-signing for a new address set is paced: a change that drops an
+// advertised address, within the interval, is owed, not lost, and goes once
+// the interval is over. A change that only adds addresses goes at once.
 void address_pacing() {
   using Pacer = Node::AddressPacer;
+  using Set = std::vector<std::string>;
   const auto t0 = std::chrono::steady_clock::now();
+  const Set bind = {"0.0.0.0:7777"};
+  const Set a = {"192.0.2.1:7777"};
+  const Set b = {"198.51.100.1:7777"};
+  const Set dual = {"192.0.2.1:7777", "[2001:db8::1]:7777"};
   Pacer p;
-  check(p.try_now(t0), "the first re-sign goes at once");
+  check(p.try_now(t0, bind, a), "the first re-sign goes at once");
   check(!p.owed_due(t0), "nothing is owed after it");
-  check(!p.try_now(t0 + std::chrono::seconds(1)), "a change within the interval waits");
+  check(!p.try_now(t0 + std::chrono::seconds(1), a, b),
+        "a replacement within the interval waits");
   check(!p.owed_due(t0 + Pacer::kInterval - std::chrono::seconds(1)),
         "the owed re-sign waits out the interval");
   check(p.owed_due(t0 + Pacer::kInterval), "and is due once it is over");
-  check(p.try_now(t0 + Pacer::kInterval), "then it goes");
+  check(p.try_now(t0 + Pacer::kInterval, a, b), "then it goes");
   check(!p.owed_due(t0 + Pacer::kInterval * 3), "and nothing is owed any more");
-  // A flipping reporter: many changes in one interval make one re-sign.
+  // Startup on a dual-stack node: the second family, learned right after the
+  // first, goes at once.
+  Pacer s;
+  check(s.try_now(t0, bind, a), "startup: the first family goes");
+  check(s.try_now(t0 + std::chrono::milliseconds(200), a, dual),
+        "startup: the second family goes at once too");
+  check(!s.try_now(t0 + std::chrono::seconds(1), dual, a),
+        "a drop right after is paced");
+  // An addition also settles a pending owed change.
+  check(s.try_now(t0 + std::chrono::seconds(2), a, dual), "an addition goes at once");
+  check(!s.owed_due(t0 + Pacer::kInterval * 2), "and nothing is owed then");
+  // A flipping reporter: many replacements in one interval make one re-sign.
   Pacer q;
   std::size_t signed_count = 0;
   const std::size_t flips = 50;
   for (std::size_t i = 0; i < flips; ++i) {
     const auto t = t0 + std::chrono::milliseconds(100 * static_cast<long>(i));
-    if (q.try_now(t)) {
+    const bool even = i % 2 == 0;
+    if (q.try_now(t, even ? a : b, even ? b : a)) {
       ++signed_count;
     }
   }

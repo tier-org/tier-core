@@ -197,9 +197,10 @@ family is confirmed from two networks, addresses of that family seen from only
 one are not advertised; at most 4 addresses of each family are advertised,
 the most confirmed first. A peer that disconnected still counts for an hour,
 but only for a family that no connected peer reports, so after an IP change
-the new address replaces the old one as soon as a peer sees it. A node re-signs
-its record for a new address set at most once every 10 seconds; a change in
-between goes out when the 10 seconds are over.
+the new address replaces the old one as soon as a peer sees it. A new address is
+added to the node's record at once; a change that drops an address from the
+record is made at most once every 10 seconds, and one in between goes out when
+the 10 seconds are over.
 
 Messages from `tier` clients (the messenger, the wallet's parcels) reach
 offline recipients: the recipient's home node keeps them in its mailbox, or

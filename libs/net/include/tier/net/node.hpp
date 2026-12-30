@@ -409,15 +409,19 @@ class Node {
 
   // Paces re-signing our record for a new address set, so a peer flipping the
   // address it reports cannot make us re-sign and gossip our record on every
-  // message. A change within kInterval of the last re-sign is owed, not lost:
-  // it goes once the interval is over. Pure state, exposed for testing.
+  // message. A change that drops an advertised address, within kInterval of
+  // the last such re-sign, is owed, not lost: it goes once the interval is
+  // over. A change that only adds addresses goes at once (the second family
+  // learned right after the first, at startup); a flip needs a drop, and the
+  // set is bounded, so it stays paced. Pure state, exposed for testing.
   class AddressPacer {
    public:
     using Clock = std::chrono::steady_clock;
     static constexpr auto kInterval = std::chrono::seconds(10);
-    // True if a re-sign may go at `now` (and it is taken as done); otherwise
-    // the change is owed.
-    bool try_now(Clock::time_point now);
+    // True if a re-sign from `advertised` to `next` may go at `now` (and it
+    // is taken as done); otherwise the change is owed.
+    bool try_now(Clock::time_point now, const std::vector<std::string>& advertised,
+                 const std::vector<std::string>& next);
     // True once an owed re-sign may go.
     [[nodiscard]] bool owed_due(Clock::time_point now) const;
     // Nothing is owed any more (the set is advertised already).
