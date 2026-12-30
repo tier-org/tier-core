@@ -505,9 +505,7 @@ void PbftReplica::maybe_build_new_view(Clock::time_point now,
   }
   nv.view_changes = std::move(set);
   nv.has_carry = carry.chosen.has_value();
-  if (nv.has_carry) {
-    nv.carry = carry.chosen.value();
-  }
+  nv.carry = carry.chosen.value_or(PreparedProof{});
   nv.sig = to_signature(signer_.sign(newview_signing_input(nv)));
   new_view_built_ = new_view;
   broadcast(encode_new_view(nv));
