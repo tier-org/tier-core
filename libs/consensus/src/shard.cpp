@@ -18,11 +18,14 @@ Shard::Shard(const tier::state::Module& module, ByteSpan config,
              SendFn send, ShardLog* log)
     : module_(&module), committee_(committee), log_(log) {
   std::uint64_t committed_seq = 0;
+  std::optional<CommitProof> committed_proof;
   if (log_ != nullptr) {
     view_ = log_;
     if (const auto h = log_->head()) {
       head_ = *h;
       committed_seq = log_->last_seq();
+      const std::vector<Byte> raw = log_->commit_proof();
+      committed_proof = decode_commit_proof(ByteSpan(raw.data(), raw.size()));
     } else {
       // A fresh database: write the initial state and c_0 together.
       const tier::state::WriteSet init = module.init(config);
@@ -53,7 +56,7 @@ Shard::Shard(const tier::state::Module& module, ByteSpan config,
     e.request = d.request;
     e.result_digest = d.result_digest;
     e.certificate = d.certificate;
-    tier::state::ApplyResult r = fold(e);
+    tier::state::ApplyResult r = fold(e, &d.commit_proof);
     CommittedResult cr;
     cr.seq = d.seq;
     cr.request = d.request;
@@ -64,7 +67,7 @@ Shard::Shard(const tier::state::Module& module, ByteSpan config,
   };
   replica_ = std::make_unique<PbftReplica>(
       std::move(committee), self_index, signer, cfg, std::move(execute),
-      std::move(send), std::move(decide), committed_seq);
+      std::move(send), std::move(decide), committed_seq, committed_proof);
 }
 
 void Shard::record(CommittedResult cr) {
@@ -77,7 +80,8 @@ void Shard::record(CommittedResult cr) {
   }
 }
 
-tier::state::ApplyResult Shard::fold(const ShardLog::Entry& entry) {
+tier::state::ApplyResult Shard::fold(const ShardLog::Entry& entry,
+                                     const CommitProof* proof) {
   const ByteSpan request(entry.request.data(), entry.request.size());
   tier::state::ApplyResult r = module_->apply(*view_, request);
   const tier::crypto::Digest256 next =
@@ -92,7 +96,9 @@ tier::state::ApplyResult Shard::fold(const ShardLog::Entry& entry) {
     return r;
   }
   if (log_ != nullptr) {
-    if (!log_->commit(entry, r.writes, next)) {
+    const std::vector<Byte> raw = proof != nullptr ? encode_commit_proof(*proof)
+                                                   : std::vector<Byte>{};
+    if (!log_->commit(entry, r.writes, next, ByteSpan(raw.data(), raw.size()))) {
       persist_ok_ = false;
     }
   } else {
@@ -134,6 +140,22 @@ std::vector<Byte> Shard::serve_sync(ByteSpan request) const {
   if (resp.entries.empty()) {
     return {};  // nothing past their point; no reply worth sending
   }
+  // Ending at our head: send its commit proof too, within the budget (else
+  // end one entry earlier, where no proof is due). One entry alone may exceed
+  // the budget up to the frame; one too large for the frame with the proof
+  // goes without it: the peer then sits out view changes until its next commit.
+  const std::optional<CommitProof>& proof = replica_->last_commit_proof();
+  if (proof && resp.entries.back().seq == replica_->last_committed_seq() &&
+      proof->seq == resp.entries.back().seq) {
+    resp.head_proof = *proof;
+    const std::size_t size = encode_sync_response(resp).size();
+    if (resp.entries.size() > 1 && size > kSyncMaxResponseBytes) {
+      resp.head_proof.reset();
+      resp.entries.pop_back();
+    } else if (size > kTransportFrameBytes - kShardFraming) {
+      resp.head_proof.reset();
+    }
+  }
   return encode_sync_response(resp);
 }
 
@@ -169,8 +191,16 @@ std::size_t Shard::apply_sync(Clock::time_point now, ByteSpan response) {
                                                   probe.outputs) != e.result_digest) {
       break;
     }
-    // Verified: fold for real, make durable, advance ordering.
-    tier::state::ApplyResult folded = fold(e);
+    // Verified: fold for real, make durable, advance ordering. The last entry
+    // may come with its commit proof.
+    const CommitProof* proof = nullptr;
+    if (resp->head_proof && resp->head_proof->seq == e.seq &&
+        resp->head_proof->req_digest == tier::crypto::sha256(request) &&
+        resp->head_proof->result_digest == e.result_digest &&
+        replica_->verify_commit_proof(*resp->head_proof)) {
+      proof = &*resp->head_proof;
+    }
+    tier::state::ApplyResult folded = fold(e, proof);
     CommittedResult cr;
     cr.seq = e.seq;
     cr.request = e.request;
@@ -178,7 +208,7 @@ std::size_t Shard::apply_sync(Clock::time_point now, ByteSpan response) {
     cr.certificate = e.certificate;
     cr.outputs = std::move(folded.outputs);
     record(std::move(cr));
-    replica_->note_external_commit(now, e.seq, tier::crypto::sha256(request));
+    replica_->note_external_commit(now, e.seq, tier::crypto::sha256(request), proof);
     ++applied;
   }
   return applied;

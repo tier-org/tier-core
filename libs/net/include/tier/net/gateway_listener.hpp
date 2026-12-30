@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <functional>
 #include <span>
 #include <string>
@@ -73,6 +74,10 @@ class GatewayListener {
   // Bytes queued to `id` and not yet written; kMaxQueued for an unknown
   // connection or one closed for not reading (nothing more goes there).
   [[nodiscard]] std::size_t queued(ConnId id) const;
+
+  // The local uid of connection `id`'s peer (SO_PEERCRED at accept), or
+  // nullopt for an unknown connection.
+  [[nodiscard]] std::optional<std::uint32_t> uid(ConnId id) const;
 
  private:
   struct Conn {

@@ -127,12 +127,46 @@ PreparedProof read_prepared_proof(Decoder& d) {
   return p;
 }
 
+void write_commit_proof(Encoder& e, const CommitProof& p) {
+  e.u64(p.view);
+  e.u64(p.seq);
+  e.fixed(p.req_digest);
+  e.fixed(p.result_digest);
+  e.count_u8(p.commits.size());
+  for (const auto& c : p.commits) {
+    e.u16(c.index);
+    e.fixed(c.commit_sig);
+    e.fixed(c.vote_sig);
+  }
+}
+
+CommitProof read_commit_proof(Decoder& d) {
+  CommitProof p;
+  p.view = d.u64();
+  p.seq = d.u64();
+  p.req_digest = d.fixed<tier::crypto::kDigest256Size>();
+  p.result_digest = d.fixed<tier::crypto::kDigest256Size>();
+  const std::size_t n = d.count_u8(kMaxShardMembers);
+  p.commits.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    CommitProofEntry c;
+    c.index = d.u16();
+    c.commit_sig = d.fixed<tier::crypto::kEd25519SignatureSize>();
+    c.vote_sig = d.fixed<tier::crypto::kEd25519SignatureSize>();
+    p.commits.push_back(c);
+  }
+  return p;
+}
+
 void write_view_change_body(Encoder& e, const ViewChange& m) {
   e.u64(m.committee_number);
   e.fixed(m.committee_hash);
   e.u64(m.new_view);
   e.u16(m.sender_index);
   e.u64(m.last_committed_seq);
+  if (m.last_committed_seq != 0) {
+    write_commit_proof(e, m.committed);
+  }
   e.boolean(m.has_prepared);
   if (m.has_prepared) {
     write_prepared_proof(e, m.prepared);
@@ -147,6 +181,12 @@ ViewChange read_view_change_body(Decoder& d) {
   m.new_view = d.u64();
   m.sender_index = d.u16();
   m.last_committed_seq = d.u64();
+  if (m.last_committed_seq != 0) {
+    m.committed = read_commit_proof(d);
+    if (m.committed.seq != m.last_committed_seq) {
+      throw tier::codec::CodecError("pbft: commit proof for another seq");
+    }
+  }
   m.has_prepared = d.boolean();
   if (m.has_prepared) {
     m.prepared = read_prepared_proof(d);
@@ -163,6 +203,10 @@ void write_new_view_body(Encoder& e, const NewView& m) {
   e.count_u8(m.view_changes.size());
   for (const auto& vc : m.view_changes) {
     write_view_change_body(e, vc);
+  }
+  e.boolean(m.has_base);
+  if (m.has_base) {
+    write_commit_proof(e, m.base);
   }
   e.boolean(m.has_carry);
   if (m.has_carry) {
@@ -181,6 +225,10 @@ NewView read_new_view_body(Decoder& d) {
   m.view_changes.reserve(n);
   for (std::size_t i = 0; i < n; ++i) {
     m.view_changes.push_back(read_view_change_body(d));
+  }
+  m.has_base = d.boolean();
+  if (m.has_base) {
+    m.base = read_commit_proof(d);
   }
   m.has_carry = d.boolean();
   if (m.has_carry) {
@@ -230,6 +278,11 @@ std::vector<Byte> viewchange_signing_input(const ViewChange& vc) {
   e.u64(vc.new_view);
   e.u16(vc.sender_index);
   e.u64(vc.last_committed_seq);
+  if (vc.last_committed_seq != 0) {
+    e.u64(vc.committed.view);
+    e.fixed(vc.committed.req_digest);
+    e.fixed(vc.committed.result_digest);
+  }
   e.boolean(vc.has_prepared);
   if (vc.has_prepared) {
     e.u64(vc.prepared.prepared_view);
@@ -255,6 +308,10 @@ std::vector<Byte> newview_signing_input(const NewView& nv) {
   e.u64(nv.new_view);
   e.u16(nv.sender_index);
   e.fixed(vc_hash);
+  e.boolean(nv.has_base);
+  if (nv.has_base) {
+    write_commit_proof(e, nv.base);
+  }
   e.boolean(nv.has_carry);
   if (nv.has_carry) {
     write_prepared_proof(e, nv.carry);
@@ -382,6 +439,23 @@ std::optional<NewView> decode_new_view(ByteSpan in) {
     NewView m = read_new_view_body(d);
     d.expect_end();
     return m;
+  } catch (const tier::codec::CodecError&) {
+    return std::nullopt;
+  }
+}
+
+std::vector<Byte> encode_commit_proof(const CommitProof& p) {
+  Encoder e;
+  write_commit_proof(e, p);
+  return e.take();
+}
+
+std::optional<CommitProof> decode_commit_proof(ByteSpan in) {
+  try {
+    Decoder d(in);
+    CommitProof p = read_commit_proof(d);
+    d.expect_end();
+    return p;
   } catch (const tier::codec::CodecError&) {
     return std::nullopt;
   }

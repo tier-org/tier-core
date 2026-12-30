@@ -472,8 +472,8 @@ void test_equivocation_safety() {
 }
 
 // One Byzantine view-change claiming last_committed_seq = 2^64-1 must not decide
-// the carried slot: the base is the highest seq more than a third of the weight
-// vouches for. Member 0 (the view-0 leader) is the faulty one: silent, except a
+// the carried slot: a committed seq counts only with its commit proof, and this
+// one has none. Member 0 (the view-0 leader) is the faulty one: silent, except a
 // signed view-change to view 1 with the absurd claim, delivered first to the
 // view-1 leader so that it is in the new view's set.
 void test_carry_ignores_lone_high_claim() {
@@ -655,11 +655,17 @@ struct FrameBound {
 // committee's size.
 // With `leader_unaware`, the request reaches only the failing leader, and its
 // PrePrepare never reaches the next one: that leader learns the bytes from a
-// CarriedRequest alone.
+// CarriedRequest alone. With `after_commit`, a small request commits first, so
+// every view-change carries a commit proof and the NewView the base proof.
 void test_view_change_large_request(std::size_t members, std::size_t request_bytes,
-                                    bool leader_unaware = false) {
+                                    bool leader_unaware = false, bool after_commit = false) {
   Harness h(members);
   FrameBound frame;
+  const std::uint64_t first = after_commit ? 1 : 0;
+  if (after_commit) {
+    h.drop = [&](std::uint16_t, std::uint16_t, ByteSpan msg) { return frame.over(msg); };
+    h.submit_all(be64_bytes(1));
+  }
   std::vector<Byte> req = be64_bytes(7);
   req.resize(request_bytes, 0xAB);
   // Commits dropped: the replicas prepare the request, none commits it.
@@ -677,7 +683,7 @@ void test_view_change_large_request(std::size_t members, std::size_t request_byt
   // Prepared: nothing was lost to the frame bound before the leader failed.
   bool prepared = frame.dropped == 0 && (!leader_unaware || h.reps[1]->queued() == 0);
   for (std::size_t i = 0; i < h.n; ++i) {
-    prepared = prepared && h.reps[i]->last_committed_seq() == 0;
+    prepared = prepared && h.reps[i]->last_committed_seq() == first;
   }
   // The leader fails; the transport's frame bound stays. Several timeouts,
   // should a view change fail and move on to the next leader.
@@ -689,13 +695,14 @@ void test_view_change_large_request(std::size_t members, std::size_t request_byt
   bool ok = true;
   std::uint64_t view = 0;
   for (std::size_t i = 1; i < h.n; ++i) {
-    ok = ok && h.reps[i]->last_committed_seq() == 1 && h.value[i] == 7 &&
-         h.decisions[i].front().request == req;
+    ok = ok && h.reps[i]->last_committed_seq() == first + 1 && h.value[i] == 7 + first &&
+         h.decisions[i].back().request == req;
     view = std::max(view, h.reps[i]->view());
   }
-  std::printf("view change, %zu members, request %zu bytes%s: %s (view %llu, largest message "
+  std::printf("view change, %zu members, request %zu bytes%s%s: %s (view %llu, largest message "
               "%zu bytes, NewView %zu bytes, %zu over the frame)\n",
               members, request_bytes, leader_unaware ? ", next leader never saw it" : "",
+              after_commit ? ", after a commit" : "",
               ok ? "committed" : "STUCK", static_cast<unsigned long long>(view), frame.largest,
               frame.largest_new_view, frame.dropped);
   check(prepared, "large request: prepared before the leader fails");
@@ -838,6 +845,173 @@ void test_new_view_carry_enforced() {
   check(sent_by_3() > 0, "new view: the carried value is prepared");
 }
 
+// The audit's fork, n = 4: A (member 0, the view-0 leader) commits V at seq 1;
+// B (member 2) only prepared V; C (member 3) saw nothing; D (member 1) is
+// faulty and leads view 1. D's NewView takes the view-changes of A, C and its
+// own, which lies "committed 0". Were the committed seq taken from claims
+// alone (more than a third vouching), the carried slot would be 1 again, free,
+// and D's other value V' would commit at seq 1 on B and C. A committed seq now
+// rests on a commit proof: that NewView is refused, the one with A's proof
+// carries slot 2, and B, holding V, decides V at seq 1 from that proof. C,
+// behind the carried slot, stays out of view 1 (it takes no proposal for
+// seq 1). And a NewView replayed in the installed view starts nothing: one
+// Prepare per view and slot (audit N2).
+void test_committed_claim_needs_proof() {
+  Harness h(4);
+  const std::uint16_t a = 0;
+  const std::uint16_t d = 1;
+  const std::uint16_t b = 2;
+  const std::uint16_t c = 3;
+  bool view0 = true;
+  std::vector<Harness::Msg> to_d;  // what the honest send D (who is silent)
+  h.drop = [&](std::uint16_t from, std::uint16_t to, ByteSpan msg) {
+    if (from == d) {
+      return true;
+    }
+    if (to == d) {
+      to_d.push_back(Harness::Msg{from, to, std::vector<Byte>(msg.begin(), msg.end())});
+      return true;
+    }
+    return view0 && (to == c || (to == b && cns::peek_msg_type(msg) == cns::MsgType::kCommit));
+  };
+  const std::vector<Byte> v = be64_bytes(5);
+  const Digest256 res_v = result_of(0, 5);
+  h.reps[a]->submit(h.now, v);
+  h.pump();
+  for (const std::uint16_t r : {a, b}) {
+    h.reps[r]->handle(h.now, d, sign_prepare(h, d, 0, 1, sha_req(v), res_v));
+  }
+  h.pump();
+  h.reps[a]->handle(h.now, d, sign_commit(h, d, 0, 1, sha_req(v), res_v));
+  h.pump();
+  check(h.reps[a]->last_committed_seq() == 1 && h.reps[b]->last_committed_seq() == 0 &&
+            h.reps[c]->last_committed_seq() == 0,
+        "fork setup: A committed V at seq 1, B and C did not");
+
+  // View change to view 1: B times out; D's lying view-change joins A and C.
+  view0 = false;
+  h.advance_and_tick(std::chrono::milliseconds(150));
+  cns::ViewChange lie;
+  lie.committee_number = h.committee.number;
+  lie.committee_hash = tier::codec::committee_version_hash(h.committee);
+  lie.new_view = 1;
+  lie.sender_index = d;
+  const std::vector<Byte> ls = h.ids[d].signer().sign(cns::viewchange_signing_input(lie));
+  std::copy(ls.begin(), ls.end(), lie.sig.begin());
+  for (const std::uint16_t r : {a, b, c}) {
+    h.reps[r]->handle(h.now, d, cns::encode_view_change(lie));
+  }
+  h.pump();
+  std::optional<cns::ViewChange> vc_a;
+  std::optional<cns::ViewChange> vc_c;
+  for (const auto& m : to_d) {
+    if (cns::peek_msg_type(ByteSpan(m.bytes.data(), m.bytes.size())) != cns::MsgType::kViewChange) {
+      continue;
+    }
+    auto vc = cns::decode_view_change(ByteSpan(m.bytes.data(), m.bytes.size()));
+    if (vc && vc->sender_index == a) {
+      vc_a = vc;
+    } else if (vc && vc->sender_index == c) {
+      vc_c = vc;
+    }
+  }
+  check(vc_a.has_value() && vc_c.has_value() && vc_a->last_committed_seq == 1 &&
+            !vc_a->committed.commits.empty(),
+        "fork setup: A (with its commit proof) and C voted for view 1");
+  if (!vc_a || !vc_c) {
+    return;
+  }
+  const cns::CommitProof a_proof = vc_a->committed;
+  const auto new_view = [&](bool with_base) {
+    cns::NewView nv;
+    nv.committee_number = h.committee.number;
+    nv.committee_hash = tier::codec::committee_version_hash(h.committee);
+    nv.new_view = 1;
+    nv.sender_index = d;
+    nv.view_changes = {*vc_a, *vc_c, lie};
+    for (auto& x : nv.view_changes) {
+      x.committed.commits.clear();
+    }
+    nv.has_base = with_base;
+    if (with_base) {
+      nv.base = a_proof;
+    }
+    const std::vector<Byte> sig = h.ids[d].signer().sign(cns::newview_signing_input(nv));
+    std::copy(sig.begin(), sig.end(), nv.sig.begin());
+    return cns::encode_new_view(nv);
+  };
+  // D drives V' at seq 1 in view 1: its PrePrepare, Prepare and Commit.
+  const std::vector<Byte> v2 = be64_bytes(6);
+  const Digest256 res_v2 = result_of(0, 6);
+  const auto push_v2 = [&] {
+    for (const std::uint16_t r : {b, c}) {
+      h.reps[r]->handle(h.now, d, sign_preprepare(h, d, 1, 1, v2, res_v2));
+    }
+    h.pump();
+    for (const std::uint16_t r : {b, c}) {
+      h.reps[r]->handle(h.now, d, sign_prepare(h, d, 1, 1, sha_req(v2), res_v2));
+    }
+    h.pump();
+    for (const std::uint16_t r : {b, c}) {
+      h.reps[r]->handle(h.now, d, sign_commit(h, d, 1, 1, sha_req(v2), res_v2));
+    }
+    h.pump();
+  };
+  const auto agreed = [&] {
+    for (std::size_t i = 0; i < h.n; ++i) {
+      for (const cns::Decision& x : h.decisions[i]) {
+        if (x.seq == 1 && x.request != v) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  for (const std::uint16_t r : {a, b, c}) {
+    h.reps[r]->handle(h.now, d, new_view(false));
+  }
+  h.pump();
+  check(h.reps[b]->awaiting_new_view() && h.reps[c]->awaiting_new_view(),
+        "fork: a NewView without the proof of the highest committed seq is refused");
+  push_v2();
+  check(agreed(), "fork: V' does not commit at seq 1 beside A's V");
+
+  for (const std::uint16_t r : {a, b, c}) {
+    h.reps[r]->handle(h.now, d, new_view(true));
+  }
+  h.pump();
+  check(h.reps[b]->last_committed_seq() == 1 && h.decisions[b].back().request == v &&
+            !h.reps[b]->awaiting_new_view() && h.reps[b]->view() == 1,
+        "fork: B decides V from A's proof and takes part in view 1 at seq 2");
+  check(h.reps[c]->last_committed_seq() == 0 && h.reps[c]->awaiting_new_view(),
+        "fork: C, behind the carried slot, stays out of view 1");
+  push_v2();
+  check(agreed(), "fork: V' does not commit at seq 1 after the view installs");
+
+  // Audit N2: B prepares D's X at seq 2; a replayed NewView must not let D get
+  // a second Prepare from B in view 1 for another value Y.
+  const auto prepares_by_b = [&] {
+    std::size_t k = 0;
+    for (const auto& m : to_d) {
+      if (m.from != b ||
+          cns::peek_msg_type(ByteSpan(m.bytes.data(), m.bytes.size())) != cns::MsgType::kPrepare) {
+        continue;
+      }
+      const auto p = cns::decode_prepare(ByteSpan(m.bytes.data(), m.bytes.size()));
+      k += (p && p->view == 1 && p->seq == 2) ? 1U : 0U;
+    }
+    return k;
+  };
+  h.reps[b]->handle(h.now, d, sign_preprepare(h, d, 1, 2, be64_bytes(7), result_of(5, 7)));
+  h.pump();
+  check(prepares_by_b() == 1, "replay: B prepares the first proposal at seq 2");
+  h.reps[b]->handle(h.now, d, new_view(true));
+  h.reps[b]->handle(h.now, d, sign_preprepare(h, d, 1, 2, be64_bytes(8), result_of(5, 8)));
+  h.pump();
+  check(prepares_by_b() == 1, "replay: a replayed NewView gets no second Prepare in the view");
+}
+
 }  // namespace
 
 int main() {
@@ -855,22 +1029,30 @@ int main() {
   test_duplicate_delivery();
   test_committee_sizes();
   test_new_view_carry_enforced();
+  test_committed_claim_needs_proof();
   // A view change with large requests, the committee small to its largest:
   // the bound on a request must not depend on the number of validators.
-  const std::vector<std::pair<std::size_t, std::size_t>> large = {
-      {4, 17000},
-      {4, cns::kMaxRequestBytes},
-      {7, cns::kMaxRequestBytes},
-      {16, cns::kMaxRequestBytes},
-      {cns::kMaxShardMembers, cns::kMaxRequestBytes}};
+  struct LargeRun {
+    std::size_t members;
+    std::size_t request_bytes;
+    bool leader_unaware;
+    bool after_commit;
+  };
+  const std::vector<LargeRun> large = {
+      {4, 17000, false, false},
+      {4, cns::kMaxRequestBytes, false, false},
+      {7, cns::kMaxRequestBytes, false, false},
+      {16, cns::kMaxRequestBytes, false, false},
+      {cns::kMaxShardMembers, cns::kMaxRequestBytes, false, false},
+      {4, cns::kMaxRequestBytes, true, false},
+      {7, cns::kMaxRequestBytes, true, false},
+      {4, cns::kMaxRequestBytes, false, true},
+      {cns::kMaxShardMembers, cns::kMaxRequestBytes, false, true}};
   for (std::size_t i = 0; i < large.size(); ++i) {
-    std::printf("[%zu/%zu] ", i + 1, large.size() + 2);
-    test_view_change_large_request(large[i].first, large[i].second);
+    std::printf("[%zu/%zu] ", i + 1, large.size());
+    test_view_change_large_request(large[i].members, large[i].request_bytes,
+                                   large[i].leader_unaware, large[i].after_commit);
   }
-  std::printf("[%zu/%zu] ", large.size() + 1, large.size() + 2);
-  test_view_change_large_request(4, cns::kMaxRequestBytes, true);
-  std::printf("[%zu/%zu] ", large.size() + 2, large.size() + 2);
-  test_view_change_large_request(7, cns::kMaxRequestBytes, true);
   const std::vector<std::size_t> near_max = {cns::kMaxRequestBytes, cns::kMaxRequestBytes + 1,
                                              std::size_t{64} * 1024};
   for (std::size_t i = 0; i < near_max.size(); ++i) {

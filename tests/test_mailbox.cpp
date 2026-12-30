@@ -9,8 +9,11 @@
 #include <vector>
 
 #include "mailbox.hpp"
+#include "sqlite3.h"
 
 namespace {
+
+constexpr std::uint32_t kUid = 1000;  // the local user putting records
 
 int g_failures = 0;
 void check(bool ok, const char* what) {
@@ -84,8 +87,8 @@ void run() {
 
     // Published client records: absent until put, replaced on a second put.
     check(!mb->get_record(a).has_value(), "no record before put");
-    check(mb->put_record(a, blob({7, 7})), "put record A");
-    check(mb->put_record(a, blob({8, 8, 8})), "replace record A");
+    check(mb->put_record(a, blob({7, 7}), kUid), "put record A");
+    check(mb->put_record(a, blob({8, 8, 8}), kUid), "replace record A");
     const auto rec = mb->get_record(a);
     check(rec.has_value() && *rec == blob({8, 8, 8}), "record A replaced");
     check(!mb->get_record(b).has_value(), "B has no record");
@@ -131,6 +134,8 @@ void run_limits() {
   const auto a = pk(0xA1);
   const auto b = pk(0xB2);
   const auto c = pk(0xC3);
+  // Each its own local user here: these checks are about max_clients itself.
+  const auto uid_of = [](const auto& key) { return static_cast<std::uint32_t>(key[0]); };
 
   tier::node::MailboxLimits lim;
   lim.max_messages = 2;
@@ -157,17 +162,17 @@ void run_limits() {
   check(mb->enqueue(a, blob({4})).has_value(), "queued again after the ack");
 
   // Records and delegations: two pubkeys, a replace of one still fits.
-  check(mb->put_record(a, blob({1})) && mb->put_record(b, blob({2})), "two records kept");
-  check(!mb->has_record_room(c) && !mb->put_record(c, blob({3})),
+  check(mb->put_record(a, blob({1}), uid_of(a)) && mb->put_record(b, blob({2}), uid_of(b)), "two records kept");
+  check(!mb->has_record_room(c, uid_of(c)) && !mb->put_record(c, blob({3}), uid_of(c)),
         "a third record refused: max_clients");
-  check(mb->has_record_room(a) && mb->put_record(a, blob({9})), "a record replace fits");
+  check(mb->has_record_room(a, uid_of(a)) && mb->put_record(a, blob({9}), uid_of(a)), "a record replace fits");
   check(mb->get_record(a) == blob({9}) && !mb->get_record(c).has_value(),
         "replaced, and the refused one not kept");
-  check(mb->put_delegation(a, blob({1})) && mb->put_delegation(b, blob({2})),
+  check(mb->put_delegation(a, blob({1}), uid_of(a)) && mb->put_delegation(b, blob({2}), uid_of(b)),
         "two delegations kept");
-  check(!mb->has_delegation_room(c) && !mb->put_delegation(c, blob({3})),
+  check(!mb->has_delegation_room(c, uid_of(c)) && !mb->put_delegation(c, blob({3}), uid_of(c)),
         "a third delegation refused: max_clients");
-  check(mb->put_delegation(b, blob({5})), "a delegation replace fits");
+  check(mb->put_delegation(b, blob({5}), uid_of(b)), "a delegation replace fits");
   check(mb->delegations().size() == 2, "still two delegations");
 
   // Expiry: everything queued now is younger than the ttl, gone past it.
@@ -178,6 +183,70 @@ void run_limits() {
   check(mb->count(a) == 0 && mb->count(b) == 0, "queues empty after the purge");
   check(mb->get_record(a).has_value() && mb->delegations().size() == 2,
         "the purge leaves records and delegations");
+
+  // Idle clients: past the ttl with nothing put, A and B are idle; forgetting
+  // B frees its slot on the full node.
+  check(mb->idle_clients(now).empty(), "no client idle before the ttl");
+  check(mb->enqueue(b, blob({1})).has_value(), "a message waits for B");
+  const auto later = now + 101;
+  const auto idle = mb->idle_clients(later);
+  check(idle.size() == 2, "both idle past the ttl");
+  mb->forget_client(b);
+  check(!mb->get_record(b).has_value() && mb->count(b) == 0 && mb->delegations().size() == 1,
+        "a forgotten client's record, delegation and queue are gone");
+  check(mb->has_record_room(c, uid_of(c)) && mb->put_record(c, blob({3}), uid_of(c)) &&
+            mb->has_delegation_room(c, uid_of(c)) && mb->put_delegation(c, blob({3}), uid_of(c)),
+        "its slot takes a new client");
+  check(mb->get_record(a).has_value(), "the other client is kept");
+
+  // Per local user: a tenth of max_clients (here 20 -> 2). A third pubkey of
+  // the same uid is refused while the node has room; another uid still fits,
+  // and a replace by the user that put it always does.
+  lim.max_clients = 20;
+  mb->set_limits(lim);
+  const auto d = pk(0xD4);
+  const auto e = pk(0xE5);
+  check(mb->put_record(d, blob({1}), 7) && mb->put_record(e, blob({1}), 7),
+        "user 7 keeps two records");
+  check(!mb->has_record_room(pk(0xF6), 7) && !mb->put_record(pk(0xF6), blob({1}), 7),
+        "a third record of user 7 refused: max_clients_per_user");
+  check(mb->put_record(pk(0xF6), blob({1}), 8), "another user's record fits");
+  check(mb->put_record(d, blob({2}), 7), "a replace by the same user fits");
+  check(!mb->put_record(pk(0xF6), blob({3}), 7),
+        "user 7 cannot take over another user's record past its share");
+  wipe();
+}
+
+// A mailbox written before records kept their uid opens: the column is added,
+// the old record stays and counts for no user, and new ones go in.
+void run_old_schema() {
+  const std::string path =
+      (std::filesystem::temp_directory_path() / "tier_mailbox_old.db").string();
+  const auto wipe = [&] {
+    std::filesystem::remove(path);
+    std::filesystem::remove(path + "-wal");
+    std::filesystem::remove(path + "-shm");
+  };
+  wipe();
+  sqlite3* db = nullptr;
+  check(sqlite3_open(path.c_str(), &db) == SQLITE_OK &&
+            sqlite3_exec(db,
+                         "CREATE TABLE client_records(pubkey BLOB PRIMARY KEY, "
+                         "record BLOB NOT NULL, ts INTEGER NOT NULL);"
+                         "CREATE TABLE client_delegations(pubkey BLOB PRIMARY KEY, "
+                         "credential BLOB NOT NULL, ts INTEGER NOT NULL);"
+                         "INSERT INTO client_records VALUES(zeroblob(32), x'01', 1);",
+                         nullptr, nullptr, nullptr) == SQLITE_OK,
+        "old schema: written");
+  sqlite3_close(db);
+  auto mb = MailboxStore::open(path);
+  check(mb.has_value(), "old schema: opens");
+  if (mb) {
+    check(mb->get_record(pk(0x00)) == blob({1}), "old schema: the old record kept");
+    check(mb->put_record(pk(0x01), blob({2}), kUid) &&
+              mb->put_delegation(pk(0x01), blob({3}), kUid),
+          "old schema: new records and delegations go in");
+  }
   wipe();
 }
 
@@ -186,6 +255,7 @@ void run_limits() {
 int main() {
   run();
   run_limits();
+  run_old_schema();
   if (g_failures == 0) {
     std::puts("mailbox: all checks passed");
   }

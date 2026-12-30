@@ -223,7 +223,10 @@ The mailbox has limits, set in the `[mailbox]` table of `/etc/tier/tierd.toml`.
 Defaults: 64 MiB and 10000 messages queued per recipient (`max_bytes`,
 `max_messages`), a queued message is kept 30 days (`ttl_days`), and the node
 keeps records of at most 10000 clients, and as many delegations
-(`max_clients`). A message that does not fit is refused, and nothing queued
+(`max_clients`). One local user keeps at most a tenth of them (1000 by
+default), so no user's keys can fill the node. A client that has not
+connected for `ttl_days` is forgotten: its record, delegation and queued mail
+are dropped, and its place is free for a new client. A message that does not fit is refused, and nothing queued
 earlier is dropped for it. A `tier` client whose message is refused leaves it
 with the recipient's keepers. A message relayed from another node into a full
 mailbox is dropped, and the node logs the count once an hour.

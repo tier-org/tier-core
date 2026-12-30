@@ -184,6 +184,10 @@ void test_persist_and_recover() {
     check(shard.last_committed_seq() == 3, "recovered seq == 3");
     check(shard.head() == head1, "recovered head");
     check(shard.committed().empty(), "no in-process commits after pure recovery");
+    // The commit proof of seq 3 survived the restart: the replica can prove
+    // its committed seq in a view change without committing again.
+    const auto& proof = shard.replica().last_commit_proof();
+    check(proof.has_value() && proof->seq == 3, "recovered the commit proof of the head");
 
     // Ordering resumes at seq 4.
     auto now = cns::Shard::Clock::now();

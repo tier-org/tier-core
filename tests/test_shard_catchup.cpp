@@ -183,6 +183,14 @@ void test_catchup() {
   // commitment chain matches a replica that ordered them itself.
   check(net.logs[3].last_seq() == deltas.size(), "caught-up log is durable");
   check(net.shards[3]->head() == net.shards[0]->head(), "commitment chains agree");
+  // The response ends at the server's head and brings its commit proof: the
+  // caught-up replica can prove its committed seq in a view change.
+  const auto& proof = net.shards[3]->replica().last_commit_proof();
+  check(proof.has_value() && proof->seq == deltas.size(),
+        "caught up to the head: its commit proof came along");
+  check(net.logs[3].commit_proof() ==
+            cns::encode_commit_proof(proof.value_or(cns::CommitProof{})),
+        "the commit proof is kept beside the head in the log");
 
   // Idempotent: applying the same response again changes nothing.
   const std::size_t again =
@@ -213,6 +221,26 @@ void test_catchup_rejects_tampered_request() {
       net.shards[3]->apply_sync(net.now, ByteSpan(bad.data(), bad.size()));
   check(applied == 0, "tampered request rejected (re-fold mismatch)");
   check(net.shards[3]->last_committed_seq() == 0, "no entry applied after tamper");
+
+  // A commit proof that does not verify is not kept: the entries apply (they
+  // verify on their own), and the replica holds no proof of its committed seq.
+  auto forged = cns::decode_sync_response(ByteSpan(good.data(), good.size()));
+  check(forged && forged->head_proof.has_value(), "the response carries the head proof");
+  if (forged && forged->head_proof) {
+    forged->head_proof->commits[0].commit_sig[0] ^= 1;
+    const std::vector<Byte> fb = cns::encode_sync_response(*forged);
+    check(net.shards[3]->apply_sync(net.now, ByteSpan(fb.data(), fb.size())) == deltas.size(),
+          "entries with a forged head proof still apply");
+    check(!net.shards[3]->replica().last_commit_proof().has_value(),
+          "a forged head proof is not kept");
+    check(net.logs[3].commit_proof().empty(), "nor written beside the head");
+    // A proof of another seq than the last entry's does not decode.
+    auto other = cns::decode_sync_response(ByteSpan(good.data(), good.size()));
+    other->head_proof->seq -= 1;
+    const std::vector<Byte> ob = cns::encode_sync_response(*other);
+    check(!cns::decode_sync_response(ByteSpan(ob.data(), ob.size())).has_value(),
+          "a head proof of another seq than the last entry's is refused");
+  }
 }
 
 // A gap far longer than fits one peer frame: the server trims each response

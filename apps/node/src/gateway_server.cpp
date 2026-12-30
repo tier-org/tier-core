@@ -208,16 +208,20 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
             reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
             return;
           }
-          if (!mailbox_.has_record_room(span_of(s.pubkey))) {
+          // Counted for the local user that connected (its share of
+          // max_clients), so one user's keys cannot fill the node.
+          const std::uint32_t uid = listener_.uid(id).value_or(0);
+          if (!mailbox_.has_record_room(span_of(s.pubkey), uid)) {
             reply(id, gateway::Error{kErrNodeFull,
-                                     "this node keeps no more client records"});
+                                     "this node keeps no more client records for "
+                                     "this local user"});
             return;
           }
           local_registered_.insert(s.pubkey);
           // Keep the record so other clients can Lookup this one, also while
           // it is offline and after a restart. Opaque: the node does not parse
           // it; whoever looks it up verifies it against the pubkey.
-          (void)mailbox_.put_record(span_of(s.pubkey), msg.record);
+          (void)mailbox_.put_record(span_of(s.pubkey), msg.record, uid);
           if (on_register_) {
             on_register_(s.pubkey, msg.record);
           }
@@ -280,9 +284,11 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
             reply(id, gateway::Error{kErrUnauthenticated, "auth first"});
             return;
           }
-          if (!mailbox_.has_delegation_room(span_of(s.pubkey))) {
+          const std::uint32_t uid = listener_.uid(id).value_or(0);
+          if (!mailbox_.has_delegation_room(span_of(s.pubkey), uid)) {
             reply(id, gateway::Error{kErrNodeFull,
-                                     "this node keeps no more delegations"});
+                                     "this node keeps no more delegations for "
+                                     "this local user"});
             return;
           }
           // Only a verified credential is kept; a bad one is reported but does
@@ -291,7 +297,7 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
             reply(id, gateway::Error{kErrDelegate, "delegation refused"});
             return;
           }
-          if (mailbox_.put_delegation(span_of(s.pubkey), msg.credential)) {
+          if (mailbox_.put_delegation(span_of(s.pubkey), msg.credential, uid)) {
             delegated_.insert(s.pubkey);
           }
         } else if constexpr (std::is_same_v<T, gateway::Subscribe>) {
@@ -399,11 +405,28 @@ void GatewayServer::housekeep() {
   }
   housekept_ = true;
   last_housekeep_ = now;
-  const std::size_t expired =
-      mailbox_.purge_expired(static_cast<std::int64_t>(std::time(nullptr)));
+  const auto wall = static_cast<std::int64_t>(std::time(nullptr));
+  const std::size_t expired = mailbox_.purge_expired(wall);
   if (expired > 0) {
     std::printf("client gateway: dropped %zu expired message(s) from the mailbox\n",
                 expired);
+  }
+  // A client that has not attached for the message TTL gives up its slot
+  // (max_clients), else idle keys would fill the node for good. One attached
+  // now keeps it: it puts its record again on its next session.
+  std::size_t forgotten = 0;
+  for (const auto& pk : mailbox_.idle_clients(wall)) {
+    if (online_.count(pk) != 0) {
+      continue;
+    }
+    mailbox_.forget_client(span_of(pk));
+    local_registered_.erase(pk);
+    delegated_.erase(pk);
+    ++forgotten;
+  }
+  if (forgotten > 0) {
+    std::printf("client gateway: forgot %zu client(s) idle for %llu s\n", forgotten,
+                static_cast<unsigned long long>(mailbox_.limits().ttl_seconds));
   }
   const std::uint64_t refused = refused_mail_;
   refused_mail_ = 0;
@@ -411,7 +434,7 @@ void GatewayServer::housekeep() {
     std::printf("client gateway: refused %llu message(s) for a full mailbox\n",
                 static_cast<unsigned long long>(refused));
   }
-  if (expired > 0 || refused > 0) {
+  if (expired > 0 || refused > 0 || forgotten > 0) {
     std::fflush(stdout);
   }
 }

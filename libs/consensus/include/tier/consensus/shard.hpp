@@ -126,9 +126,10 @@ class Shard {
  private:
   // Fold a committed request: apply it to the state, check it reproduces the
   // certified commitment, persist it (with `entry` in the log when there is
-  // one) and advance the head. Returns the applied result (ok=false when the
-  // request no longer applies or does not match `certified`).
-  tier::state::ApplyResult fold(const ShardLog::Entry& entry);
+  // one, and `proof`, its commit proof or none, beside the head) and advance
+  // the head. Returns the applied result (ok=false when the request no longer
+  // applies or does not match `certified`).
+  tier::state::ApplyResult fold(const ShardLog::Entry& entry, const CommitProof* proof);
 
   const tier::state::Module* module_;
   tier::codec::CommitteeVersion committee_;  // copy, for catch-up verification

@@ -84,8 +84,14 @@ class ShardLog final : public tier::state::StateView {
   // writes to the state and store the new head. `entry.seq` must be exactly
   // last_seq() + 1; anything else, or a storage error, returns false and
   // changes nothing.
+  // `commit_proof` (an encoded CommitProof of this entry, or empty when the
+  // replica has none) replaces the one kept beside the head.
   [[nodiscard]] bool commit(const Entry& entry, const tier::state::WriteSet& writes,
-                            const Digest256& head);
+                            const Digest256& head, ByteSpan commit_proof = {});
+
+  // The encoded commit proof of the head entry, as commit() last kept it
+  // (empty when none).
+  [[nodiscard]] std::vector<Byte> commit_proof() const;
 
   // Highest entry seq in the log, or 0 when empty.
   [[nodiscard]] std::uint64_t last_seq() const;

@@ -34,8 +34,14 @@ struct MailboxLimits {
   // A queued message older than this is dropped (purge_expired).
   std::uint64_t ttl_seconds = std::uint64_t{30} * 24 * 3600;
   // Client records (Register), and separately delegations (Delegate), kept on
-  // this node; one more for a pubkey already kept always fits (a replace).
+  // this node; one more for a pubkey already kept always fits (a replace). A
+  // client idle for ttl_seconds is forgotten (MailboxStore::idle_clients).
+  // One local user (the uid that put it) keeps at most a tenth of them
+  // (max_clients_per_user): any one user's keys leave room for ten.
   std::uint64_t max_clients = 10000;
+  [[nodiscard]] std::uint64_t max_clients_per_user() const {
+    return max_clients / 10 > 0 ? max_clients / 10 : 1;
+  }
 };
 
 // Persistent per-recipient mailbox (SQLite): when a thin client (wallet or
@@ -65,6 +71,14 @@ class MailboxStore {
   // Drop the messages queued at or before `now` - ttl_seconds. Returns how many.
   std::size_t purge_expired(std::int64_t now);
 
+  // Clients whose record and delegation (whichever they keep) were last put
+  // at or before `now` - ttl_seconds: a client puts both on every session, so
+  // these have not attached for as long as a message is kept for them.
+  // max_clients counts the kept entries, and an idle one must not hold a slot
+  // forever. forget_client removes a client's record, delegation and queue.
+  [[nodiscard]] std::vector<std::array<std::uint8_t, 32>> idle_clients(std::int64_t now) const;
+  void forget_client(std::span<const std::uint8_t> pubkey);
+
   // Pending messages for `recipient` in FIFO (enqueue) order, up to `limit`,
   // those queued after `after_seq` (a MailItem::seq) only.
   [[nodiscard]] std::vector<MailItem> pending(
@@ -90,10 +104,13 @@ class MailboxStore {
   // pubkey. Kept here, beside the queue, so a client that registered once stays
   // resolvable and keeps receiving into its queue across a tierd restart.
   // put_record replaces any earlier record for the same pubkey; a new pubkey is
-  // refused (false) once max_clients records are kept (see has_record_room).
-  [[nodiscard]] bool has_record_room(std::span<const std::uint8_t> pubkey) const;
+  // refused (false) once max_clients records are kept, or the local user `uid`
+  // putting it keeps max_clients_per_user (see has_record_room). The record
+  // counts for the uid that put it last.
+  [[nodiscard]] bool has_record_room(std::span<const std::uint8_t> pubkey,
+                                     std::uint32_t uid) const;
   bool put_record(std::span<const std::uint8_t> pubkey,
-                  std::span<const std::uint8_t> record);
+                  std::span<const std::uint8_t> record, std::uint32_t uid);
   [[nodiscard]] std::optional<std::vector<std::uint8_t>> get_record(
       std::span<const std::uint8_t> pubkey) const;
   // Every pubkey that has a published record.
@@ -103,14 +120,16 @@ class MailboxStore {
   // it in the network user directory (gateway Delegate). Kept so the node keeps
   // enrolling its clients - and stays their reachable home - across a restart,
   // also while they are offline. put_delegation replaces an earlier one; a new
-  // pubkey is refused (false) once max_clients delegations are kept.
-  [[nodiscard]] bool has_delegation_room(std::span<const std::uint8_t> pubkey) const;
+  // pubkey is refused (false) once max_clients delegations are kept, or the
+  // uid putting it keeps max_clients_per_user of them.
+  [[nodiscard]] bool has_delegation_room(std::span<const std::uint8_t> pubkey,
+                                         std::uint32_t uid) const;
   struct Delegation {
     std::array<std::uint8_t, 32> pubkey{};
     std::vector<std::uint8_t> credential;
   };
   bool put_delegation(std::span<const std::uint8_t> pubkey,
-                      std::span<const std::uint8_t> credential);
+                      std::span<const std::uint8_t> credential, std::uint32_t uid);
   [[nodiscard]] std::vector<Delegation> delegations() const;
 
  private:

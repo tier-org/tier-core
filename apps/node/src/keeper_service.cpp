@@ -13,6 +13,9 @@
 #include "tier/modules/multisig/multisig.hpp"
 #include "transfer_proxy.hpp"  // split_host_port
 
+static_assert(tier::modules::multisig::kSignerShareBytes == tier::keeper::Store::kMaxSignerBytes,
+              "multisig kMaxPayments is sized to a member's keeper share");
+
 namespace tier::node {
 namespace {
 

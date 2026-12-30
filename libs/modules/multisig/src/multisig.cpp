@@ -975,7 +975,8 @@ std::optional<Proposal> decode_proposal(const Digest256& network_id, ByteSpan b)
         p.payments = d.u32();
         p.root = d.fixed<kKeyLen>();
         p.parts = d.u32();
-        if (p.part_size == 0 || p.part_size > kMaxPartOutputs) {
+        if (p.part_size == 0 || p.part_size > kMaxPartOutputs ||
+            p.payments > kMaxPayments) {
           return std::nullopt;
         }
         const std::uint64_t want =

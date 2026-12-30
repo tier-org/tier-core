@@ -125,7 +125,7 @@ int usage() {
       "  wallet multisig propose <signer> <multisig> --csv <file>\n"
       "                             [--memo <text>] [--keep|--offline] - propose a\n"
       "                             payment or a payout list (\"<address>,<amount>\n"
-      "                             [,<asset>]\" per line, any length), with your\n"
+      "                             [,<asset>]\" per line, up to 451200 lines), with your\n"
       "                             approval; it goes to the other signers (--keep: and\n"
       "                             to keepers). --offline (here and on approve, reject,\n"
       "                             withdraw): no network - the signer set saved the\n"
@@ -2925,6 +2925,12 @@ int cmd_multisig_propose(const Keyring& ring, const std::vector<std::string>& ar
       return 2;
     }
     payments.push_back(*pay);
+  }
+  static_assert(ms::kMaxPayments == 451200, "the propose help names kMaxPayments");
+  if (payments.size() > ms::kMaxPayments) {
+    std::fprintf(stderr, "tier: %zu payments; one proposal takes at most %llu\n",
+                 payments.size(), static_cast<unsigned long long>(ms::kMaxPayments));
+    return 2;
   }
   const auto ref = resolve_multisig(args[4]);
   if (!ref) {

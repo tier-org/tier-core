@@ -571,6 +571,30 @@ void test_coordination() {
   const auto rdec = ms::decode_proposal(net(), ByteSpan(renc.data(), renc.size()));
   check(rdec && ms::proposal_subject(*rdec) == ms::rotate_digest(mda, 0, s.cfg),
         "rotation proposal: its subject is the registry's rotate digest");
+
+  // The payment count bounds what a member's wallet allocates for the list: a
+  // signed proposal claiming more than kMaxPayments is refused on decode.
+  const auto with_count = [&](std::uint32_t n) {
+    ms::Proposal big = p;
+    big.payments = n;
+    big.parts = static_cast<std::uint32_t>((std::uint64_t{n} + big.part_size - 1) / big.part_size);
+    big.sig = sign(s.ids[0], ms::proposal_digest(big));
+    const auto b = ms::encode_proposal(big);
+    return ms::decode_proposal(net(), ByteSpan(b.data(), b.size())).has_value();
+  };
+  check(with_count(static_cast<std::uint32_t>(ms::kMaxPayments)),
+        "proposal with kMaxPayments payments decodes");
+  check(!with_count(static_cast<std::uint32_t>(ms::kMaxPayments + 1)),
+        "proposal with more than kMaxPayments payments refused");
+  check(!with_count(0xFFFFFFFFU), "proposal claiming 2^32-1 payments refused");
+  // kMaxPayments is derived from the smallest full chunk: check that size.
+  std::vector<ms::Payment> smallest(ms::kChunkPayments,
+                                    ms::Payment{Output{key_owner(1), tier::codec::kByteAsset, 1},
+                                                std::nullopt});
+  ms::Chunk full{ms::proposal_subject(p), 0, smallest, s.ids[0].public_key(), {}};
+  full.sig = sign(s.ids[0], ms::chunk_digest(full));
+  check(ms::encode_chunk(full).size() == ms::kMinChunkBytes,
+        "kMinChunkBytes is the encoded size of a full chunk of the smallest payments");
 }
 
 // What a multisig at the limits puts on the wire: kMaxMembers signers and a

@@ -54,6 +54,7 @@ struct Decision {
   std::vector<Byte> request;
   tier::crypto::Digest256 result_digest{};
   tier::codec::Certificate certificate;  // >= quorum result votes over result_digest
+  CommitProof commit_proof;  // the quorum of Commits it rests on (kept by the log)
 };
 
 class PbftReplica {
@@ -70,10 +71,14 @@ class PbftReplica {
   // the next seq rather than re-proposing seq 1. The caller must have already
   // folded the instance up to that seq (so ExecuteFn runs against the right
   // committed state). 0 (the default) is a fresh replica.
+  // `initial_commit_proof` is the commit proof of that seq, as the log kept
+  // it: without a valid one the replica sits out view changes (its committed
+  // seq is a claim it cannot prove) until its next commit.
   PbftReplica(tier::codec::CommitteeVersion committee, std::uint16_t self_index,
               const tier::crypto::Ed25519Signer& signer, PbftConfig cfg,
               ExecuteFn execute, SendFn send, DecideFn decide,
-              std::uint64_t initial_committed_seq = 0);
+              std::uint64_t initial_committed_seq = 0,
+              const std::optional<CommitProof>& initial_commit_proof = std::nullopt);
 
   // A client request enters this replica. It is queued; if this replica is the
   // current leader and the slot is free, it is proposed immediately. Clients are
@@ -104,8 +109,18 @@ class PbftReplica {
   // only when `seq == last_committed_seq() + 1` (strictly in order; any other
   // seq is ignored), drops the request from the local queue, and resets the
   // active slot. The caller folds the module state; this only moves ordering.
+  // `proof`, when given and valid for this seq, is kept as the commit proof
+  // (else the replica sits out view changes until its next commit).
   void note_external_commit(Clock::time_point now, std::uint64_t seq,
-                            const tier::crypto::Digest256& req_digest);
+                            const tier::crypto::Digest256& req_digest,
+                            const CommitProof* proof = nullptr);
+
+  // A quorum of distinct members' valid Commit signatures and result votes.
+  [[nodiscard]] bool verify_commit_proof(const CommitProof& p) const;
+  // The proof of the last committed seq, if this replica holds one.
+  [[nodiscard]] const std::optional<CommitProof>& last_commit_proof() const noexcept {
+    return last_commit_proof_;
+  }
 
   [[nodiscard]] std::uint64_t view() const noexcept { return view_; }
   [[nodiscard]] std::uint64_t last_committed_seq() const noexcept {
@@ -149,6 +164,19 @@ class PbftReplica {
   void evaluate_prepares(Clock::time_point now);
   void evaluate_commits(Clock::time_point now);
   void do_commit(Clock::time_point now);
+  // Record a decided slot (the next seq): hand it to decide_, keep its proof,
+  // free the slot and the queue entry. The caller restarts proposing / timing.
+  void settle(const Decision& d, const tier::crypto::Digest256& req_digest);
+  // Decide the active slot from a verified commit proof when this replica
+  // holds the request's bytes and reproduces its result (it missed the
+  // Commits). True if it did.
+  bool commit_from_proof(const CommitProof& p);
+  // Whether this replica can prove its last committed seq (or it is 0): only
+  // then does it take part in a view change.
+  [[nodiscard]] bool can_prove_committed() const noexcept {
+    return last_committed_ == 0 ||
+           (last_commit_proof_ && last_commit_proof_->seq == last_committed_);
+  }
   void reset_slot();
   void drop_committed_from_queue(const tier::crypto::Digest256& req_digest);
   // After a commit: drop queued requests at the front that no longer apply
@@ -159,6 +187,8 @@ class PbftReplica {
   void trigger_view_change(Clock::time_point now, std::uint64_t target);
   void maybe_build_new_view(Clock::time_point now, std::uint64_t new_view);
   void process_new_view(Clock::time_point now, const NewView& nv);
+  // Take part in the installed view once at its carried slot.
+  void adopt_installed(Clock::time_point now);
   [[nodiscard]] bool verify_prepared_proof(const PreparedProof& p) const;
   // Recompute the value a new view must carry from a set of view-changes:
   // the carried seq and, if any of them claims a value prepared for it, the
@@ -203,6 +233,7 @@ class PbftReplica {
   // --- protocol state ---
   std::uint64_t view_ = 0;
   std::uint64_t last_committed_ = 0;  // 0 = nothing committed; first seq is 1
+  std::optional<CommitProof> last_commit_proof_;  // proof of last_committed_
   bool awaiting_new_view_ = false;
 
   // Active slot (seq == active_seq()) for the current view.
@@ -232,6 +263,17 @@ class PbftReplica {
     tier::crypto::Digest256 result_digest{};
   };
   std::optional<Required> required_;
+  // The NewView installed for view_: the slot it carries and the value it
+  // carries there (if any). A replica takes part in the view (stops awaiting
+  // it) only at that slot: one behind or ahead of it would otherwise accept
+  // proposals for a slot the view does not order. One that is behind adopts
+  // it once catch-up brings it to the slot.
+  struct Installed {
+    std::uint64_t view = 0;
+    std::uint64_t carried_seq = 0;
+    std::optional<Required> required;
+  };
+  std::optional<Installed> installed_;
   // Request bytes received for claimed digests (CarriedRequest), as a leader
   // that may have to propose them. Bounded by the committee size; cleared on
   // commit.

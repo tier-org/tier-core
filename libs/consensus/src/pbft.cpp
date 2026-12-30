@@ -33,7 +33,8 @@ PbftReplica::PbftReplica(tier::codec::CommitteeVersion committee,
                          std::uint16_t self_index,
                          const tier::crypto::Ed25519Signer& signer,
                          PbftConfig cfg, ExecuteFn execute, SendFn send,
-                         DecideFn decide, std::uint64_t initial_committed_seq)
+                         DecideFn decide, std::uint64_t initial_committed_seq,
+                         const std::optional<CommitProof>& initial_commit_proof)
     : committee_(std::move(committee)),
       self_index_(self_index),
       signer_(signer),
@@ -45,6 +46,10 @@ PbftReplica::PbftReplica(tier::codec::CommitteeVersion committee,
   committee_hash_ = tier::codec::committee_version_hash(committee_);
   committee_number_ = committee_.number;
   total_weight_ = tier::ledger::committee_total_weight(committee_);
+  if (initial_commit_proof && initial_commit_proof->seq == last_committed_ &&
+      last_committed_ != 0 && verify_commit_proof(*initial_commit_proof)) {
+    last_commit_proof_ = initial_commit_proof;
+  }
 }
 
 std::uint16_t PbftReplica::leader_of(std::uint64_t view) const noexcept {
@@ -243,6 +248,12 @@ void PbftReplica::evaluate_commits(Clock::time_point now) {
 
 void PbftReplica::do_commit(Clock::time_point now) {
   std::vector<tier::codec::Vote> votes;
+  CommitProof proof;
+  proof.view = view_;
+  proof.seq = active_seq();
+  proof.req_digest = active_req_digest_;
+  proof.result_digest = active_result_digest_;
+  std::uint64_t proof_weight = 0;
   for (const auto& [key, c] : commits_) {
     if (key.first != view_) {
       continue;
@@ -259,6 +270,10 @@ void PbftReplica::do_commit(Clock::time_point now) {
     v.member_key = committee_.members[s].node_key;
     v.signature = c.result_vote_sig;
     votes.push_back(v);
+    if (!is_quorum_weight(proof_weight)) {  // a quorum is proof enough
+      proof.commits.push_back(CommitProofEntry{s, c.sig, c.result_vote_sig});
+      proof_weight += weight_of(s);
+    }
   }
 
   Decision d;
@@ -270,25 +285,88 @@ void PbftReplica::do_commit(Clock::time_point now) {
                                               active_result_digest_)) {
     d.certificate = *cert;
   }
-
+  d.commit_proof = std::move(proof);
   const tier::crypto::Digest256 committed_digest = active_req_digest_;
-  const std::uint64_t committed_seq = d.seq;
-  decide_(d);
-
-  last_committed_ = committed_seq;
-  reset_slot();
-  drop_committed_from_queue(committed_digest);
-  prune_queue_front();
-  backoff_shift_ = 0;
-  timer_armed_ = false;  // progress: a fresh deadline for what is still pending
+  settle(d, committed_digest);
   if (is_leader()) {
     try_propose(now);
   }
   update_timer(now);
 }
 
+void PbftReplica::settle(const Decision& d, const tier::crypto::Digest256& req_digest) {
+  decide_(d);
+  last_committed_ = d.seq;
+  last_commit_proof_ = d.commit_proof;
+  reset_slot();
+  drop_committed_from_queue(req_digest);
+  prune_queue_front();
+  backoff_shift_ = 0;
+  timer_armed_ = false;  // progress: a fresh deadline for what is still pending
+}
+
+bool PbftReplica::commit_from_proof(const CommitProof& p) {
+  if (p.seq != active_seq()) {
+    return false;
+  }
+  const std::vector<Byte>* bytes = request_bytes(p.req_digest);
+  if (bytes == nullptr) {
+    return false;  // catch-up (sync) brings the slot instead
+  }
+  const std::vector<Byte> req = *bytes;  // settle clears the source
+  const std::optional<tier::crypto::Digest256> res = execute_(req);
+  if (!res || *res != p.result_digest) {
+    return false;
+  }
+  std::vector<tier::codec::Vote> votes;
+  votes.reserve(p.commits.size());
+  for (const auto& c : p.commits) {
+    tier::codec::Vote v;
+    v.member_key = committee_.members[c.index].node_key;
+    v.signature = c.vote_sig;
+    votes.push_back(v);
+  }
+  Decision d;
+  d.seq = p.seq;
+  d.request = req;
+  d.result_digest = p.result_digest;
+  if (const std::optional<tier::codec::Certificate> cert =
+          tier::ledger::assemble_certificate(votes, committee_, p.result_digest)) {
+    d.certificate = *cert;
+  }
+  d.commit_proof = p;
+  settle(d, p.req_digest);
+  return true;
+}
+
+bool PbftReplica::verify_commit_proof(const CommitProof& p) const {
+  const std::vector<Byte> input = pbft_signing_input(
+      committee_hash_, p.view, p.seq, MsgType::kCommit, p.req_digest, p.result_digest);
+  std::set<std::uint16_t> seen;
+  std::uint64_t weight = 0;
+  for (const auto& c : p.commits) {
+    if (!valid_member(c.index) || seen.count(c.index) != 0) {
+      return false;
+    }
+    seen.insert(c.index);
+    if (!tier::crypto::ed25519_verify_strict(committee_.members[c.index].node_key,
+                                             input, c.commit_sig)) {
+      return false;
+    }
+    tier::codec::Vote v;
+    v.member_key = committee_.members[c.index].node_key;
+    v.signature = c.vote_sig;
+    if (!tier::ledger::verify_vote(v, committee_, p.result_digest)) {
+      return false;
+    }
+    weight += weight_of(c.index);
+  }
+  return is_quorum_weight(weight);
+}
+
 void PbftReplica::note_external_commit(Clock::time_point now, std::uint64_t seq,
-                                       const tier::crypto::Digest256& req_digest) {
+                                       const tier::crypto::Digest256& req_digest,
+                                       const CommitProof* proof) {
   // Strictly in order: catch-up folds the tail one seq at a time, exactly as
   // the normal path advances. A seq that is not the next one is stale or a gap
   // and is ignored (the caller never applied it).
@@ -296,14 +374,20 @@ void PbftReplica::note_external_commit(Clock::time_point now, std::uint64_t seq,
     return;
   }
   last_committed_ = seq;
+  if (proof != nullptr && proof->seq == seq && proof->req_digest == req_digest &&
+      verify_commit_proof(*proof)) {
+    last_commit_proof_ = *proof;
+  } else {
+    last_commit_proof_.reset();  // sits out view changes until it can prove a commit
+  }
   reset_slot();
   drop_committed_from_queue(req_digest);
   prune_queue_front();
   backoff_shift_ = 0;
   timer_armed_ = false;  // progress: a fresh deadline for what is still pending
-  // Any view-change we were driving for the old slot is moot now.
-  awaiting_new_view_ = false;
-  view_change_rcv_.clear();
+  // A view installed while we were behind is ours once we reach its slot;
+  // short of that we keep waiting (the timer moves us to the next view).
+  adopt_installed(now);
   if (is_leader()) {
     try_propose(now);
   }
@@ -363,6 +447,9 @@ void PbftReplica::trigger_view_change(Clock::time_point now,
   vc.new_view = target;
   vc.sender_index = self_index_;
   vc.last_committed_seq = last_committed_;
+  if (last_committed_ != 0 && last_commit_proof_) {
+    vc.committed = *last_commit_proof_;
+  }
   if (prepared_proof_ && prepared_proof_->seq == active_seq()) {
     vc.has_prepared = true;
     vc.prepared = *prepared_proof_;
@@ -384,9 +471,16 @@ void PbftReplica::trigger_view_change(Clock::time_point now,
   active_req_digest_ = tier::crypto::Digest256{};
   active_result_digest_ = tier::crypto::Digest256{};
 
-  broadcast(encode_view_change(vc));
-  view_change_rcv_[target][self_index_] = vc;
-  if (vc.has_prepared && leader_of(target) != self_index_) {
+  // A replica that cannot prove its committed seq (caught up without the
+  // proof, or restarted from a log that kept none) moves to the view but casts
+  // no vote: an unproven claim must not decide the carried slot, and a vote
+  // without it would hide what this replica prepared.
+  const bool vote = can_prove_committed();
+  if (vote) {
+    broadcast(encode_view_change(vc));
+    view_change_rcv_[target][self_index_] = vc;
+  }
+  if (vote && vc.has_prepared && leader_of(target) != self_index_) {
     // The next leader must propose the prepared value: it gets the bytes.
     CarriedRequest cr;
     cr.committee_number = committee_number_;
@@ -427,26 +521,14 @@ bool PbftReplica::verify_prepared_proof(const PreparedProof& p) const {
 PbftReplica::Carry PbftReplica::compute_carry(
     const std::vector<ViewChange>& vcs) const {
   Carry carry;
-  // The base is the highest committed seq that more than a third of the weight
-  // vouches for (so at least one honest replica reached it): one replica's
-  // claim alone, e.g. 2^64-1, would move the carried slot past every honest
-  // replica (or wrap it to 0) and stall the view. Same set -> same base on
-  // every replica.
-  std::vector<std::pair<std::uint64_t, std::uint16_t>> claims;
-  claims.reserve(vcs.size());
-  for (const auto& vc : vcs) {
-    claims.emplace_back(vc.last_committed_seq, vc.sender_index);
-  }
-  std::sort(claims.begin(), claims.end(),
-            [](const auto& a, const auto& b) { return a.first > b.first; });
+  // The base is the highest committed seq claimed. Every claim rests on a
+  // commit proof (checked on receipt; in a NewView the highest one's travels
+  // beside the set), so it cannot run ahead of what really committed, and an
+  // honest replica that prepared the next slot reports a committed seq no
+  // lower than the slot before it. Same set -> same base on every replica.
   std::uint64_t base = 0;
-  std::uint64_t weight = 0;
-  for (const auto& [seq, sender] : claims) {
-    weight += weight_of(sender);
-    if (exceeds_one_third(weight)) {
-      base = seq;
-      break;
-    }
+  for (const auto& vc : vcs) {
+    base = std::max(base, vc.last_committed_seq);
   }
   if (base == std::numeric_limits<std::uint64_t>::max()) {
     return carry;  // carried_seq 0 matches no replica: the view is not adopted
@@ -500,8 +582,18 @@ void PbftReplica::maybe_build_new_view(Clock::time_point now,
   nv.committee_hash = committee_hash_;
   nv.new_view = new_view;
   nv.sender_index = self_index_;
+  // The proof of the highest committed seq claimed (the base): every received
+  // view-change passed verify_commit_proof.
+  for (const auto& vc : set) {
+    if (vc.last_committed_seq != 0 &&
+        (!nv.has_base || vc.last_committed_seq > nv.base.seq)) {
+      nv.has_base = true;
+      nv.base = vc.committed;
+    }
+  }
   for (auto& vc : set) {
-    vc.prepared.prepares.clear();  // the claim only: its signature covers that
+    vc.prepared.prepares.clear();  // the claims only: its signature covers them
+    vc.committed.commits.clear();
   }
   nv.view_changes = std::move(set);
   nv.has_carry = carry.chosen.has_value();
@@ -517,7 +609,7 @@ void PbftReplica::process_new_view(Clock::time_point now, const NewView& nv) {
     return;
   }
   view_ = nv.new_view;
-  awaiting_new_view_ = false;
+  awaiting_new_view_ = true;  // until adopted at the carried slot
   backoff_shift_ = 0;
 
   phase_ = Phase::kIdle;
@@ -527,24 +619,40 @@ void PbftReplica::process_new_view(Clock::time_point now, const NewView& nv) {
   active_result_digest_ = tier::crypto::Digest256{};
 
   required_.reset();
+  // One slot behind the base (we prepared it but missed the Commits): decide
+  // it from the proof, then the carried slot is ours too.
+  if (nv.has_base && nv.base.seq == active_seq()) {
+    (void)commit_from_proof(nv.base);
+  }
   const Carry carry = compute_carry(nv.view_changes);
-  if (carry.carried_seq != active_seq()) {
-    // Behind (or ahead of) the carried slot; cannot adopt. Catch-up (reading the
-    // snapshot + log tail) is a separate mechanism (design section 6), deferred.
-    update_timer(now);
+  Installed inst;
+  inst.view = view_;
+  inst.carried_seq = carry.carried_seq;
+  if (carry.chosen) {
+    inst.required = Required{view_, carry.carried_seq, carry.chosen->req_digest,
+                             carry.chosen->result_digest};
+  }
+  installed_ = inst;
+  adopt_installed(now);
+  update_timer(now);
+}
+
+void PbftReplica::adopt_installed(Clock::time_point now) {
+  if (!awaiting_new_view_ || !installed_ || installed_->view != view_ ||
+      installed_->carried_seq != active_seq()) {
+    // Behind (or ahead of) the carried slot: stay out of the view. Catch-up
+    // (reading the log tail) brings a replica that is behind to it.
     return;
   }
-
-  if (carry.chosen) {
-    required_ = Required{view_, carry.carried_seq, carry.chosen->req_digest,
-                         carry.chosen->result_digest};
+  awaiting_new_view_ = false;
+  required_ = installed_->required;
+  if (required_) {
     if (is_leader()) {
       propose_carried(now);
     }
   } else if (is_leader()) {
     try_propose(now);
   }
-  update_timer(now);
 }
 
 const std::vector<Byte>* PbftReplica::request_bytes(
@@ -694,6 +802,10 @@ void PbftReplica::on_view_change(Clock::time_point now, const ViewChange& m) {
   if (m.has_prepared && !verify_prepared_proof(m.prepared)) {
     return;
   }
+  if (m.last_committed_seq != 0 &&
+      (m.committed.seq != m.last_committed_seq || !verify_commit_proof(m.committed))) {
+    return;  // a committed seq nobody can prove
+  }
   view_change_rcv_[m.new_view][m.sender_index] = m;
 
   // Liveness amplification: once more than 1/3 of weight has voted to move to a
@@ -719,8 +831,12 @@ void PbftReplica::on_new_view(Clock::time_point now, const NewView& m) {
       m.committee_hash != committee_hash_) {
     return;
   }
+  // A view is entered once: a NewView for the view we are already in counts
+  // only while we still wait for it. A replayed one would reset the slot and
+  // let the leader collect a second Prepare in the same view.
   if (!valid_member(m.sender_index) ||
-      m.sender_index != leader_of(m.new_view) || m.new_view < view_) {
+      m.sender_index != leader_of(m.new_view) || m.new_view < view_ ||
+      (m.new_view == view_ && !awaiting_new_view_)) {
     return;
   }
   if (!tier::crypto::ed25519_verify_strict(
@@ -734,7 +850,8 @@ void PbftReplica::on_new_view(Clock::time_point now, const NewView& m) {
   for (const auto& vc : m.view_changes) {
     if (vc.committee_number != committee_number_ || vc.committee_hash != committee_hash_ ||
         vc.new_view != m.new_view || !valid_member(vc.sender_index) ||
-        seen.count(vc.sender_index) != 0 || !vc.prepared.prepares.empty()) {
+        seen.count(vc.sender_index) != 0 || !vc.prepared.prepares.empty() ||
+        !vc.committed.commits.empty()) {
       return;
     }
     seen.insert(vc.sender_index);
@@ -747,6 +864,28 @@ void PbftReplica::on_new_view(Clock::time_point now, const NewView& m) {
   }
   if (!is_quorum_weight(weight)) {
     return;
+  }
+  // The base proof must prove the highest committed seq claimed, as one of
+  // the claims at that seq names it: that seq decides the carried slot. Lower
+  // claims do not move it, so they need no proof.
+  std::uint64_t top = 0;
+  for (const auto& vc : m.view_changes) {
+    top = std::max(top, vc.last_committed_seq);
+  }
+  if (top == 0) {
+    if (m.has_base) {
+      return;
+    }
+  } else {
+    const bool named = std::any_of(
+        m.view_changes.begin(), m.view_changes.end(), [&](const ViewChange& vc) {
+          return vc.last_committed_seq == top && vc.committed.view == m.base.view &&
+                 vc.committed.req_digest == m.base.req_digest &&
+                 vc.committed.result_digest == m.base.result_digest;
+        });
+    if (!m.has_base || m.base.seq != top || !named || !verify_commit_proof(m.base)) {
+      return;
+    }
   }
   // The carry proof must prove exactly the highest claim: that claim decides
   // the carried value, and a claim without a valid proof could be anything. A

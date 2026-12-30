@@ -268,6 +268,15 @@ inline constexpr std::uint8_t kKindSeize = 5;  // [asset:32][seizure transfer, s
 
 // Payments in one chunk parcel (well under one sealed message).
 inline constexpr std::size_t kChunkPayments = 400;
+// The most payments one proposal may list: as many as the smallest chunks
+// (400 payments of 74 bytes each, plus 135 bytes of header and signature) fit
+// in one member's share on a keeper (32 MiB, keeper Store::kMaxSignerBytes,
+// checked there). A longer list could not reach the other members through the
+// keepers anyway. 1128 chunks, 451200 payments.
+inline constexpr std::uint64_t kSignerShareBytes = std::uint64_t{32} << 20;
+inline constexpr std::uint64_t kMinChunkBytes = 135 + kChunkPayments * 74;
+inline constexpr std::uint64_t kMaxPayments =
+    kSignerShareBytes / kMinChunkBytes * kChunkPayments;
 inline constexpr std::size_t kMaxMemo = 1024;
 // An asset / seize payload, so the proposal fits one sealed message.
 inline constexpr std::size_t kMaxPayload = 48000;

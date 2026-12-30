@@ -667,6 +667,35 @@ void run_limits(const std::string& sock, const std::string& mbox) {
   for (int i = 0; i < 5; ++i) gw.poll();
 }
 
+// One local user keeps at most a tenth of max_clients records: with 20, the
+// third Register from this process's uid is refused, though the node has room.
+void run_user_quota(const std::string& sock, const std::string& mbox) {
+  tier::node::GatewayServer gw(sock, mbox);
+  tier::node::MailboxLimits lim;
+  lim.max_clients = 20;
+  gw.set_mailbox_limits(lim);
+  check(lim.max_clients_per_user() == 2, "user quota: a tenth of max_clients");
+  std::vector<int> fds;
+  for (std::size_t i = 0; i < 3; ++i) {
+    const auto id = tier::crypto::NodeIdentity::generate();
+    const int fd = dial(sock);
+    check(fd >= 0 && handshake(gw, fd, id), "user quota: client authenticated");
+    Register r;
+    r.record = {0x01};
+    send_msg(fd, r);
+    for (int k = 0; k < 5; ++k) gw.poll();
+    fds.push_back(fd);
+  }
+  check(gw.local_clients().size() == 2, "user quota: two records for one local user");
+  const auto refused = recv_msg(gw, fds.back());
+  check(refused && std::holds_alternative<Error>(*refused),
+        "user quota: the third Register of the same local user is refused");
+  for (const int fd : fds) {
+    ::close(fd);
+  }
+  for (int i = 0; i < 5; ++i) gw.poll();
+}
+
 // A queue for a client that never registered lives only while it is attached:
 // its last connection takes it, and a restart drops any left. A registered
 // client's queue stays. (Otherwise fresh keys, each attached once, would each
@@ -762,6 +791,8 @@ int main() {
   run_backlog(sock, mbox);
   cleanup(sock, mbox);
   run_limits(sock, mbox);
+  cleanup(sock, mbox);
+  run_user_quota(sock, mbox);
   cleanup(sock, mbox);
   run_unregistered_queue(sock, mbox);
   cleanup(sock, mbox);

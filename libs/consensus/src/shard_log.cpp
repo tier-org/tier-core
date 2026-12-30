@@ -368,15 +368,43 @@ bool ShardLog::init_state(const tier::state::WriteSet& writes,
 }
 
 bool ShardLog::commit(const Entry& entry, const tier::state::WriteSet& writes,
-                      const Digest256& head) {
+                      const Digest256& head, ByteSpan commit_proof) {
   // Strictly sequential and gapless: the log is a total order with no holes.
   if (entry.seq != last_seq() + 1 || entry.request.size() > kMaxRequestBytes) {
     return false;
   }
   return in_transaction(db_, [&] {
     return insert_entry(db_, entry) && apply_writes(db_, writes) &&
-           set_meta(db_, "head", to_hex(ByteSpan(head.data(), head.size())));
+           set_meta(db_, "head", to_hex(ByteSpan(head.data(), head.size()))) &&
+           set_meta(db_, "commit_proof", to_hex(commit_proof));
   });
+}
+
+std::vector<Byte> ShardLog::commit_proof() const {
+  std::vector<Byte> out;
+  const auto h = get_meta(db_, "commit_proof");
+  if (!h || h->size() % 2 != 0) {
+    return out;
+  }
+  const auto nib = [](char c) -> int {
+    if (c >= '0' && c <= '9') {
+      return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+      return c - 'a' + 10;
+    }
+    return -1;
+  };
+  out.reserve(h->size() / 2);
+  for (std::size_t i = 0; i + 1 < h->size(); i += 2) {
+    const int hi = nib((*h)[i]);
+    const int lo = nib((*h)[i + 1]);
+    if (hi < 0 || lo < 0) {
+      return {};
+    }
+    out.push_back(static_cast<Byte>((hi << 4) | lo));
+  }
+  return out;
 }
 
 std::vector<ShardLog::Entry> ShardLog::entries_after(std::uint64_t after,

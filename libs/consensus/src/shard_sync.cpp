@@ -17,10 +17,6 @@ using tier::codec::ByteSpan;
 using tier::codec::Decoder;
 using tier::codec::Encoder;
 
-// A certificate encodes to a bounded size (format + fixed fields + at most 64
-// signatures); cap the field generously so a hostile length cannot allocate.
-constexpr std::size_t kMaxCertificateBytes = 1 + 8 + 32 + 32 + 8 + 1 + 64 * 64;
-
 }  // namespace
 
 std::vector<Byte> encode_sync_request(const SyncRequest& r) {
@@ -69,6 +65,11 @@ std::vector<Byte> encode_sync_response(const SyncResponse& r) {
     const std::vector<Byte> cert = tier::codec::encode_certificate(entry.certificate);
     e.bytes_u32(ByteSpan(cert.data(), cert.size()));
   }
+  e.boolean(r.head_proof.has_value());
+  if (r.head_proof) {
+    const std::vector<Byte> proof = encode_commit_proof(*r.head_proof);
+    e.bytes_u32(ByteSpan(proof.data(), proof.size()));
+  }
   return e.take();
 }
 
@@ -108,6 +109,14 @@ std::optional<SyncResponse> decode_sync_response(ByteSpan input) {
       entry.certificate = std::move(*decoded);
       r.entries.push_back(std::move(entry));
     }
+    if (d.boolean()) {
+      const std::vector<Byte> raw = d.bytes_u32(kMaxCommitProofBytes);
+      auto proof = decode_commit_proof(ByteSpan(raw.data(), raw.size()));
+      if (!proof || r.entries.empty() || proof->seq != r.entries.back().seq) {
+        return std::nullopt;
+      }
+      r.head_proof = std::move(*proof);
+    }
     d.expect_end();
     return r;
   } catch (const tier::codec::CodecError&) {
@@ -116,8 +125,9 @@ std::optional<SyncResponse> decode_sync_response(ByteSpan input) {
 }
 
 void trim_sync_response(SyncResponse& r, std::size_t budget) {
-  // Header: format, type, committee_number, committee_hash, count.
-  std::size_t total = 1 + 1 + 8 + tier::crypto::kDigest256Size + 2;
+  // Header: format, type, committee_number, committee_hash, count; and the
+  // proof flag.
+  std::size_t total = 1 + 1 + 8 + tier::crypto::kDigest256Size + 2 + 1;
   std::size_t keep = 0;
   for (const ShardLog::Entry& entry : r.entries) {
     const std::size_t cert =

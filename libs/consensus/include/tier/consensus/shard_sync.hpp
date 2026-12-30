@@ -5,6 +5,7 @@
 #include <optional>
 #include <vector>
 
+#include "tier/consensus/pbft_messages.hpp"  // CommitProof
 #include "tier/consensus/shard_log.hpp"  // ShardLog::Entry
 #include "tier/crypto/primitives.hpp"
 
@@ -44,6 +45,10 @@ struct SyncResponse {
   std::uint64_t committee_number = 0;
   Digest256 committee_hash{};
   std::vector<ShardLog::Entry> entries;  // ascending seq, contiguous
+  // The commit proof of the last entry, when it is the server's head and the
+  // proof fits the frame: a replica caught up to it can then prove its
+  // committed seq in a view change.
+  std::optional<CommitProof> head_proof;
 };
 
 // [format:1][type:1=kRequest][committee_number:8][committee_hash:32]
@@ -56,8 +61,10 @@ struct SyncResponse {
 // [format:1][type:1=kResponse][committee_number:8][committee_hash:32]
 //   [count:2] then count x Entry, where Entry is
 //   [seq:8][request:bytes_u32][result_digest:32][certificate:bytes_u32]
+//   then [has_proof:1] and, if set, [commit_proof:bytes_u32]
 // Rejects count > kSyncMaxEntries, an over-long request/certificate, a
-// non-contiguous or non-ascending seq run, a malformed certificate, or trailing
+// non-contiguous or non-ascending seq run, a malformed certificate, a proof
+// for another seq than the last entry's (or with no entry), or trailing
 // bytes.
 [[nodiscard]] std::vector<tier::codec::Byte> encode_sync_response(
     const SyncResponse& r);

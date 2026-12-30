@@ -120,6 +120,14 @@ void GatewayListener::send(ConnId id, std::span<const Byte> payload) {
   w.insert(w.end(), payload.begin(), payload.end());
 }
 
+std::optional<std::uint32_t> GatewayListener::uid(ConnId id) const {
+  const auto it = conns_.find(id);
+  if (it == conns_.end()) {
+    return std::nullopt;
+  }
+  return it->second.uid;
+}
+
 std::size_t GatewayListener::queued(ConnId id) const {
   const auto it = conns_.find(id);
   if (it == conns_.end() || it->second.overflow) {
