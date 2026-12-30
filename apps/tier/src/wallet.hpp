@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -64,15 +66,36 @@ struct PlannedSpend {
   std::vector<tier::cli::WalletCoin> coins;
 };
 
+// A committed spend reaches its recipients as one sealed parcel: its commit
+// (the transfer and the committee's certificate) in an app frame, at most
+// tier::msg::kMaxSealedPlaintext bytes. The most encode_transfer bytes a spend
+// may take so its commit fits that, under committee `c`. Spends are planned
+// within it: a larger one could commit and its parcel never be sent.
+[[nodiscard]] std::size_t spend_budget(const tier::codec::CommitteeVersion& c);
+
+// What coin `c` adds to a spend, at most: its input and witness, and for a
+// transaction coin its proof (the parent's body and certificate). More than
+// any budget for a coin whose stored proof does not decode.
+[[nodiscard]] std::size_t coin_bytes(const tier::cli::WalletCoin& c);
+
+// The room for coins in one transfer: at most `inputs` of them, their
+// coin_bytes at most `bytes` in all.
+struct CoinRoom {
+  std::size_t inputs = tier::codec::kMaxTransferInputs;
+  std::size_t bytes = std::numeric_limits<std::size_t>::max();
+};
+
 // Coin selection over `candidates` (free coins of one owner and asset, any
 // order) for `need`: the smallest single coin that covers it; else the fewest
-// largest coins (at most kMaxTransferInputs) that do, without coins the rest
-// already cover. Ordered by (amount, coin_id), so the same coins give the same
-// tx. nullopt with `err` naming why: not enough funds, or more coins needed
-// than one transfer takes (consolidate first).
+// largest coins that do, without coins the rest already cover; all within
+// `room` (a coin that does not fit is passed over). Ordered by (amount,
+// coin_id), so the same coins give the same tx. nullopt with `err` naming why:
+// not enough funds, or more coins needed than one transfer takes (consolidate
+// first).
 std::optional<std::vector<tier::cli::WalletCoin>> select_coins(
     std::vector<tier::cli::WalletCoin> candidates, std::uint64_t need,
-    std::string& err, const tier::codec::AssetId& asset_id = tier::codec::kTierAsset);
+    std::string& err, const tier::codec::AssetId& asset_id = tier::codec::kTierAsset,
+    const CoinRoom& room = {});
 
 // Choose spendable TIER coins covering amount + fee (select_coins) and
 // build the transfer paying `amount` to `to_owner`, change back to us.
@@ -111,9 +134,9 @@ std::optional<PlannedSpend> plan_payment_to(const Wallet& w,
 std::optional<tier::ledger::CommitMessage> verify_parcel(
     const tier::ledger::GenesisFile& genesis, tier::crypto::ByteSpan parcel);
 
-// Merge up to kMaxTransferInputs of our smallest spendable TIER coins into
-// one (a payment to ourselves, `fee` off the total). nullopt with `err` if
-// there are fewer than two.
+// Merge up to kMaxTransferInputs of our smallest spendable TIER coins, as many
+// as fit the spend budget, into one (a payment to ourselves, `fee` off the
+// total). nullopt with `err` if there are fewer than two.
 std::optional<PlannedSpend> plan_consolidation(const Wallet& w,
                                                const tier::crypto::NodeIdentity& id,
                                                std::uint64_t fee, std::string& err);
@@ -212,8 +235,8 @@ std::optional<PlannedSpend> plan_multisig_part(
     std::string& err);
 
 // The executor merges up to kMaxTransferInputs of the multisig's smallest
-// coins of one asset into one coin of the multisig (no approvals needed: the
-// value stays with it). nullopt with `err`.
+// coins of one asset, as many as fit the spend budget, into one coin of the
+// multisig (no approvals needed: the value stays with it). nullopt with `err`.
 std::optional<PlannedSpend> plan_multisig_consolidation(
     const Wallet& w, const tier::modules::multisig::ConfigView& cfg,
     const tier::codec::AssetId& asset_id,

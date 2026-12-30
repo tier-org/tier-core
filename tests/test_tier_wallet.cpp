@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "tier/app/frame.hpp"
 #include "tier/codec/coin.hpp"
 #include "tier/codec/committee.hpp"
 #include "tier/codec/transfer.hpp"
@@ -27,6 +28,7 @@
 #include "tier/ledger/asset_name.hpp"
 #include "tier/modules/assets/assets.hpp"
 #include "tier/modules/multisig/multisig.hpp"
+#include "tier/msg/sealed.hpp"
 #include "tier/state/instance.hpp"
 #include "session.hpp"  // to_hex
 #include "wallet.hpp"
@@ -51,9 +53,9 @@ struct Committee {
   tier::codec::CommitteeVersion version;
 };
 
-Committee make_committee(tier::crypto::Byte net) {
+Committee make_committee(tier::crypto::Byte net, int members = 4) {
   Committee c;
-  for (int i = 0; i < 4; ++i) {
+  for (int i = 0; i < members; ++i) {
     c.ids.push_back(NodeIdentity::generate());
   }
   std::sort(c.ids.begin(), c.ids.end(),
@@ -1031,6 +1033,196 @@ void run_assets(const fs::path& dir) {
         "asset proposal: the creator signs the payload");
 }
 
+// Spends from coins with the largest proofs, under the largest committee
+// (64 members, so every certificate is as large as it gets): each spend is
+// planned to fit the parcel that carries its commit to the recipients.
+void run_sizes(const fs::path& dir) {
+  namespace ms = tier::modules::multisig;
+  const auto c = make_committee(0x51, 64);
+  const auto alice = NodeIdentity::generate();
+  const auto bob = NodeIdentity::generate();
+  const auto carol = NodeIdentity::generate();
+  const auto m1 = NodeIdentity::generate();
+  tier::crypto::Digest256 mda{};
+  mda.fill(0x6d);
+  const tier::ledger::Owner self{tier::codec::kOwnerKindModule, mda};
+  // Light coins (genesis coins carry no proof): ten of 10 for carol, ten of
+  // 10 for the multisig.
+  tier::ledger::GenesisFile gen;
+  gen.committee = c.version;
+  const tier::ledger::Owner carol_owner{1, tier::client::owner_id_of(carol.public_key())};
+  for (int i = 0; i < 10; ++i) {
+    gen.outputs.push_back(tier::codec::Output{carol_owner, tier::codec::kTierAsset, 10});
+  }
+  for (int i = 0; i < 10; ++i) {
+    gen.outputs.push_back(tier::codec::Output{self, tier::codec::kTierAsset, 10});
+  }
+  std::string err;
+  auto aw = tier::client::open_wallet((dir / "size-alice.db").string(), kNetwork, gen,
+                                      alice.public_key(), err);
+  auto cw = tier::client::open_wallet((dir / "size-carol.db").string(), kNetwork, gen,
+                                      carol.public_key(), err);
+  auto mw = tier::client::open_wallet((dir / "size-m1.db").string(), kNetwork, gen,
+                                      m1.public_key(), err);
+  auto mw2 = tier::client::open_wallet((dir / "size-m1b.db").string(), kNetwork, gen,
+                                       m1.public_key(), err);
+  check(aw && cw && mw && mw2, "size wallets open");
+  if (!aw || !cw || !mw || !mw2) {
+    return;
+  }
+  // A committed transfer as large as a body gets (16 transaction inputs, 16
+  // outputs), every output paying `to` `amount`: each coin it makes carries a
+  // proof of the largest size.
+  const auto heavy_parcel = [&](const tier::ledger::Owner& to, tier::crypto::Byte tag,
+                                std::uint64_t amount) {
+    tier::ledger::Transfer t;
+    t.body.network_id = c.version.network_id;
+    t.body.committee_hash = tier::codec::committee_version_hash(c.version);
+    tier::codec::TransferBody small;
+    small.network_id = c.version.network_id;
+    small.inputs.push_back(tier::codec::InputRef{});
+    small.outputs.push_back(tier::codec::Output{to, tier::codec::kTierAsset, 1});
+    for (std::uint8_t i = 0; i < tier::codec::kMaxTransferInputs; ++i) {
+      tier::codec::InputRef in;
+      in.source = tier::codec::InputSource::transaction;
+      in.coin_id[0] = tag;
+      in.coin_id[1] = i;
+      in.parent_tx_hash[0] = tag;
+      in.output_index = i;
+      t.body.inputs.push_back(in);
+      t.input_proofs.push_back(tier::ledger::InputProof{small, {}});
+    }
+    for (std::size_t i = 0; i < tier::codec::kMaxTransferOutputs; ++i) {
+      t.body.outputs.push_back(tier::codec::Output{to, tier::codec::kTierAsset, amount});
+    }
+    t.witnesses.assign(t.body.inputs.size(), tier::ledger::Signature{});
+    return certify(c, t);
+  };
+  // Does the commit of `t` fit the sealed parcel to its recipients?
+  const auto parcel_fits = [&](const tier::ledger::Transfer& t) {
+    tier::app::AppFrame frame;
+    frame.type = tier::app::AppType::payment;
+    frame.payload = certify(c, t);
+    const std::size_t size = tier::app::encode_app_frame(frame).size();
+    std::printf("  parcel %zu bytes of %zu\n", size, tier::msg::kMaxSealedPlaintext);
+    return size <= tier::msg::kMaxSealedPlaintext;
+  };
+
+  // A key's coins: two heavy parcels, 32 coins of 10.
+  const tier::ledger::Owner alice_owner{1, tier::client::owner_id_of(alice.public_key())};
+  for (const tier::crypto::Byte tag : {tier::crypto::Byte{1}, tier::crypto::Byte{2}}) {
+    (void)tier::client::ingest_parcel(*aw, heavy_parcel(alice_owner, tag, 10));
+  }
+  check(balance(*aw) == 320, "alice holds 32 heavy coins");
+  const auto bob_id = tier::client::owner_id_of(bob.public_key());
+  const auto six = tier::client::plan_payment(*aw, alice, bob_id, 60, 0, err);
+  check(six && six->coins.size() == 6 && parcel_fits(six->transfer),
+        "six heavy coins: planned, and the parcel fits");
+  check(!tier::client::plan_payment(*aw, alice, bob_id, 150, 0, err) &&
+            err.find("consolidate") != std::string::npos,
+        "fifteen heavy coins do not fit one transfer: consolidate first");
+  // Merging, as often as it takes, makes the 150 payable.
+  std::size_t merges = 0;
+  bool merges_fit = true;
+  while (!tier::client::plan_payment(*aw, alice, bob_id, 150, 0, err) && merges < 20) {
+    const auto merge = tier::client::plan_consolidation(*aw, alice, 0, err);
+    if (!merge) {
+      std::fprintf(stderr, "  merge %zu: %s\n", merges + 1, err.c_str());
+      break;
+    }
+    ++merges;
+    std::printf("  merge %zu: %zu coins\n", merges, merge->coins.size());
+    merges_fit = merges_fit && merge->coins.size() > 2 && parcel_fits(merge->transfer);
+    (void)tier::client::ingest_parcel(*aw, certify(c, merge->transfer));
+  }
+  const auto paid = tier::client::plan_payment(*aw, alice, bob_id, 150, 0, err);
+  check(merges > 0 && merges_fit && paid && parcel_fits(paid->transfer),
+        "merges (each more than two coins, each fitting) make 150 payable");
+  // Carol holds sixteen heavy coins of 20 and ten light ones of 10: 200 takes
+  // the heavy coins that fit and light ones for the rest.
+  (void)tier::client::ingest_parcel(*cw, heavy_parcel(carol_owner, 5, 20));
+  const auto mixed = tier::client::plan_payment(*cw, carol, bob_id, 200, 0, err);
+  if (!mixed) {
+    std::fprintf(stderr, "  %s\n", err.c_str());
+  }
+  check(mixed && parcel_fits(mixed->transfer) &&
+            std::any_of(mixed->coins.begin(), mixed->coins.end(),
+                        [](const tier::cli::WalletCoin& k) { return k.source == 0; }),
+        "heavy and light coins: the heavy ones that fit, light ones for the rest");
+
+  // A multisig at the limits: kMaxMembers signers, all of them the threshold,
+  // so a payout part carries kMaxMembers approvals.
+  ms::ConfigView cfg;
+  cfg.mda = mda;
+  cfg.signers.threshold = static_cast<std::uint16_t>(ms::kMaxMembers);
+  cfg.signers.members.push_back(m1.public_key());
+  for (std::size_t i = 1; i < ms::kMaxMembers; ++i) {
+    tier::crypto::Ed25519PublicKey k{};
+    k[0] = static_cast<tier::crypto::Byte>(i & 0xFF);
+    k[1] = static_cast<tier::crypto::Byte>(1 + (i >> 8));
+    cfg.signers.members.push_back(k);
+  }
+  cfg.executor = 0;
+  std::vector<ms::Approval> approvals(ms::kMaxMembers);
+  for (std::size_t i = 0; i < approvals.size(); ++i) {
+    approvals[i].member = static_cast<std::uint16_t>(i);
+  }
+  for (const tier::crypto::Byte tag : {tier::crypto::Byte{3}, tier::crypto::Byte{4}}) {
+    (void)tier::client::ingest_parcel_for(*mw, heavy_parcel(self, tag, 20), self);
+  }
+  const std::string mda_hex = tier::client::to_hex(cfg.mda);
+  check(mw->store.spendable(mda_hex).size() == 32, "the multisig holds 32 heavy coins");
+  const auto payout = [&](tier::client::Wallet& w, std::uint64_t amount) {
+    std::vector<ms::Payment> pays{
+        ms::Payment{tier::codec::Output{tier::ledger::Owner{1, bob_id}, tier::codec::kTierAsset,
+                                        amount},
+                    bob.public_key()}};
+    ms::Proposal p;
+    p.kind = ms::kKindPay;
+    p.mda = cfg.mda;
+    p.slot = amount;
+    p.part_size = tier::client::part_size_for(pays);
+    p.payments = static_cast<std::uint32_t>(pays.size());
+    const auto intent = ms::make_intent(
+        cfg.mda, p.slot, ms::split_parts(tier::client::outputs_of(pays), p.part_size));
+    p.root = intent.root;
+    p.parts = intent.parts;
+    return tier::client::plan_multisig_part(w, cfg, p, pays, 0, approvals, {}, m1, err);
+  };
+  const auto part = payout(*mw, 80);
+  check(part && part->coins.size() == 4 && parcel_fits(part->transfer),
+        "a part with all approvals and four heavy coins: planned, and the parcel fits");
+  check(!payout(*mw, 300) && err.find("multisig consolidate") != std::string::npos,
+        "a part needing fifteen heavy coins does not fit: consolidate the multisig first");
+  const auto merged =
+      tier::client::plan_multisig_consolidation(*mw, cfg, tier::codec::kTierAsset, m1, err);
+  check(merged && merged->coins.size() > 2 && merged->coins.size() < 16 &&
+            parcel_fits(merged->transfer),
+        "the multisig merges as many heavy coins as fit, and the parcel fits");
+
+  // The same multisig in another wallet with its ten light coins too (from
+  // the keepers' genesis records, before the heavy coins: an intake is the
+  // whole set): 170 takes the heavy coins that fit and light ones for the rest.
+  std::vector<std::vector<std::uint8_t>> records;
+  for (std::uint16_t i = 10; i < 20; ++i) {
+    records.push_back(keeper_record(tier::keeper::RecordType::genesis, mda,
+                                    tier::keeper::encode_genesis_data(i)));
+  }
+  (void)tier::client::ingest_multisig_records(*mw2, mda, records);
+  for (const tier::crypto::Byte tag : {tier::crypto::Byte{3}, tier::crypto::Byte{4}}) {
+    (void)tier::client::ingest_parcel_for(*mw2, heavy_parcel(self, tag, 20), self);
+  }
+  check(mw2->store.spendable(mda_hex).size() == 42, "the multisig holds 32 heavy and 10 light");
+  const auto mixed_part = payout(*mw2, 170);
+  if (!mixed_part) {
+    std::fprintf(stderr, "  %s\n", err.c_str());
+  }
+  check(mixed_part && parcel_fits(mixed_part->transfer) &&
+            std::any_of(mixed_part->coins.begin(), mixed_part->coins.end(),
+                        [](const tier::cli::WalletCoin& k) { return k.source == 0; }),
+        "a part from heavy and light coins: the heavy ones that fit, light ones for the rest");
+}
+
 int main() {
   (void)std::setvbuf(stdout, nullptr, _IOLBF, 0);
   const auto dir = fs::temp_directory_path() / "tier_wallet_test";
@@ -1039,7 +1231,7 @@ int main() {
   const std::vector<std::pair<const char*, void (*)(const fs::path&)>> parts = {
       {"payments", run},         {"multisig", run_multisig},
       {"pending", run_pending},  {"multi-input", run_multi_input},
-      {"assets", run_assets}};
+      {"assets", run_assets},    {"sizes", run_sizes}};
   for (std::size_t i = 0; i < parts.size(); ++i) {
     const int before = g_failures;
     parts[i].second(dir);

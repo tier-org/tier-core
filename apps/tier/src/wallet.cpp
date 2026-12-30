@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "session.hpp"
+#include "tier/app/frame.hpp"
 #include "tier/codec/coin.hpp"
 #include "tier/codec/certificate.hpp"
 #include "tier/codec/committee.hpp"
@@ -29,6 +30,7 @@
 #include "tier/ledger/asset_name.hpp"
 #include "tier/modules/assets/assets.hpp"
 #include "tier/modules/multisig/multisig.hpp"
+#include "tier/msg/sealed.hpp"
 
 namespace tier::client {
 namespace {
@@ -93,6 +95,50 @@ std::optional<tier::ledger::SpendCoin> spend_coin_of(const tier::cli::WalletCoin
   return s;
 }
 
+// ---- Wire size of a spend (see spend_budget) ------------------------------
+
+// What a commit adds to its transfer in a parcel: the app frame's header
+// (version, type, flags, message id) and the commit's tag and u32 length.
+constexpr std::size_t kParcelFraming = 1 + 2 + 1 + tier::app::kMsgIdLen + 5;
+// One input beside its proof, at most: the largest input reference (a
+// marker's: coin id, owner key, source, module id, marker) and its witness.
+constexpr std::size_t kInputBytes = 32 + 32 + 1 + 32 + 32 + 64;
+// An input proof's framing: the u32 lengths of the parent body and certificate.
+constexpr std::size_t kProofFraming = 4 + 4;
+// A transfer's fixed bytes: the body's u32 length; its format, network,
+// committee, input and output counts, fee and memo; the authorization count.
+constexpr std::size_t kTransferFixed = 4 + (1 + 32 + 32 + 1 + 1 + 8 + 32) + 1;
+// One output: owner kind and id, asset, amount.
+constexpr std::size_t kOutputBytes = 1 + 32 + 32 + 8;
+// One module authorization beside its blob: the module id and the u32 length.
+constexpr std::size_t kModuleAuthFraming = 32 + 4;
+
+// What a transfer with `outputs` outputs and an authorization of `auth_bytes`
+// (0: none) takes beside its coins.
+std::size_t bytes_beside_coins(std::size_t outputs, std::size_t auth_bytes) {
+  return kTransferFixed + outputs * kOutputBytes +
+         (auth_bytes > 0 ? kModuleAuthFraming + auth_bytes : 0);
+}
+
+// The room the budget leaves for coins once `fixed` bytes are taken.
+CoinRoom room_for_coins(const Wallet& w, std::size_t fixed, std::size_t inputs) {
+  const std::size_t budget = spend_budget(w.genesis.committee);
+  return CoinRoom{inputs, budget > fixed ? budget - fixed : 0};
+}
+
+// Does `t` fit the spend budget? Else `err` gives its size and `hint`.
+bool fits_budget(const Wallet& w, const tier::ledger::Transfer& t, const std::string& hint,
+                 std::string& err) {
+  const std::size_t size = tier::ledger::encode_transfer(t).size();
+  const std::size_t budget = spend_budget(w.genesis.committee);
+  if (size <= budget) {
+    return true;
+  }
+  err = "the transfer would take " + std::to_string(size) + " bytes, more than the " +
+        std::to_string(budget) + " a committed transfer can carry to its recipients; " + hint;
+  return false;
+}
+
 // Build the spend of `coins` (owned by `owner`; signed by `id`, or keyless
 // for a module) paying `recipient`.
 std::optional<PlannedSpend> build_planned(const Wallet& w,
@@ -118,6 +164,9 @@ std::optional<PlannedSpend> build_planned(const Wallet& w,
     err = "cannot build the transfer from the chosen coins";
     return std::nullopt;
   }
+  if (!fits_budget(w, *transfer, "merge coins first (`tier wallet consolidate`)", err)) {
+    return std::nullopt;
+  }
   return PlannedSpend{std::move(*transfer), std::move(coins)};
 }
 
@@ -126,6 +175,33 @@ bool coin_less(const tier::cli::WalletCoin& a, const tier::cli::WalletCoin& b) {
 }
 
 }  // namespace
+
+std::size_t spend_budget(const tier::codec::CommitteeVersion& c) {
+  // The certificate at its largest: every member signed.
+  tier::codec::Certificate cert;
+  const std::size_t n = std::min(c.members.size(), tier::codec::kMaxCertificateSigners);
+  cert.signer_bitmap = n >= 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << n) - 1;
+  cert.signatures.resize(n);
+  const std::size_t fixed = kParcelFraming + tier::codec::encode_certificate(cert).size();
+  return tier::msg::kMaxSealedPlaintext - fixed;
+}
+
+std::size_t coin_bytes(const tier::cli::WalletCoin& c) {
+  if (c.source == 0) {
+    return kInputBytes;
+  }
+  const auto parent = decode_commit_any(tier::crypto::ByteSpan(c.proof.data(), c.proof.size()));
+  if (!parent) {
+    return std::numeric_limits<std::size_t>::max();
+  }
+  try {
+    return kInputBytes + kProofFraming +
+           tier::codec::encode_transfer_body(parent->transfer.body).size() +
+           tier::codec::encode_certificate(parent->cert).size();
+  } catch (const tier::codec::CodecError&) {
+    return std::numeric_limits<std::size_t>::max();
+  }
+}
 
 std::string wallet_keystore_dir(const std::string& home) {
   return home + "/wallet/keystore";
@@ -211,45 +287,65 @@ std::optional<PlannedSpend> plan_payment(const Wallet& w,
 
 std::optional<std::vector<tier::cli::WalletCoin>> select_coins(
     std::vector<tier::cli::WalletCoin> candidates, std::uint64_t need,
-    std::string& err, const tier::codec::AssetId& asset_id) {
+    std::string& err, const tier::codec::AssetId& asset_id, const CoinRoom& room) {
   std::sort(candidates.begin(), candidates.end(), coin_less);
-  for (const auto& c : candidates) {
-    if (c.amount >= need) {
-      return std::vector<tier::cli::WalletCoin>{c};  // smallest that covers
+  // Each coin's bytes, when the room bounds them (else none counted).
+  const bool sized = room.bytes != std::numeric_limits<std::size_t>::max();
+  std::vector<std::size_t> cost(candidates.size(), 0);
+  if (sized) {
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+      cost[i] = coin_bytes(candidates[i]);
     }
   }
-  // Largest first until covered.
-  std::vector<tier::cli::WalletCoin> picked;
+  for (std::size_t i = 0; i < candidates.size() && room.inputs > 0; ++i) {
+    if (candidates[i].amount >= need && cost[i] <= room.bytes) {
+      return std::vector<tier::cli::WalletCoin>{candidates[i]};  // smallest that covers
+    }
+  }
+  // Largest first until covered, passing over a coin that does not fit.
+  std::vector<std::size_t> picked;  // indices into candidates
   std::uint64_t sum = 0;
   std::uint64_t total = 0;
+  std::size_t used = 0;
   for (const auto& c : candidates) {
     total = c.amount > UINT64_MAX - total ? UINT64_MAX : total + c.amount;
   }
-  for (auto it = candidates.rbegin();
-       it != candidates.rend() && sum < need &&
-       picked.size() < tier::codec::kMaxTransferInputs;
-       ++it) {
-    picked.push_back(*it);
-    sum = it->amount > UINT64_MAX - sum ? UINT64_MAX : sum + it->amount;
+  for (std::size_t k = candidates.size(); k > 0 && sum < need && picked.size() < room.inputs;
+       --k) {
+    const std::size_t i = k - 1;
+    if (cost[i] > room.bytes - used) {
+      continue;
+    }
+    picked.push_back(i);
+    used += cost[i];
+    const auto amount = candidates[i].amount;
+    sum = amount > UINT64_MAX - sum ? UINT64_MAX : sum + amount;
   }
   if (sum < need) {
     if (total < need) {
       err = "not enough funds: " + std::to_string(total) + " spendable (" +
             tier::ledger::asset_name(asset_id) + "), " + std::to_string(need) + " needed";
     } else {
-      err = "paying " + std::to_string(need) + " takes more than " +
-            std::to_string(tier::codec::kMaxTransferInputs) +
-            " coins; merge small coins first (`tier wallet consolidate`)";
+      err = "paying " + std::to_string(need) + " takes more coins than one transfer carries (" +
+            std::to_string(room.inputs) + " at most" +
+            (sized ? ", their proofs in " + std::to_string(room.bytes) + " bytes" : "") +
+            "); merge small coins first (`tier wallet consolidate`)";
     }
     return std::nullopt;
   }
   // Drop the smallest picked coins the others already cover.
-  std::sort(picked.begin(), picked.end(), coin_less);
-  while (picked.size() > 1 && sum - picked.front().amount >= need) {
-    sum -= picked.front().amount;
-    picked.erase(picked.begin());
+  std::sort(picked.begin(), picked.end());  // ascending (amount, coin_id)
+  std::size_t drop = 0;
+  while (picked.size() - drop > 1 && sum - candidates[picked[drop]].amount >= need) {
+    sum -= candidates[picked[drop]].amount;
+    ++drop;
   }
-  return picked;
+  std::vector<tier::cli::WalletCoin> out;
+  out.reserve(picked.size() - drop);
+  for (std::size_t j = drop; j < picked.size(); ++j) {
+    out.push_back(std::move(candidates[picked[j]]));
+  }
+  return out;
 }
 
 std::optional<PlannedSpend> plan_payment_to(const Wallet& w,
@@ -281,7 +377,10 @@ std::optional<PlannedSpend> plan_payment_to(const Wallet& w,
       free.push_back(std::move(c));
     }
   }
-  auto coins = select_coins(std::move(free), amount + fee, err, asset_id);
+  // Room beside the payment and the change.
+  auto coins = select_coins(std::move(free), amount + fee, err, asset_id,
+                            room_for_coins(w, bytes_beside_coins(2, 0),
+                                           tier::codec::kMaxTransferInputs));
   if (!coins) {
     return std::nullopt;
   }
@@ -296,9 +395,18 @@ std::optional<PlannedSpend> plan_consolidation(const Wallet& w,
     err = "identity does not own this wallet view";
     return std::nullopt;
   }
+  // Smallest first, passing over a coin whose proof does not fit the room.
+  const CoinRoom room =
+      room_for_coins(w, bytes_beside_coins(1, 0), tier::codec::kMaxTransferInputs);
   std::vector<tier::cli::WalletCoin> coins;
+  std::size_t used = 0;
   for (auto& c : w.store.spendable(w.owner_hex)) {  // smallest first
-    if (c.asset_id == tier::codec::kTierAsset && coins.size() < tier::codec::kMaxTransferInputs) {
+    if (c.asset_id != tier::codec::kTierAsset || coins.size() >= room.inputs) {
+      continue;
+    }
+    const std::size_t cost = coin_bytes(c);
+    if (cost <= room.bytes - used) {
+      used += cost;
       coins.push_back(std::move(c));
     }
   }
@@ -835,6 +943,34 @@ std::optional<PlannedSpend> plan_multisig_part(const Wallet& w, const ms::Config
     }
   }
 
+  // The authorization but for the executor's signature (fixed size, made once
+  // the body is known): what it takes counts against the room for coins.
+  std::vector<tier::crypto::Digest256> leaves;
+  leaves.reserve(parts.size());
+  for (std::uint32_t i = 0; i < parts.size(); ++i) {
+    leaves.push_back(ms::part_leaf(i, p.parts, parts[i]));
+  }
+  ms::SpendAuth a;
+  a.kind = index == 0 ? ms::kAuthAnchor : ms::kAuthPart;
+  a.epoch = cfg.epoch;
+  a.slot = p.slot;
+  a.root = p.root;
+  a.parts = p.parts;
+  a.part = index;
+  a.paid = static_cast<std::uint8_t>(mine.size());
+  a.path = ms::merkle_path(leaves, index);
+  if (index > 0) {
+    a.anchor_body = anchor_body;
+  }
+  a.approvals = approvals;
+  std::size_t auth_bytes = 0;
+  try {
+    auth_bytes = ms::encode_spend_auth(a).size();
+  } catch (const tier::codec::CodecError&) {
+    err = "cannot build the part's authorization";
+    return std::nullopt;
+  }
+
   // The coins: per asset, what the part pays; a cancel (no payments) carries
   // one coin through unchanged (a transfer has at least one output).
   auto pool = w.store.spendable(mda_hex);
@@ -856,6 +992,16 @@ std::optional<PlannedSpend> plan_multisig_part(const Wallet& w, const ms::Config
     std::sort(pool.begin(), pool.end(), coin_less);
     chosen.push_back(pool.front());
   }
+  // Room beside the marker, the payments, a change output per asset and the
+  // authorization; each asset's coins take what the ones before left.
+  CoinRoom room = room_for_coins(
+      w, kInputBytes + bytes_beside_coins(mine.size() + need.size(), auth_bytes),
+      tier::codec::kMaxTransferInputs - 1);
+  for (const auto& c : chosen) {
+    const std::size_t cost = coin_bytes(c);
+    room.bytes = cost < room.bytes ? room.bytes - cost : 0;
+    --room.inputs;
+  }
   for (const auto& [asset, amount] : need) {
     std::vector<tier::cli::WalletCoin> cands;
     for (const auto& c : pool) {
@@ -864,10 +1010,18 @@ std::optional<PlannedSpend> plan_multisig_part(const Wallet& w, const ms::Config
       }
     }
     std::string why;
-    auto sel = select_coins(std::move(cands), amount, why, asset);
+    auto sel = select_coins(std::move(cands), amount, why, asset, room);
     if (!sel) {
       err = tier::ledger::asset_name(asset) + ": " + why;
+      const std::string own = "`tier wallet consolidate`";
+      if (const auto at = err.find(own); at != std::string::npos) {
+        err.replace(at, own.size(), "`tier wallet multisig consolidate`");
+      }
       return std::nullopt;
+    }
+    for (const auto& c : *sel) {
+      room.bytes -= coin_bytes(c);  // within the room: select_coins kept it so
+      --room.inputs;
     }
     chosen.insert(chosen.end(), sel->begin(), sel->end());
   }
@@ -901,30 +1055,16 @@ std::optional<PlannedSpend> plan_multisig_part(const Wallet& w, const ms::Config
   }
   t.witnesses.assign(t.body.inputs.size(), tier::ledger::Signature{});
 
-  std::vector<tier::crypto::Digest256> leaves;
-  leaves.reserve(parts.size());
-  for (std::uint32_t i = 0; i < parts.size(); ++i) {
-    leaves.push_back(ms::part_leaf(i, p.parts, parts[i]));
-  }
   try {
     const auto tx = tier::codec::transfer_tx_hash(t.body);
-    ms::SpendAuth a;
-    a.kind = index == 0 ? ms::kAuthAnchor : ms::kAuthPart;
-    a.epoch = cfg.epoch;
     a.executor_sig = sign_digest(executor, w.genesis.committee.network_id, ms::executor_digest(tx));
-    a.slot = p.slot;
-    a.root = p.root;
-    a.parts = p.parts;
-    a.part = index;
-    a.paid = static_cast<std::uint8_t>(mine.size());
-    a.path = ms::merkle_path(leaves, index);
-    if (index > 0) {
-      a.anchor_body = anchor_body;
-    }
-    a.approvals = approvals;
     t.module_auths.push_back(tier::ledger::ModuleAuth{cfg.mda, ms::encode_spend_auth(a)});
   } catch (const tier::codec::CodecError&) {
     err = "cannot build the part's transfer";
+    return std::nullopt;
+  }
+  if (!fits_budget(w, t, "merge the multisig's coins first (`tier wallet multisig consolidate`)",
+                   err)) {
     return std::nullopt;
   }
   return PlannedSpend{std::move(t), std::move(chosen)};
@@ -939,15 +1079,26 @@ std::optional<PlannedSpend> plan_multisig_consolidation(const Wallet& w,
     return std::nullopt;
   }
   const tier::ledger::Owner self{tier::codec::kOwnerKindModule, cfg.mda};
-  std::vector<tier::cli::WalletCoin> coins;
+  std::vector<tier::cli::WalletCoin> pool;
   for (const auto& c : w.store.spendable(hex_of(cfg.mda))) {
     if (c.asset_id == asset_id) {
-      coins.push_back(c);
+      pool.push_back(c);
     }
   }
-  std::sort(coins.begin(), coins.end(), coin_less);
-  if (coins.size() > tier::codec::kMaxTransferInputs) {
-    coins.resize(tier::codec::kMaxTransferInputs);
+  std::sort(pool.begin(), pool.end(), coin_less);
+  // Smallest first, passing over a coin whose proof does not fit the room
+  // (beside the one output and the authorization: its kind, epoch, signature).
+  constexpr std::size_t kConsolidateAuth = 1 + 8 + 64;
+  const CoinRoom room = room_for_coins(w, bytes_beside_coins(1, kConsolidateAuth),
+                                       tier::codec::kMaxTransferInputs);
+  std::vector<tier::cli::WalletCoin> coins;
+  std::size_t used = 0;
+  for (auto& c : pool) {
+    const std::size_t cost = coin_bytes(c);
+    if (coins.size() < room.inputs && cost <= room.bytes - used) {
+      used += cost;
+      coins.push_back(std::move(c));
+    }
   }
   if (coins.size() < 2) {
     err = "fewer than two coins of that asset to merge";
@@ -977,6 +1128,9 @@ std::optional<PlannedSpend> plan_multisig_consolidation(const Wallet& w,
     t.module_auths.push_back(tier::ledger::ModuleAuth{cfg.mda, ms::encode_spend_auth(a)});
   } catch (const tier::codec::CodecError&) {
     err = "cannot build the transfer";
+    return std::nullopt;
+  }
+  if (!fits_budget(w, t, "a planning error (please report it)", err)) {
     return std::nullopt;
   }
   return PlannedSpend{std::move(t), std::move(coins)};
