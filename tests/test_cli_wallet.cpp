@@ -10,6 +10,7 @@
 #include "tier/codec/certificate.hpp"
 #include "tier/codec/coin.hpp"
 #include "tier/ledger/payment_client.hpp"
+#include "tier/ledger/payment_wire.hpp"
 #include "tier/ledger/spend.hpp"
 #include "wallet_pay.hpp"
 #include "wallet_store.hpp"
@@ -152,6 +153,9 @@ void test_pay_protocol(const std::string& path) {
   check(tier::cli::abandon_own_spend(*store, owner, upper),
         "abandon: the owner abandons it (hash in upper case)");
   check(store->pending_spends(hex32(owner)).empty(), "abandon: it is no longer kept");
+  const auto kept = store->abandoned_spend(stuck_hex);
+  check(kept && kept->transfer == tier::ledger::encode_transfer_submit(stuck),
+        "abandon: the signed spend stays in the wallet");
   const auto freed = store->coin(hex32(coin2));
   check(freed && freed->status == 0, "abandon: its coin is spendable again");
   const auto replacement = spend_of(coin2, owner, 300, 200);

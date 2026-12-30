@@ -96,7 +96,9 @@ int usage() {
       "                             coins reserved until it commits)\n"
       "  wallet abandon <label> <tx-hash> [--yes]\n"
       "                             give up an unconfirmed spend, free its coins\n"
-      "                             (unsafe if any validator voted for it)\n"
+      "                             (unsafe if any validator voted for it); the\n"
+      "                             signed spend stays in the wallet. Not for a\n"
+      "                             multisig's spend (it only goes again as itself)\n"
       "  wallet multisig create <signer> <label> --threshold <n> --member <label|address>...\n"
       "                             register a multisig in the network; its address\n"
       "                             stays when the signers change\n"
@@ -4482,6 +4484,16 @@ int cmd_wallet_abandon(const Keyring& ring, const std::vector<std::string>& args
                  args[2].c_str());
     return 1;
   }
+  // A multisig's spend uses up a marker of its payout (the slot, or a part):
+  // another spend of that marker, once this one holds votes, would freeze the
+  // payout for good. It only ever goes again as itself (wallet multisig run).
+  if (p->owner_id != w->owner_hex) {
+    std::fprintf(stderr,
+                 "tier: %s is a multisig's spend; it is never abandoned, only sent "
+                 "again as itself (`tier wallet multisig run`)\n",
+                 tx_hex.c_str());
+    return 1;
+  }
   std::printf(
       "Abandoning spend %s frees its coins for another spend.\n"
       "If any validator voted for it, a different spend of those coins can split\n"
@@ -4493,7 +4505,8 @@ int cmd_wallet_abandon(const Keyring& ring, const std::vector<std::string>& args
     return 1;
   }
   (void)w->store.abandon_pending(tx_hex);
-  std::printf("abandoned; its coins are spendable again\n");
+  std::printf("abandoned; its coins are spendable again (the signed spend stays in "
+              "the wallet)\n");
   return 0;
 }
 

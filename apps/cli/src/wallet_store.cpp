@@ -68,6 +68,15 @@ constexpr const char* kSchema =
     "  recipients TEXT NOT NULL,"  // space-separated 64-hex pubkeys
     "  ts         INTEGER NOT NULL"
     ");"
+    // Spends given up (abandon_pending): the signed transfer is kept, as it
+    // may still hold votes and is then the only way to finish it.
+    "CREATE TABLE IF NOT EXISTS abandoned_spends("
+    "  tx_hash    TEXT PRIMARY KEY,"
+    "  owner_id   TEXT NOT NULL,"
+    "  transfer   BLOB NOT NULL,"
+    "  recipients TEXT NOT NULL,"
+    "  ts         INTEGER NOT NULL"
+    ");"
     // Multisig coordination items (see MultisigItem).
     "CREATE TABLE IF NOT EXISTS ms_items("
     "  mda     TEXT NOT NULL,"
@@ -455,6 +464,24 @@ std::optional<PendingSpend> WalletStore::pending_spend(
   return out;
 }
 
+std::optional<PendingSpend> WalletStore::abandoned_spend(
+    const std::string& tx_hash) const {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "SELECT tx_hash, owner_id, transfer, recipients, ts "
+                         "FROM abandoned_spends WHERE tx_hash=?1",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return std::nullopt;
+  }
+  bind_text(st, 1, tx_hash);
+  std::optional<PendingSpend> out;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    out = read_pending(st);
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
 void WalletStore::drop_pending(const std::string& tx_hash) {
   sqlite3_stmt* st = nullptr;
   if (sqlite3_prepare_v2(db_, "DELETE FROM pending_spends WHERE tx_hash=?1", -1,
@@ -469,6 +496,17 @@ void WalletStore::drop_pending(const std::string& tx_hash) {
 bool WalletStore::abandon_pending(const std::string& tx_hash) {
   const bool existed = pending_spend(tx_hash).has_value();
   sqlite3_stmt* st = nullptr;
+  // Keep the signed transfer: only its coins are freed.
+  if (sqlite3_prepare_v2(db_,
+                         "INSERT OR REPLACE INTO abandoned_spends "
+                         "SELECT tx_hash, owner_id, transfer, recipients, ts "
+                         "FROM pending_spends WHERE tx_hash=?1",
+                         -1, &st, nullptr) == SQLITE_OK) {
+    bind_text(st, 1, tx_hash);
+    sqlite3_step(st);
+  }
+  sqlite3_finalize(st);
+  st = nullptr;
   if (sqlite3_prepare_v2(db_,
                          "UPDATE coins SET status=0, spent_tx='' "
                          "WHERE status=1 AND spent_tx=?1",

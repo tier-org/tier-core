@@ -745,6 +745,7 @@ void run_pending(const fs::path& dir) {
     check(c2 && c2->status == 0 && c2->spent_tx.empty(),
           "abandoned spend's coin is spendable again");
     check(!aw->store.abandon_pending(tx2), "abandoning twice reports nothing");
+    check(aw->store.abandoned_spend(tx2).has_value(), "the abandoned spend is kept");
   }
 }
 

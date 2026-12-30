@@ -143,8 +143,11 @@ class WalletStore {
   void drop_pending(const std::string& tx_hash);
   // Give up on a spend: its coins still in it become spendable again. Unsafe
   // if any validator holds a lock for it (see PendingSpend); callers warn.
-  // Returns whether it existed.
+  // The signed transfer is kept (abandoned_spend), not deleted. Returns
+  // whether it existed.
   [[nodiscard]] bool abandon_pending(const std::string& tx_hash);
+  // A spend given up with abandon_pending, as it was kept.
+  [[nodiscard]] std::optional<PendingSpend> abandoned_spend(const std::string& tx_hash) const;
 
   void add_outgoing(const OutgoingParcel& p);
   [[nodiscard]] std::vector<OutgoingParcel> pending_outgoing() const;

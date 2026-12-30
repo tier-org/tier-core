@@ -2076,7 +2076,8 @@ int cmd_wallet_abandon(const std::vector<std::string_view>& args) {
     std::fputs("wallet abandon: the spend is gone already\n", stderr);
     return 1;
   }
-  std::printf("abandoned; its coin is spendable again\n");
+  std::printf("abandoned; its coin is spendable again (the signed spend stays in the "
+              "wallet)\n");
   return 0;
 }
 
