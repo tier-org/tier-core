@@ -16,6 +16,7 @@
 #include "tier/codec/coin.hpp"
 #include "tier/codec/committee.hpp"
 #include "tier/codec/transfer.hpp"
+#include "tier/consensus/pbft_messages.hpp"
 #include "tier/core/control.hpp"
 #include "tier/core/membership.hpp"
 #include "tier/crypto/hash.hpp"
@@ -407,6 +408,23 @@ void test_shard_submit() {
         pbft.ok = ok;
       });
   check(pbft.finished && !pbft.ok, "non-submit shard kind refused");
+
+  // A request past the registry's bound: refused at once, with the reason.
+  for (const std::size_t size : {tier::consensus::kMaxRequestBytes + 1, std::size_t{64} * 1024}) {
+    std::vector<Byte> big(size + 2, 0xCD);
+    big[0] = static_cast<Byte>(tier::core::ControlType::shard_message);
+    big[1] = 2;
+    Result over;
+    proxy.submit_shard(big, [&over](bool ok, std::vector<Byte> detail) {
+      over.finished = true;
+      over.ok = ok;
+      over.detail = std::move(detail);
+    });
+    const std::string over_why(over.detail.begin(), over.detail.end());
+    check(over.finished && !over.ok && over_why.find("the registry takes") != std::string::npos,
+          "a request past the bound is refused at once");
+  }
+  check(local.size() == 1, "a refused request never reaches the local replica");
   check(proxy.pending() == 0, "nothing left pending");
 
   // Nobody reachable, no local replica: fails once the window closes.

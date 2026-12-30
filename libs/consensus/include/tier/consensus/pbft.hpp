@@ -160,13 +160,23 @@ class PbftReplica {
   void maybe_build_new_view(Clock::time_point now, std::uint64_t new_view);
   void process_new_view(Clock::time_point now, const NewView& nv);
   [[nodiscard]] bool verify_prepared_proof(const PreparedProof& p) const;
-  // Recompute the value a new view must carry from a set of view-changes.
-  // Returns {carried_seq, optional chosen prepared proof}.
+  // Recompute the value a new view must carry from a set of view-changes:
+  // the carried seq and, if any of them claims a value prepared for it, the
+  // claim with the highest prepared view (with its prepares, when the
+  // view-changes carry them). `tie` is set when another claim at that view
+  // names a different value.
   struct Carry {
     std::uint64_t carried_seq = 0;
     std::optional<PreparedProof> chosen;
+    bool tie = false;
   };
   [[nodiscard]] Carry compute_carry(const std::vector<ViewChange>& vcs) const;
+  // As the leader of the current view, propose the value the new view carries
+  // once its bytes are here (held, or from a CarriedRequest).
+  void propose_carried(Clock::time_point now);
+  // The bytes of the request with `digest`, if this replica holds them.
+  [[nodiscard]] const std::vector<Byte>* request_bytes(
+      const tier::crypto::Digest256& digest) const;
 
   void update_timer(Clock::time_point now);
 
@@ -176,6 +186,7 @@ class PbftReplica {
   void on_commit(Clock::time_point now, const Commit& m);
   void on_view_change(Clock::time_point now, const ViewChange& m);
   void on_new_view(Clock::time_point now, const NewView& m);
+  void on_carried_request(Clock::time_point now, const CarriedRequest& m);
 
   // --- identity / committee ---
   tier::codec::CommitteeVersion committee_;
@@ -208,8 +219,23 @@ class PbftReplica {
   std::map<std::pair<std::uint64_t, std::uint16_t>, Commit> commits_;
 
   // Highest prepared value for the active slot across views (carried into a
-  // view-change). Cleared on commit.
+  // view-change) and its request's bytes. Cleared on commit.
   std::optional<PreparedProof> prepared_proof_;
+  std::vector<Byte> prepared_request_;
+
+  // The value the installed view carries for the active slot (set from its
+  // NewView): the only one a PrePrepare of that view may propose for it.
+  struct Required {
+    std::uint64_t view = 0;
+    std::uint64_t seq = 0;
+    tier::crypto::Digest256 req_digest{};
+    tier::crypto::Digest256 result_digest{};
+  };
+  std::optional<Required> required_;
+  // Request bytes received for claimed digests (CarriedRequest), as a leader
+  // that may have to propose them. Bounded by the committee size; cleared on
+  // commit.
+  std::map<tier::crypto::Digest256, std::vector<Byte>> carried_requests_;
 
   // View-change votes, keyed by new_view then sender.
   std::map<std::uint64_t, std::map<std::uint16_t, ViewChange>> view_change_rcv_;

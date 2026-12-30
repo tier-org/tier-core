@@ -86,6 +86,9 @@ void PbftReplica::submit(Clock::time_point now, ByteSpan request) {
   if (queued_digests_.count(digest) != 0) {
     return;  // already queued
   }
+  if (request.size() > kMaxRequestBytes) {
+    return;  // its PrePrepare would not fit one transport frame
+  }
   if (queue_.size() >= kMaxQueue || request.size() > kMaxQueueBytes - queue_bytes_) {
     return;  // back-pressure: the client resubmits
   }
@@ -187,11 +190,11 @@ void PbftReplica::evaluate_prepares(Clock::time_point now) {
   PreparedProof pp;
   pp.prepared_view = view_;
   pp.seq = active_seq();
-  pp.request = active_request_;
   pp.req_digest = active_req_digest_;
   pp.result_digest = active_result_digest_;
   pp.prepares = std::move(proof);
   prepared_proof_ = std::move(pp);
+  prepared_request_ = active_request_;
 
   Commit c;
   c.committee_number = committee_number_;
@@ -316,6 +319,9 @@ void PbftReplica::reset_slot() {
   prepares_.clear();
   commits_.clear();
   prepared_proof_.reset();
+  prepared_request_.clear();
+  required_.reset();
+  carried_requests_.clear();
 }
 
 void PbftReplica::drop_committed_from_queue(
@@ -371,6 +377,7 @@ void PbftReplica::trigger_view_change(Clock::time_point now,
   backoff_shift_ = std::min(backoff_shift_ + 1, kMaxBackoffShift);
 
   // Reset per-view slot progress; keep prepared_proof_ (carried) and queue_.
+  required_.reset();
   phase_ = Phase::kIdle;
   have_active_value_ = false;
   active_request_.clear();
@@ -379,6 +386,15 @@ void PbftReplica::trigger_view_change(Clock::time_point now,
 
   broadcast(encode_view_change(vc));
   view_change_rcv_[target][self_index_] = vc;
+  if (vc.has_prepared && leader_of(target) != self_index_) {
+    // The next leader must propose the prepared value: it gets the bytes.
+    CarriedRequest cr;
+    cr.committee_number = committee_number_;
+    cr.committee_hash = committee_hash_;
+    cr.new_view = target;
+    cr.request = prepared_request_;
+    send_to(leader_of(target), encode_carried_request(cr));
+  }
 
   if (leader_of(target) == self_index_) {
     maybe_build_new_view(now, target);
@@ -389,9 +405,6 @@ void PbftReplica::trigger_view_change(Clock::time_point now,
 }
 
 bool PbftReplica::verify_prepared_proof(const PreparedProof& p) const {
-  if (tier::crypto::sha256(p.request) != p.req_digest) {
-    return false;
-  }
   const std::vector<Byte> input = pbft_signing_input(
       committee_hash_, p.prepared_view, p.seq, MsgType::kPrepare, p.req_digest,
       p.result_digest);
@@ -439,15 +452,18 @@ PbftReplica::Carry PbftReplica::compute_carry(
     return carry;  // carried_seq 0 matches no replica: the view is not adopted
   }
   carry.carried_seq = base + 1;
-  std::uint64_t best_view = 0;
-  bool found = false;
   for (const auto& vc : vcs) {
-    if (vc.has_prepared && vc.prepared.seq == carry.carried_seq) {
-      if (!found || vc.prepared.prepared_view > best_view) {
-        carry.chosen = vc.prepared;
-        best_view = vc.prepared.prepared_view;
-        found = true;
-      }
+    if (!vc.has_prepared || vc.prepared.seq != carry.carried_seq) {
+      continue;
+    }
+    const PreparedProof& p = vc.prepared;
+    if (!carry.chosen || p.prepared_view > carry.chosen->prepared_view) {
+      carry.chosen = p;
+      carry.tie = false;
+    } else if (p.prepared_view == carry.chosen->prepared_view &&
+               (p.req_digest != carry.chosen->req_digest ||
+                p.result_digest != carry.chosen->result_digest)) {
+      carry.tie = true;
     }
   }
   return carry;
@@ -473,30 +489,24 @@ void PbftReplica::maybe_build_new_view(Clock::time_point now,
     return;
   }
 
+  // Every view-change here passed verify_prepared_proof on receipt, so no two
+  // claims at one prepared view name different values (quorum intersection).
   const Carry carry = compute_carry(set);
+  if (carry.tie) {
+    return;
+  }
   NewView nv;
   nv.committee_number = committee_number_;
   nv.committee_hash = committee_hash_;
   nv.new_view = new_view;
   nv.sender_index = self_index_;
+  for (auto& vc : set) {
+    vc.prepared.prepares.clear();  // the claim only: its signature covers that
+  }
   nv.view_changes = std::move(set);
+  nv.has_carry = carry.chosen.has_value();
   if (carry.chosen) {
-    nv.has_proposal = true;
-    PrePrepare pp;
-    pp.committee_number = committee_number_;
-    pp.committee_hash = committee_hash_;
-    pp.view = new_view;
-    pp.seq = carry.carried_seq;
-    pp.sender_index = self_index_;
-    pp.request = carry.chosen->request;
-    pp.req_digest = carry.chosen->req_digest;
-    pp.result_digest = carry.chosen->result_digest;
-    pp.sig = to_signature(signer_.sign(pbft_signing_input(
-        committee_hash_, new_view, pp.seq, MsgType::kPrePrepare, pp.req_digest,
-        pp.result_digest)));
-    nv.proposal = std::move(pp);
-  } else {
-    nv.has_proposal = false;
+    nv.carry = *carry.chosen;
   }
   nv.sig = to_signature(signer_.sign(newview_signing_input(nv)));
   new_view_built_ = new_view;
@@ -518,6 +528,7 @@ void PbftReplica::process_new_view(Clock::time_point now, const NewView& nv) {
   active_req_digest_ = tier::crypto::Digest256{};
   active_result_digest_ = tier::crypto::Digest256{};
 
+  required_.reset();
   const Carry carry = compute_carry(nv.view_changes);
   if (carry.carried_seq != active_seq()) {
     // Behind (or ahead of) the carried slot; cannot adopt. Catch-up (reading the
@@ -526,18 +537,63 @@ void PbftReplica::process_new_view(Clock::time_point now, const NewView& nv) {
     return;
   }
 
-  if (nv.has_proposal) {
-    const std::optional<tier::crypto::Digest256> res =
-        execute_(nv.proposal.request);
-    if (res && *res == nv.proposal.result_digest &&
-        tier::crypto::sha256(nv.proposal.request) == nv.proposal.req_digest) {
-      accept_value(now, nv.proposal.request, nv.proposal.req_digest,
-                   nv.proposal.result_digest);
+  if (carry.chosen) {
+    required_ = Required{view_, carry.carried_seq, carry.chosen->req_digest,
+                         carry.chosen->result_digest};
+    if (is_leader()) {
+      propose_carried(now);
     }
   } else if (is_leader()) {
     try_propose(now);
   }
   update_timer(now);
+}
+
+const std::vector<Byte>* PbftReplica::request_bytes(
+    const tier::crypto::Digest256& digest) const {
+  if (prepared_proof_ && prepared_proof_->req_digest == digest) {
+    return &prepared_request_;
+  }
+  const auto it = carried_requests_.find(digest);
+  if (it != carried_requests_.end()) {
+    return &it->second;
+  }
+  for (const Queued& q : queue_) {
+    if (q.digest == digest) {
+      return &q.request;
+    }
+  }
+  return nullptr;
+}
+
+void PbftReplica::propose_carried(Clock::time_point now) {
+  if (!required_ || required_->view != view_ || required_->seq != active_seq() ||
+      !is_leader() || awaiting_new_view_ || have_active_value_) {
+    return;
+  }
+  const std::vector<Byte>* bytes = request_bytes(required_->req_digest);
+  if (bytes == nullptr) {
+    return;  // a CarriedRequest brings them; else the view times out
+  }
+  const std::vector<Byte> req = *bytes;  // accept_value may clear the source
+  const std::optional<tier::crypto::Digest256> res = execute_(req);
+  if (!res || *res != required_->result_digest) {
+    return;
+  }
+  PrePrepare pp;
+  pp.committee_number = committee_number_;
+  pp.committee_hash = committee_hash_;
+  pp.view = view_;
+  pp.seq = active_seq();
+  pp.sender_index = self_index_;
+  pp.request = req;
+  pp.req_digest = required_->req_digest;
+  pp.result_digest = required_->result_digest;
+  pp.sig = to_signature(signer_.sign(pbft_signing_input(
+      committee_hash_, pp.view, pp.seq, MsgType::kPrePrepare, pp.req_digest,
+      pp.result_digest)));
+  broadcast(encode_preprepare(pp));
+  accept_value(now, req, pp.req_digest, pp.result_digest);
 }
 
 // --- message handlers ------------------------------------------------------
@@ -556,6 +612,11 @@ void PbftReplica::on_preprepare(Clock::time_point now, const PrePrepare& m) {
   }
   if (tier::crypto::sha256(m.request) != m.req_digest) {
     return;
+  }
+  if (required_ && required_->view == m.view && required_->seq == m.seq &&
+      (m.req_digest != required_->req_digest ||
+       m.result_digest != required_->result_digest)) {
+    return;  // the new view carries another value for this slot
   }
   if (!tier::crypto::ed25519_verify_strict(
           committee_.members[m.sender_index].node_key,
@@ -669,12 +730,13 @@ void PbftReplica::on_new_view(Clock::time_point now, const NewView& m) {
           newview_signing_input(m), m.sig)) {
     return;
   }
-  // Validate the carried view-change set.
+  // Validate the carried view-change set: each a claim (no prepares), signed.
   std::set<std::uint16_t> seen;
   std::uint64_t weight = 0;
   for (const auto& vc : m.view_changes) {
-    if (vc.new_view != m.new_view || !valid_member(vc.sender_index) ||
-        seen.count(vc.sender_index) != 0) {
+    if (vc.committee_number != committee_number_ || vc.committee_hash != committee_hash_ ||
+        vc.new_view != m.new_view || !valid_member(vc.sender_index) ||
+        seen.count(vc.sender_index) != 0 || !vc.prepared.prepares.empty()) {
       return;
     }
     seen.insert(vc.sender_index);
@@ -683,36 +745,50 @@ void PbftReplica::on_new_view(Clock::time_point now, const NewView& m) {
             viewchange_signing_input(vc), vc.sig)) {
       return;
     }
-    if (vc.has_prepared && !verify_prepared_proof(vc.prepared)) {
-      return;
-    }
     weight += weight_of(vc.sender_index);
   }
   if (!is_quorum_weight(weight)) {
     return;
   }
-  // The proposal must be exactly what the carried view-changes force.
+  // The carry proof must prove exactly the highest claim: that claim decides
+  // the carried value, and a claim without a valid proof could be anything. A
+  // lower claim does not affect the choice, so it needs no proof. Two claims at
+  // the highest view naming different values cannot both be proven: refused.
   const Carry carry = compute_carry(m.view_changes);
-  if (m.has_proposal) {
-    if (!carry.chosen || m.proposal.view != m.new_view ||
-        m.proposal.seq != carry.carried_seq ||
-        m.proposal.req_digest != carry.chosen->req_digest ||
-        m.proposal.result_digest != carry.chosen->result_digest ||
-        tier::crypto::sha256(m.proposal.request) != m.proposal.req_digest) {
+  if (carry.chosen) {
+    const PreparedProof& c = *carry.chosen;
+    if (carry.tie || !m.has_carry || m.carry.prepared_view != c.prepared_view ||
+        m.carry.seq != c.seq || m.carry.req_digest != c.req_digest ||
+        m.carry.result_digest != c.result_digest || !verify_prepared_proof(m.carry)) {
       return;
     }
-    if (!tier::crypto::ed25519_verify_strict(
-            committee_.members[m.sender_index].node_key,
-            pbft_signing_input(committee_hash_, m.new_view, m.proposal.seq,
-                               MsgType::kPrePrepare, m.proposal.req_digest,
-                               m.proposal.result_digest),
-            m.proposal.sig)) {
-      return;
-    }
-  } else if (carry.chosen) {
-    return;  // a value was prepared; the leader was obliged to carry it
+  } else if (m.has_carry) {
+    return;  // nothing claimed: no proof belongs here
   }
   process_new_view(now, m);
+}
+
+void PbftReplica::on_carried_request(Clock::time_point now, const CarriedRequest& m) {
+  if (m.committee_number != committee_number_ || m.committee_hash != committee_hash_ ||
+      leader_of(m.new_view) != self_index_ || m.new_view < view_) {
+    return;
+  }
+  // Taken only for a digest a received view-change for that view claims.
+  const tier::crypto::Digest256 digest = tier::crypto::sha256(m.request);
+  const auto it = view_change_rcv_.find(m.new_view);
+  if (it == view_change_rcv_.end() || carried_requests_.count(digest) != 0 ||
+      carried_requests_.size() >= n()) {
+    return;
+  }
+  bool claimed = false;
+  for (const auto& [s, vc] : it->second) {
+    claimed = claimed || (vc.has_prepared && vc.prepared.req_digest == digest);
+  }
+  if (!claimed) {
+    return;
+  }
+  carried_requests_.emplace(digest, m.request);
+  propose_carried(now);
 }
 
 // --- dispatch / timing -----------------------------------------------------
@@ -762,6 +838,13 @@ bool PbftReplica::handle(Clock::time_point now, std::uint16_t from,
     case MsgType::kNewView: {
       if (const std::optional<NewView> m = decode_new_view(msg)) {
         on_new_view(now, *m);
+        return true;
+      }
+      return false;
+    }
+    case MsgType::kCarriedRequest: {
+      if (const std::optional<CarriedRequest> m = decode_carried_request(msg)) {
+        on_carried_request(now, *m);
         return true;
       }
       return false;

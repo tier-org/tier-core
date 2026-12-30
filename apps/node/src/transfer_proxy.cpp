@@ -6,10 +6,12 @@
 #include <set>
 #include <string>
 
+#include "tier/consensus/pbft_messages.hpp"  // kMaxRequestBytes
 #include "tier/core/control.hpp"
 #include "tier/crypto/random.hpp"
 #include "tier/ledger/payment_wire.hpp"
 #include "tier/ledger/quorum.hpp"
+#include "tier/net/framing.hpp"
 
 namespace tier::node {
 namespace {
@@ -26,6 +28,10 @@ constexpr std::uint8_t kShardKindQuery = 3;  // ShardService::Kind::kQuery
 constexpr auto kQueryWindow = std::chrono::seconds(6);
 // kState answer header: [nonce:8][mda:32][seq:8].
 constexpr std::size_t kStateHeader = 8 + 32 + 8;
+
+// The registry's request bound is derived from the transport frame it must fit.
+static_assert(consensus::kTransportFrameBytes == net::framing::kMaxFrameLen,
+              "consensus::kMaxRequestBytes assumes net's frame bound");
 
 std::vector<std::uint8_t> reason(const std::string& s) {
   return {s.begin(), s.end()};
@@ -240,6 +246,13 @@ void TransferProxy::submit_shard(std::span<const Byte> frame, Done done) {
       frame[0] != static_cast<Byte>(core::ControlType::shard_message) ||
       frame[1] != kShardKindSubmit) {
     done(false, reason("not a shard submit frame"));
+    return;
+  }
+  if (frame.size() - 2 > consensus::kMaxRequestBytes) {
+    // The replicas would not queue it: say so now, not after the window.
+    done(false, reason("the request is " + std::to_string(frame.size() - 2) +
+                       " bytes, more than the " + std::to_string(consensus::kMaxRequestBytes) +
+                       " the registry takes"));
     return;
   }
   ShardJob job;

@@ -40,5 +40,6 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
   check_round_trip(cns::decode_commit(in), cns::encode_commit, data, size);
   check_round_trip(cns::decode_view_change(in), cns::encode_view_change, data, size);
   check_round_trip(cns::decode_new_view(in), cns::encode_new_view, data, size);
+  check_round_trip(cns::decode_carried_request(in), cns::encode_carried_request, data, size);
   return 0;
 }

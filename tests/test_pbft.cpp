@@ -25,6 +25,7 @@
 #include "tier/crypto/identity.hpp"
 #include "tier/crypto/primitives.hpp"
 #include "tier/ledger/quorum.hpp"
+#include "tier/net/framing.hpp"
 
 namespace {
 
@@ -63,7 +64,8 @@ std::uint64_t be64(ByteSpan b) {
 }
 
 // Toy replicated module: state is a running u64; a request is an 8-byte BE
-// delta; the certified result commitment is sha256(BE(new_value)).
+// delta (any bytes after it are padding, for a large request); the certified
+// result commitment is sha256(BE(new_value)).
 Digest256 result_of(std::uint64_t committed, std::uint64_t delta) {
   const std::vector<Byte> b = be64_bytes(committed + delta);
   return tier::crypto::sha256(b);
@@ -121,10 +123,10 @@ struct Harness {
     for (std::size_t i = 0; i < n; ++i) {
       const auto idx = static_cast<std::uint16_t>(i);
       auto execute = [this, i](ByteSpan req) -> std::optional<Digest256> {
-        if (req.size() != 8) {
+        if (req.size() < 8) {
           return std::nullopt;
         }
-        return result_of(value[i], be64(req));
+        return result_of(value[i], be64(req.first(8)));
       };
       auto send = [this, idx](std::uint16_t to, const std::vector<Byte>& msg) {
         if (crashed[idx] || crashed[to]) {
@@ -136,7 +138,7 @@ struct Harness {
         bus.push_back(Msg{idx, to, msg});
       };
       auto decide = [this, i](const cns::Decision& d) {
-        value[i] += be64(d.request);
+        value[i] += be64(ByteSpan(d.request.data(), 8));
         decisions[i].push_back(d);
       };
       reps.push_back(std::make_unique<cns::PbftReplica>(
@@ -522,7 +524,6 @@ void test_codec_all_messages() {
   vc.has_prepared = true;
   vc.prepared.prepared_view = 0;
   vc.prepared.seq = 1;
-  vc.prepared.request = be64_bytes(1);
   vc.prepared.req_digest = rd;
   vc.prepared.result_digest = res;
   cns::Signature sg{};
@@ -539,18 +540,34 @@ void test_codec_all_messages() {
   nv.new_view = 1;
   nv.sender_index = 1;
   nv.view_changes = {vc};
-  nv.has_proposal = false;
+  nv.view_changes[0].prepared.prepares.clear();
+  nv.has_carry = true;
+  nv.carry = vc.prepared;
   nv.sig = sg;
   const std::vector<Byte> nvb = cns::encode_new_view(nv);
   const std::optional<cns::NewView> ndec = cns::decode_new_view(nvb);
-  check(ndec && cns::encode_new_view(*ndec) == nvb, "new-view round-trips");
+  check(ndec && cns::encode_new_view(*ndec) == nvb && ndec->has_carry &&
+            ndec->carry.prepares.size() == 2,
+        "new-view round-trips");
 
-  for (const std::vector<Byte>* enc : {&commit, &vcb, &nvb}) {
+  cns::CarriedRequest cr;
+  cr.committee_number = h.committee.number;
+  cr.committee_hash = vc.committee_hash;
+  cr.new_view = 1;
+  cr.request = be64_bytes(1);
+  const std::vector<Byte> crb = cns::encode_carried_request(cr);
+  const std::optional<cns::CarriedRequest> crdec = cns::decode_carried_request(crb);
+  check(cns::peek_msg_type(crb) == cns::MsgType::kCarriedRequest && crdec &&
+            cns::encode_carried_request(*crdec) == crb,
+        "carried request round-trips");
+
+  for (const std::vector<Byte>* enc : {&commit, &vcb, &nvb, &crb}) {
     std::vector<Byte> bad = *enc;
     bad.push_back(0);
     const bool rejected = !cns::decode_commit(bad) &&
                           !cns::decode_view_change(bad) &&
-                          !cns::decode_new_view(bad);
+                          !cns::decode_new_view(bad) &&
+                          !cns::decode_carried_request(bad);
     check(rejected, "trailing byte rejected across message decoders");
   }
 }
@@ -611,9 +628,220 @@ void test_committee_sizes() {
   }
 }
 
+// Over the real transport a PBFT message travels as [shard_message][kind]
+// [pbft message] in one frame of at most net::framing::kMaxFrameLen bytes; the
+// sender drops a larger one. A harness filter doing the same, which counts the
+// drops and the largest message.
+struct FrameBound {
+  std::size_t dropped = 0;
+  std::size_t largest = 0;
+  std::size_t largest_new_view = 0;
+  bool over(ByteSpan msg) {
+    const std::size_t framed = msg.size() + cns::kShardFraming;
+    largest = std::max(largest, framed);
+    if (cns::peek_msg_type(msg) == cns::MsgType::kNewView) {
+      largest_new_view = std::max(largest_new_view, framed);
+    }
+    if (framed > tier::net::framing::kMaxFrameLen) {
+      ++dropped;
+      return true;
+    }
+    return false;
+  }
+};
+
+// A large request (up to kMaxRequestBytes) prepared when the leader fails:
+// the view change must install a new leader and commit it, whatever the
+// committee's size.
+// With `leader_unaware`, the request reaches only the failing leader, and its
+// PrePrepare never reaches the next one: that leader learns the bytes from a
+// CarriedRequest alone.
+void test_view_change_large_request(std::size_t members, std::size_t request_bytes,
+                                    bool leader_unaware = false) {
+  Harness h(members);
+  FrameBound frame;
+  std::vector<Byte> req = be64_bytes(7);
+  req.resize(request_bytes, 0xAB);
+  // Commits dropped: the replicas prepare the request, none commits it.
+  h.drop = [&](std::uint16_t, std::uint16_t to, ByteSpan msg) {
+    const auto type = cns::peek_msg_type(msg);
+    return type == cns::MsgType::kCommit ||
+           (leader_unaware && to == 1 && type == cns::MsgType::kPrePrepare) || frame.over(msg);
+  };
+  if (leader_unaware) {
+    h.reps[0]->submit(h.now, req);
+    h.pump();
+  } else {
+    h.submit_all(req);
+  }
+  // Prepared: nothing was lost to the frame bound before the leader failed.
+  bool prepared = frame.dropped == 0 && (!leader_unaware || h.reps[1]->queued() == 0);
+  for (std::size_t i = 0; i < h.n; ++i) {
+    prepared = prepared && h.reps[i]->last_committed_seq() == 0;
+  }
+  // The leader fails; the transport's frame bound stays. Several timeouts,
+  // should a view change fail and move on to the next leader.
+  h.crashed[0] = true;
+  h.drop = [&](std::uint16_t, std::uint16_t, ByteSpan msg) { return frame.over(msg); };
+  for (int t = 0; t < 10; ++t) {
+    h.advance_and_tick(std::chrono::milliseconds(1000));
+  }
+  bool ok = true;
+  std::uint64_t view = 0;
+  for (std::size_t i = 1; i < h.n; ++i) {
+    ok = ok && h.reps[i]->last_committed_seq() == 1 && h.value[i] == 7 &&
+         h.decisions[i].front().request == req;
+    view = std::max(view, h.reps[i]->view());
+  }
+  std::printf("view change, %zu members, request %zu bytes%s: %s (view %llu, largest message "
+              "%zu bytes, NewView %zu bytes, %zu over the frame)\n",
+              members, request_bytes, leader_unaware ? ", next leader never saw it" : "",
+              ok ? "committed" : "STUCK", static_cast<unsigned long long>(view), frame.largest,
+              frame.largest_new_view, frame.dropped);
+  check(prepared, "large request: prepared before the leader fails");
+  check(ok, "large request: committed after the leader fails");
+}
+
+// No failure: a request of `request_bytes`, then a small one. One within
+// kMaxRequestBytes commits; a larger one is not queued (its PrePrepare would
+// not fit a frame, and a queued request no leader can propose would stall the
+// shard) - the small one commits either way.
+void test_large_request_no_failure(std::size_t members, std::size_t request_bytes) {
+  Harness h(members);
+  FrameBound frame;
+  h.drop = [&](std::uint16_t, std::uint16_t, ByteSpan msg) { return frame.over(msg); };
+  std::vector<Byte> req = be64_bytes(7);
+  req.resize(request_bytes, 0xAB);
+  h.submit_all(req);
+  const bool fits = request_bytes <= cns::kMaxRequestBytes;
+  bool queued = true;
+  for (std::size_t i = 0; i < h.n; ++i) {
+    queued = queued && (h.reps[i]->queued() > 0 || h.reps[i]->last_committed_seq() > 0);
+  }
+  for (int t = 0; t < 5; ++t) {
+    h.advance_and_tick(std::chrono::milliseconds(1000));
+  }
+  h.submit_all(be64_bytes(1));
+  for (int t = 0; t < 5; ++t) {
+    h.advance_and_tick(std::chrono::milliseconds(1000));
+  }
+  const std::uint64_t want_seq = fits ? 2 : 1;
+  const std::uint64_t want_value = fits ? 8 : 1;
+  bool ok = frame.dropped == 0 && queued == fits;
+  for (std::size_t i = 0; i < h.n; ++i) {
+    ok = ok && h.reps[i]->last_committed_seq() == want_seq && h.value[i] == want_value &&
+         h.reps[i]->view() == 0;
+  }
+  std::printf("no failure, %zu members, request %zu bytes (bound %zu): %s (seq %llu, view %llu, "
+              "largest message %zu bytes, %zu over the frame)\n",
+              members, request_bytes, cns::kMaxRequestBytes,
+              ok ? (fits ? "committed" : "refused, the next one committed") : "WRONG",
+              static_cast<unsigned long long>(h.reps[1]->last_committed_seq()),
+              static_cast<unsigned long long>(h.reps[1]->view()), frame.largest, frame.dropped);
+  check(ok, fits ? "a request within the bound and the next one commit"
+                 : "a request past the bound is refused; the next one commits");
+}
+
+// A signed view-change from `sender` to view 1, claiming `claim` (if any).
+cns::ViewChange signed_view_change(const Harness& h, std::uint16_t sender,
+                                   const std::optional<cns::PreparedProof>& claim) {
+  cns::ViewChange vc;
+  vc.committee_number = h.committee.number;
+  vc.committee_hash = tier::codec::committee_version_hash(h.committee);
+  vc.new_view = 1;
+  vc.sender_index = sender;
+  vc.last_committed_seq = 0;
+  vc.has_prepared = claim.has_value();
+  if (claim) {
+    vc.prepared = *claim;
+    vc.prepared.prepares.clear();  // the claim, as a NewView carries it
+  }
+  const std::vector<Byte> s = h.ids[sender].signer().sign(cns::viewchange_signing_input(vc));
+  std::copy(s.begin(), s.end(), vc.sig.begin());
+  return vc;
+}
+
+// A NewView for view 1 by its leader (member 1), signed.
+std::vector<Byte> signed_new_view(const Harness& h, std::vector<cns::ViewChange> vcs,
+                                  const std::optional<cns::PreparedProof>& carry) {
+  cns::NewView nv;
+  nv.committee_number = h.committee.number;
+  nv.committee_hash = tier::codec::committee_version_hash(h.committee);
+  nv.new_view = 1;
+  nv.sender_index = 1;
+  nv.view_changes = std::move(vcs);
+  nv.has_carry = carry.has_value();
+  if (carry) {
+    nv.carry = *carry;
+  }
+  const std::vector<Byte> s = h.ids[1].signer().sign(cns::newview_signing_input(nv));
+  std::copy(s.begin(), s.end(), nv.sig.begin());
+  return cns::encode_new_view(nv);
+}
+
+// A NewView names the value it carries by the proof of its highest claim, and
+// the new leader then proposes it in an ordinary PrePrepare. A faulty new
+// leader must not drop the carried value (no proof, or a proof of another
+// value), nor propose another value once the view carries one.
+void test_new_view_carry_enforced() {
+  Harness h(4);
+  const std::vector<Byte> req_a = be64_bytes(11);
+  const std::vector<Byte> req_b = be64_bytes(22);
+  const Digest256 res_a = result_of(0, 11);
+  const Digest256 res_b = result_of(0, 22);
+  // Value A prepared in view 0 by members 0, 1, 2 (a quorum).
+  cns::PreparedProof proof;
+  proof.prepared_view = 0;
+  proof.seq = 1;
+  proof.req_digest = sha_req(req_a);
+  proof.result_digest = res_a;
+  for (std::uint16_t m = 0; m < 3; ++m) {
+    const auto enc = sign_prepare(h, m, 0, 1, proof.req_digest, res_a);
+    proof.prepares.emplace_back(m, cns::decode_prepare(enc)->sig);
+  }
+  // Another value's "proof": B, with signatures over A (not valid for B).
+  cns::PreparedProof fake = proof;
+  fake.req_digest = sha_req(req_b);
+  fake.result_digest = res_b;
+  const std::vector<cns::ViewChange> vcs = {signed_view_change(h, 1, proof),
+                                            signed_view_change(h, 2, proof),
+                                            signed_view_change(h, 3, std::nullopt)};
+  auto& r3 = *h.reps[3];
+  const auto sent_by_3 = [&] {
+    std::size_t k = 0;
+    for (const auto& m : h.bus) {
+      k += m.from == 3 ? 1U : 0U;
+    }
+    h.bus.clear();
+    return k;
+  };
+
+  r3.handle(h.now, 1, signed_new_view(h, vcs, std::nullopt));
+  check(r3.view() == 0, "new view: a claimed value without its proof is refused");
+  std::vector<cns::ViewChange> lied = vcs;
+  lied[0] = signed_view_change(h, 1, fake);
+  r3.handle(h.now, 1, signed_new_view(h, lied, fake));
+  check(r3.view() == 0, "new view: a proof that does not verify is refused");
+  r3.handle(h.now, 1, signed_new_view(h, vcs, fake));
+  check(r3.view() == 0, "new view: a proof of another value than the highest claim is refused");
+  cns::PreparedProof short_proof = proof;
+  short_proof.prepares.pop_back();
+  r3.handle(h.now, 1, signed_new_view(h, vcs, short_proof));
+  check(r3.view() == 0, "new view: a proof short of a quorum is refused");
+
+  r3.handle(h.now, 1, signed_new_view(h, vcs, proof));
+  check(r3.view() == 1 && !r3.awaiting_new_view(), "new view: the proven carry installs view 1");
+  (void)sent_by_3();
+  r3.handle(h.now, 1, sign_preprepare(h, 1, 1, 1, req_b, res_b));
+  check(sent_by_3() == 0, "new view: a proposal of another value is not prepared");
+  r3.handle(h.now, 1, sign_preprepare(h, 1, 1, 1, req_a, res_a));
+  check(sent_by_3() > 0, "new view: the carried value is prepared");
+}
+
 }  // namespace
 
 int main() {
+  (void)std::setvbuf(stdout, nullptr, _IOLBF, 0);
   test_codec_roundtrip();
   test_codec_all_messages();
   test_normal_case();
@@ -626,6 +854,29 @@ int main() {
   test_forged_signature();
   test_duplicate_delivery();
   test_committee_sizes();
+  test_new_view_carry_enforced();
+  // A view change with large requests, the committee small to its largest:
+  // the bound on a request must not depend on the number of validators.
+  const std::vector<std::pair<std::size_t, std::size_t>> large = {
+      {4, 17000},
+      {4, cns::kMaxRequestBytes},
+      {7, cns::kMaxRequestBytes},
+      {16, cns::kMaxRequestBytes},
+      {cns::kMaxShardMembers, cns::kMaxRequestBytes}};
+  for (std::size_t i = 0; i < large.size(); ++i) {
+    std::printf("[%zu/%zu] ", i + 1, large.size() + 2);
+    test_view_change_large_request(large[i].first, large[i].second);
+  }
+  std::printf("[%zu/%zu] ", large.size() + 1, large.size() + 2);
+  test_view_change_large_request(4, cns::kMaxRequestBytes, true);
+  std::printf("[%zu/%zu] ", large.size() + 2, large.size() + 2);
+  test_view_change_large_request(7, cns::kMaxRequestBytes, true);
+  const std::vector<std::size_t> near_max = {cns::kMaxRequestBytes, cns::kMaxRequestBytes + 1,
+                                             std::size_t{64} * 1024};
+  for (std::size_t i = 0; i < near_max.size(); ++i) {
+    std::printf("[%zu/%zu] ", i + 1, near_max.size());
+    test_large_request_no_failure(4, near_max[i]);
+  }
   if (g_failures == 0) {
     std::puts("all pbft (M2) tests passed");
   }

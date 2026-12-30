@@ -102,7 +102,6 @@ Commit read_commit_body(Decoder& d) {
 void write_prepared_proof(Encoder& e, const PreparedProof& p) {
   e.u64(p.prepared_view);
   e.u64(p.seq);
-  e.bytes_u32(p.request);
   e.fixed(p.req_digest);
   e.fixed(p.result_digest);
   e.count_u8(p.prepares.size());
@@ -116,7 +115,6 @@ PreparedProof read_prepared_proof(Decoder& d) {
   PreparedProof p;
   p.prepared_view = d.u64();
   p.seq = d.u64();
-  p.request = d.bytes_u32(kMaxRequestBytes);
   p.req_digest = d.fixed<tier::crypto::kDigest256Size>();
   p.result_digest = d.fixed<tier::crypto::kDigest256Size>();
   const std::size_t n = d.count_u8(kMaxShardMembers);
@@ -166,9 +164,9 @@ void write_new_view_body(Encoder& e, const NewView& m) {
   for (const auto& vc : m.view_changes) {
     write_view_change_body(e, vc);
   }
-  e.boolean(m.has_proposal);
-  if (m.has_proposal) {
-    write_preprepare_body(e, m.proposal);
+  e.boolean(m.has_carry);
+  if (m.has_carry) {
+    write_prepared_proof(e, m.carry);
   }
   e.fixed(m.sig);
 }
@@ -184,11 +182,27 @@ NewView read_new_view_body(Decoder& d) {
   for (std::size_t i = 0; i < n; ++i) {
     m.view_changes.push_back(read_view_change_body(d));
   }
-  m.has_proposal = d.boolean();
-  if (m.has_proposal) {
-    m.proposal = read_preprepare_body(d);
+  m.has_carry = d.boolean();
+  if (m.has_carry) {
+    m.carry = read_prepared_proof(d);
   }
   m.sig = d.fixed<tier::crypto::kEd25519SignatureSize>();
+  return m;
+}
+
+void write_carried_request_body(Encoder& e, const CarriedRequest& m) {
+  e.u64(m.committee_number);
+  e.fixed(m.committee_hash);
+  e.u64(m.new_view);
+  e.bytes_u32(m.request);
+}
+
+CarriedRequest read_carried_request_body(Decoder& d) {
+  CarriedRequest m;
+  m.committee_number = d.u64();
+  m.committee_hash = d.fixed<tier::crypto::kDigest256Size>();
+  m.new_view = d.u64();
+  m.request = d.bytes_u32(kMaxRequestBytes);
   return m;
 }
 
@@ -241,11 +255,9 @@ std::vector<Byte> newview_signing_input(const NewView& nv) {
   e.u64(nv.new_view);
   e.u16(nv.sender_index);
   e.fixed(vc_hash);
-  e.boolean(nv.has_proposal);
-  if (nv.has_proposal) {
-    e.u64(nv.proposal.seq);
-    e.fixed(nv.proposal.req_digest);
-    e.fixed(nv.proposal.result_digest);
+  e.boolean(nv.has_carry);
+  if (nv.has_carry) {
+    write_prepared_proof(e, nv.carry);
   }
   return e.take();
 }
@@ -375,6 +387,31 @@ std::optional<NewView> decode_new_view(ByteSpan in) {
   }
 }
 
+std::vector<Byte> encode_carried_request(const CarriedRequest& m) {
+  Encoder e;
+  e.u8(kPbftFormat);
+  e.u8(static_cast<std::uint8_t>(MsgType::kCarriedRequest));
+  write_carried_request_body(e, m);
+  return e.take();
+}
+
+std::optional<CarriedRequest> decode_carried_request(ByteSpan in) {
+  try {
+    Decoder d(in);
+    if (d.u8() != kPbftFormat) {
+      return std::nullopt;
+    }
+    if (d.u8() != static_cast<std::uint8_t>(MsgType::kCarriedRequest)) {
+      return std::nullopt;
+    }
+    CarriedRequest m = read_carried_request_body(d);
+    d.expect_end();
+    return m;
+  } catch (const tier::codec::CodecError&) {
+    return std::nullopt;
+  }
+}
+
 std::optional<MsgType> peek_msg_type(ByteSpan in) {
   try {
     Decoder d(in);
@@ -388,6 +425,7 @@ std::optional<MsgType> peek_msg_type(ByteSpan in) {
       case MsgType::kCommit:
       case MsgType::kViewChange:
       case MsgType::kNewView:
+      case MsgType::kCarriedRequest:
         return static_cast<MsgType>(t);
     }
     return std::nullopt;

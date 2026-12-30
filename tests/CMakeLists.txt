@@ -75,8 +75,8 @@ add_test(NAME tier_wallet COMMAND test_tier_wallet)
 add_executable(test_transfer_proxy test_transfer_proxy.cpp
   "${CMAKE_SOURCE_DIR}/apps/node/src/transfer_proxy.cpp")
 target_include_directories(test_transfer_proxy PRIVATE "${CMAKE_SOURCE_DIR}/apps/node/src")
-target_link_libraries(test_transfer_proxy PRIVATE tier::net tier::ledger tier::codec
-  tier::crypto tier::core tier::options)
+target_link_libraries(test_transfer_proxy PRIVATE tier::net tier::ledger tier::consensus
+  tier::codec tier::crypto tier::core tier::options)
 add_test(NAME transfer_proxy COMMAND test_transfer_proxy)
 
 add_executable(test_ed25519_strict test_ed25519_strict.cpp)
@@ -148,7 +148,7 @@ add_test(NAME keeper COMMAND test_keeper)
 
 # Shard consensus (libs/consensus) M2: minimal PBFT over an in-memory network.
 add_executable(test_pbft test_pbft.cpp)
-target_link_libraries(test_pbft PRIVATE tier::consensus tier::ledger tier::codec tier::crypto tier::options)
+target_link_libraries(test_pbft PRIVATE tier::consensus tier::ledger tier::net tier::codec tier::crypto tier::options)
 add_test(NAME pbft COMMAND test_pbft)
 
 # M3/M4 end to end: multisig module under a PBFT shard authorizing an MDA-coin

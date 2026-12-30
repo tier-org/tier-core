@@ -33,8 +33,18 @@ inline constexpr std::string_view kPbftDomain = "tier-pbft-v1";
 
 // A shard is a small committee; reuse the committee bound (64).
 inline constexpr std::size_t kMaxShardMembers = tier::codec::kMaxCommitteeMembers;
-// Upper bound on a single ordered request's encoded size.
-inline constexpr std::size_t kMaxRequestBytes = std::size_t{64} * 1024;
+// Upper bound on a single ordered request's encoded size: what leaves a
+// PrePrepare (kPrePrepareOverhead bytes beside its request) and the shard's
+// two-byte framing within one 64 KiB transport frame. Every other PBFT message
+// is bounded without the request (a view change carries its digest, the
+// request goes alone in a CarriedRequest), so the bound does not depend on the
+// committee's size.
+inline constexpr std::size_t kTransportFrameBytes = std::size_t{64} * 1024;
+inline constexpr std::size_t kShardFraming = 2;
+inline constexpr std::size_t kPrePrepareOverhead =
+    1 + 1 + 8 + 32 + 8 + 8 + 2 + 4 + 32 + 32 + 64;
+inline constexpr std::size_t kMaxRequestBytes =
+    kTransportFrameBytes - kShardFraming - kPrePrepareOverhead;
 
 // Message kind, also the domain-separation byte in signing preimages. Values are
 // wire-stable.
@@ -44,6 +54,7 @@ enum class MsgType : std::uint8_t {
   kCommit = 2,
   kViewChange = 3,
   kNewView = 4,
+  kCarriedRequest = 5,
 };
 
 // Preimage a replica signs for a PrePrepare / Prepare / Commit. Binds the
@@ -105,11 +116,11 @@ struct Commit {
 // slot `seq`. `prepares` holds >= quorum distinct (member index, Prepare
 // signature) pairs, each signature over
 // pbft_signing_input(committee_hash, prepared_view, seq, kPrepare, req_digest,
-// result_digest).
+// result_digest). The request itself is named by its digest only; its bytes
+// travel to the next leader in a CarriedRequest.
 struct PreparedProof {
   std::uint64_t prepared_view = 0;
   std::uint64_t seq = 0;
-  std::vector<Byte> request;
   Digest256 req_digest{};
   Digest256 result_digest{};
   std::vector<std::pair<std::uint16_t, Signature>> prepares;
@@ -118,6 +129,9 @@ struct PreparedProof {
 // A replica's vote to abandon the current view for `new_view`. Carries the
 // replica's last committed seq and, if it had prepared a value for the next
 // (uncommitted) slot, the proof, so a new leader can safely carry it forward.
+// Inside a NewView a view-change carries its claim (the proof's summary, which
+// its signature covers) without the prepares: the NewView holds the one proof
+// that decides what is carried.
 struct ViewChange {
   std::uint64_t committee_number = 0;
   Digest256 committee_hash{};
@@ -129,18 +143,31 @@ struct ViewChange {
   Signature sig{};         // over viewchange_signing_input(..)
 };
 
-// The new leader's view installation: >= quorum ViewChange messages as proof,
-// plus the re-proposed PrePrepare for the carried-forward slot (if any value was
-// prepared among the view-changes).
+// The new leader's view installation: >= quorum ViewChange messages (each
+// without its prepares) and, when any of them claims a prepared value for the
+// carried slot, the proof of the highest such claim - the value the new view
+// must carry. The leader then proposes that value in an ordinary PrePrepare of
+// the new view; replicas accept no other for the carried slot. Its size does
+// not depend on the request's.
 struct NewView {
   std::uint64_t committee_number = 0;
   Digest256 committee_hash{};
   std::uint64_t new_view = 0;
   std::uint16_t sender_index = 0;  // = new_view % n (the new leader)
   std::vector<ViewChange> view_changes;
-  bool has_proposal = false;
-  PrePrepare proposal;  // meaningful only if has_proposal
+  bool has_carry = false;
+  PreparedProof carry;  // meaningful only if has_carry
   Signature sig{};      // over newview_signing_input(..)
+};
+
+// The bytes of a prepared request, sent with a view-change to the leader of
+// `new_view` (who must propose it and may not hold it). Unsigned: it is taken
+// only when sha256(request) is a digest a received view-change claims.
+struct CarriedRequest {
+  std::uint64_t committee_number = 0;
+  Digest256 committee_hash{};
+  std::uint64_t new_view = 0;
+  std::vector<Byte> request;
 };
 
 // Preimage signed for a ViewChange: binds committee, new_view, sender, last
@@ -149,7 +176,7 @@ struct NewView {
 [[nodiscard]] std::vector<Byte> viewchange_signing_input(const ViewChange& vc);
 
 // Preimage signed for a NewView: binds committee, new_view, sender, a hash over
-// the carried ViewChange set, and the proposal summary (if present).
+// the carried ViewChange set, and the carry proof (if present).
 [[nodiscard]] std::vector<Byte> newview_signing_input(const NewView& nv);
 
 // --- Codecs (strict) -------------------------------------------------------
@@ -168,6 +195,9 @@ struct NewView {
 
 [[nodiscard]] std::vector<Byte> encode_new_view(const NewView& m);
 [[nodiscard]] std::optional<NewView> decode_new_view(ByteSpan in);
+
+[[nodiscard]] std::vector<Byte> encode_carried_request(const CarriedRequest& m);
+[[nodiscard]] std::optional<CarriedRequest> decode_carried_request(ByteSpan in);
 
 // A framed PBFT message is [kPbftFormat:1][MsgType:1][body...]; these peek the
 // type and dispatch. encode_* above each emit the full framed message.
