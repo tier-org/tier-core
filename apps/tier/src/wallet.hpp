@@ -232,7 +232,9 @@ void note_executed_part(Wallet& w, const tier::crypto::Digest256& mda,
 std::optional<std::uint32_t> ingest_multisig_commit(Wallet& w, const tier::crypto::Digest256& mda,
                                                     const std::vector<std::uint8_t>& parcel);
 
-// Approvals of `subject` among the votes the wallet holds, valid under `cfg`.
+// Approvals of `subject` among the votes the wallet holds, valid under `cfg`:
+// at most cfg's threshold of them, as that is all a request needs (every one
+// more is 66 bytes in a request that must fit one 64 KiB frame).
 [[nodiscard]] std::vector<tier::modules::multisig::Approval> approvals_of(
     const tier::crypto::Digest256& network_id, const tier::cli::WalletStore& store, const tier::modules::multisig::ConfigView& cfg,
     const tier::crypto::Digest256& subject);

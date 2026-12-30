@@ -131,7 +131,7 @@ add_test(NAME state_substrate COMMAND test_state_substrate)
 
 # Multisig module v2 (libs/modules/multisig): proposals, votes, execution.
 add_executable(test_multisig_module test_multisig_module.cpp)
-target_link_libraries(test_multisig_module PRIVATE tier::module_multisig tier::state tier::ledger tier::codec tier::crypto tier::options)
+target_link_libraries(test_multisig_module PRIVATE tier::module_multisig tier::state tier::ledger tier::consensus tier::net tier::codec tier::crypto tier::options)
 add_test(NAME multisig_module COMMAND test_multisig_module)
 
 # Asset registry (libs/modules/assets) under the system registry

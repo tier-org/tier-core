@@ -14,6 +14,9 @@
 #include <vector>
 
 #include "tier/codec/coin.hpp"
+#include "tier/consensus/pbft_messages.hpp"
+#include "tier/ledger/payment_wire.hpp"
+#include "tier/net/framing.hpp"
 #include "tier/codec/committee.hpp"
 #include "tier/codec/transfer.hpp"
 #include "tier/crypto/hash.hpp"
@@ -570,6 +573,85 @@ void test_coordination() {
         "rotation proposal: its subject is the registry's rotate digest");
 }
 
+// What a multisig at the limits puts on the wire: kMaxMembers signers and a
+// threshold of all of them. Each request must fit one frame (and a registry
+// request the shard's request bound), or the multisig could be created but
+// never changed or spent. Prints the sizes it measures.
+void test_sizes_at_limits() {
+  constexpr std::size_t kFrame = tier::net::framing::kMaxFrameLen;
+  const std::size_t n = ms::kMaxMembers;
+  ms::SignerConfig cfg;
+  cfg.threshold = static_cast<std::uint16_t>(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    tier::crypto::Ed25519PublicKey k{};
+    k[0] = static_cast<Byte>(i & 0xFF);
+    k[1] = static_cast<Byte>(i >> 8);
+    cfg.members.push_back(k);
+  }
+  check(ms::valid_config(cfg), "limits: kMaxMembers signers, threshold all, is valid");
+  std::vector<ms::Approval> approvals(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    approvals[i].member = static_cast<std::uint16_t>(i);
+  }
+  Digest256 mda{};
+  mda.fill(0x77);
+
+  // Registry requests: a rotation to another full set, an executor change.
+  const auto rotate = ms::encode_rotate(mda, 0, cfg, approvals);
+  const auto assign = ms::encode_assign(mda, 0, 0, std::uint16_t{0}, approvals);
+  std::printf("limits: rotate %zu bytes, assign %zu bytes (request bound %zu)\n",
+              rotate.size(), assign.size(), tier::consensus::kMaxRequestBytes);
+  check(rotate.size() + 2 <= tier::consensus::kMaxRequestBytes && rotate.size() + 2 <= kFrame,
+        "limits: a rotation between full sets with all approvals fits a request");
+  check(assign.size() + 2 <= tier::consensus::kMaxRequestBytes,
+        "limits: an executor change with all approvals fits a request");
+
+  // A payout part at the worst: 16 inputs (the marker and 15 coins), 16
+  // outputs, every coin from a transaction whose body is as large as a body
+  // gets, certified by a committee of `committee` members, and the part
+  // carrying the anchor's body, a full Merkle path and all approvals.
+  const auto full_body = [] {
+    tier::codec::TransferBody b;
+    for (std::size_t i = 0; i < tier::codec::kMaxTransferInputs; ++i) {
+      tier::codec::InputRef in;
+      in.source = tier::codec::InputSource::transaction;
+      in.coin_id[0] = static_cast<Byte>(i + 1);
+      b.inputs.push_back(in);
+    }
+    for (std::size_t i = 0; i < tier::codec::kMaxTransferOutputs; ++i) {
+      b.outputs.push_back(tier::codec::Output{tier::codec::Owner{1, {}}, {}, 1});
+    }
+    return b;
+  };
+  const auto payout_size = [&](std::size_t committee) {
+    tier::ledger::Transfer t;
+    t.body = full_body();
+    t.witnesses.assign(t.body.inputs.size(), tier::ledger::Signature{});
+    for (std::size_t i = 0; i + 1 < tier::codec::kMaxTransferInputs; ++i) {
+      tier::ledger::InputProof proof;
+      proof.parent = full_body();
+      proof.cert.signatures.resize(committee);
+      proof.cert.signer_bitmap = committee >= 64 ? ~std::uint64_t{0}
+                                                 : (std::uint64_t{1} << committee) - 1;
+      t.input_proofs.push_back(proof);
+    }
+    ms::SpendAuth a;
+    a.kind = ms::kAuthPart;
+    a.parts = 2;
+    a.part = 1;
+    a.path.resize(32);
+    a.anchor_body = tier::codec::encode_transfer_body(full_body());
+    a.approvals = approvals;
+    t.module_auths.push_back(tier::ledger::ModuleAuth{mda, ms::encode_spend_auth(a)});
+    return tier::ledger::encode_transfer_submit(t).size();
+  };
+  const std::vector<std::size_t> committees = {4, 16, 64};
+  for (const std::size_t c : committees) {
+    std::printf("limits: payout part, committee %zu: %zu bytes (frame %zu)\n", c,
+                payout_size(c), kFrame);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -577,6 +659,7 @@ int main() {
   test_intents();
   test_spend();
   test_coordination();
+  test_sizes_at_limits();
   if (g_failures == 0) {
     std::puts("multisig_module: all checks passed");
   }

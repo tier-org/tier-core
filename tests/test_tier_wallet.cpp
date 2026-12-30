@@ -435,6 +435,14 @@ void run_multisig(const fs::path& dir) {
   }
   const auto approvals = tier::client::approvals_of(c.version.network_id, w1->store, *cfg, subject);
   check(approvals.size() == 2, "two valid approvals collected");
+  {
+    // Only the threshold goes into a request: with a threshold of 1 the two
+    // votes give one approval.
+    ms::ConfigView low = *cfg;
+    low.signers.threshold = 1;
+    check(tier::client::approvals_of(c.version.network_id, w1->store, low, subject).size() == 1,
+          "approvals are cut at the threshold");
+  }
 
   // Not the executor: refused.
   check(!tier::client::plan_multisig_part(*w2, *cfg, p, pays, 0, approvals, {}, m2, err),

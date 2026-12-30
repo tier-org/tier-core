@@ -993,6 +993,9 @@ std::vector<ms::Approval> approvals_of(const tier::crypto::Digest256& network_id
     if (v && v->approve && v->subject == subject && ms::vote_valid(network_id, *v, cfg.signers) &&
         seen.insert(v->member).second) {
       out.push_back(ms::Approval{v->member, v->sig});
+      if (out.size() >= cfg.signers.threshold) {
+        break;  // the threshold is enough: more only grows the request
+      }
     }
   }
   return out;

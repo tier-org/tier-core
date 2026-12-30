@@ -52,7 +52,7 @@ inline constexpr std::uint16_t kType = 0x0001;
 inline constexpr std::uint16_t kRegistryType = 0x0101;
 
 inline constexpr std::size_t kSaltLen = 32;
-inline constexpr std::size_t kMaxMembers = 1024;
+inline constexpr std::size_t kMaxMembers = 256;
 // Payments in one part: one transfer has 16 outputs; one stays for change.
 inline constexpr std::size_t kMaxPartOutputs = tier::codec::kMaxTransferOutputs - 1;
 
