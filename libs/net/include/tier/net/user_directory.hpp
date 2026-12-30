@@ -21,7 +21,12 @@
 namespace tier::net {
 
 inline constexpr std::size_t kDefaultMaxDirectoryUsers = 100000;
-inline constexpr std::size_t kMaxDevicesPerUser = 64;
+// Devices one user may have enrolled on a node at a time. Each device keeps a
+// credential (up to kMaxDeviceCredential bytes), so this times
+// kDefaultMaxDirectoryUsers bounds the directory's memory (about 0.4 GB at
+// worst). The lookup codec still reads up to 64 (tier::msg), so answers from
+// nodes with the former bound stay readable.
+inline constexpr std::size_t kMaxDevicesPerUser = 16;
 
 class UserDirectory {
  public:

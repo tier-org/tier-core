@@ -137,6 +137,23 @@ int main() {
     check(ids(d, 1, 50).size() == 2, "device set stays at the cap");
   }
 
+  // The default device cap: kMaxDevicesPerUser (16) devices, the next refused.
+  {
+    UserDirectory d;
+    std::size_t enrolled = 0;
+    const std::size_t tried = tier::net::kMaxDevicesPerUser + 1;
+    for (std::size_t i = 0; i < tried; ++i) {
+      if (enroll(d, 1, static_cast<unsigned>(100 + i), 1, 100, 0)) {
+        ++enrolled;
+      }
+    }
+    check(tier::net::kMaxDevicesPerUser == 16, "the default device cap is 16");
+    check(enrolled == tier::net::kMaxDevicesPerUser,
+          "the default cap takes 16 devices and refuses the next");
+    check(ids(d, 1, 50).size() == tier::net::kMaxDevicesPerUser,
+          "all 16 resolve");
+  }
+
   // Total-user cap: a new user is refused when full of live users.
   {
     UserDirectory d(/*max_users=*/2, 8);
