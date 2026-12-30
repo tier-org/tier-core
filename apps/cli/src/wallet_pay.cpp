@@ -77,4 +77,19 @@ std::vector<std::uint8_t> record_own_commit(WalletStore& store,
   return parcel;
 }
 
+bool abandon_own_spend(WalletStore& store, const tier::crypto::Digest256& owner_id,
+                       const std::string& tx_hash) {
+  std::string tx = tx_hash;
+  for (char& ch : tx) {
+    if (ch >= 'A' && ch <= 'F') {
+      ch = static_cast<char>(ch - 'A' + 'a');
+    }
+  }
+  const auto p = store.pending_spend(tx);
+  if (!p || p->owner_id != hex_of(owner_id)) {
+    return false;
+  }
+  return store.abandon_pending(tx);
+}
+
 }  // namespace tier::cli

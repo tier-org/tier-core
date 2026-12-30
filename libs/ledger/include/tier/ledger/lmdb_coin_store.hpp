@@ -15,7 +15,8 @@ namespace tier::ledger {
 
 class LmdbCoinStore final : public CoinStore {
  public:
-  // ~1 GiB virtual map cap (sparse; not preallocated on disk).
+  // The initial ~1 GiB virtual map (sparse; not preallocated on disk). A write
+  // that finds it full doubles it and is retried.
   static constexpr std::size_t kDefaultMapSize = std::size_t{1} << 30;
 
   // Open (creating if absent) a store at `path`, which names a single file (the
@@ -40,6 +41,10 @@ class LmdbCoinStore final : public CoinStore {
                                      std::size_t limit) const override;
 
  private:
+  // One attempt each; throws an internal map-full signal when the map is full.
+  bool try_lock_once(const std::vector<Digest256>& coin_ids, const Digest256& tx_hash);
+  CommitResult commit_once(const std::vector<Digest256>& coin_ids, const Digest256& tx_hash);
+
   struct Impl;
   explicit LmdbCoinStore(std::unique_ptr<Impl> impl) noexcept;
   std::unique_ptr<Impl> impl_;

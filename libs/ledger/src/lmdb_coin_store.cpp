@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -22,6 +23,40 @@ constexpr std::size_t kRecordSize = 33;  // [kind:1][tx_hash:32]
 [[noreturn]] void fail(const char* what, int rc) {
   throw std::runtime_error(std::string("ledger lmdb: ") + what + ": " +
                            mdb_strerror(rc));
+}
+
+// The map is full: the write was aborted and may be retried once the map has
+// grown (grow_map).
+struct MapFull {};
+
+// Fail on `rc`, or throw MapFull when it is MDB_MAP_FULL, which a larger map
+// cures.
+void fail_write(const char* what, int rc) {
+  if (rc == MDB_MAP_FULL) {
+    throw MapFull{};
+  }
+  fail(what, rc);
+}
+
+// Double the map. The coin table only grows (a spent coin stays spent), so a
+// fixed map would one day refuse every lock and commit, and with them every
+// vote. Called with no transaction open (the store is single-threaded and the
+// full write was aborted); the larger size is kept in the file, so a restart
+// opens it at least this large.
+void grow_map(MDB_env* env) {
+  MDB_envinfo info{};
+  int rc = mdb_env_info(env, &info);
+  if (rc != MDB_SUCCESS) {
+    fail("env_info", rc);
+  }
+  const std::size_t size = info.me_mapsize;
+  if (size > std::numeric_limits<std::size_t>::max() / 2) {
+    fail("grow map", MDB_MAP_FULL);
+  }
+  rc = mdb_env_set_mapsize(env, size * 2);
+  if (rc != MDB_SUCCESS) {
+    fail("grow map", rc);
+  }
 }
 
 MDB_val key_val(std::array<Byte, 32>& key) {
@@ -132,6 +167,17 @@ LockState LmdbCoinStore::lock_state(const Digest256& coin_id) const {
 
 bool LmdbCoinStore::try_lock(const std::vector<Digest256>& coin_ids,
                              const Digest256& tx_hash) {
+  for (;;) {
+    try {
+      return try_lock_once(coin_ids, tx_hash);
+    } catch (const MapFull&) {
+      grow_map(impl_->env);
+    }
+  }
+}
+
+bool LmdbCoinStore::try_lock_once(const std::vector<Digest256>& coin_ids,
+                                  const Digest256& tx_hash) {
   MDB_txn* txn = nullptr;
   int rc = mdb_txn_begin(impl_->env, nullptr, 0, &txn);
   if (rc != MDB_SUCCESS) {
@@ -157,7 +203,7 @@ bool LmdbCoinStore::try_lock(const std::vector<Digest256>& coin_ids,
       rc = mdb_put(txn, impl_->dbi, &k, &nv, 0);
       if (rc != MDB_SUCCESS) {
         mdb_txn_abort(txn);
-        fail("put(lock)", rc);
+        fail_write("put(lock)", rc);
       }
     } else {
       mdb_txn_abort(txn);
@@ -166,7 +212,7 @@ bool LmdbCoinStore::try_lock(const std::vector<Digest256>& coin_ids,
   }
   rc = mdb_txn_commit(txn);  // durable: fsync before the caller emits its vote
   if (rc != MDB_SUCCESS) {
-    fail("txn_commit(lock)", rc);
+    fail_write("txn_commit(lock)", rc);
   }
   return true;
 }
@@ -265,6 +311,17 @@ SpentPage LmdbCoinStore::spent_page(const std::optional<Digest256>& after,
 
 CommitResult LmdbCoinStore::commit(const std::vector<Digest256>& coin_ids,
                                    const Digest256& tx_hash) {
+  for (;;) {
+    try {
+      return commit_once(coin_ids, tx_hash);
+    } catch (const MapFull&) {
+      grow_map(impl_->env);
+    }
+  }
+}
+
+CommitResult LmdbCoinStore::commit_once(const std::vector<Digest256>& coin_ids,
+                                        const Digest256& tx_hash) {
   MDB_txn* txn = nullptr;
   int rc = mdb_txn_begin(impl_->env, nullptr, 0, &txn);
   if (rc != MDB_SUCCESS) {
@@ -294,12 +351,12 @@ CommitResult LmdbCoinStore::commit(const std::vector<Digest256>& coin_ids,
     rc = mdb_put(txn, impl_->dbi, &k, &nv, 0);
     if (rc != MDB_SUCCESS) {
       mdb_txn_abort(txn);
-      fail("put(commit)", rc);
+      fail_write("put(commit)", rc);
     }
   }
   rc = mdb_txn_commit(txn);
   if (rc != MDB_SUCCESS) {
-    fail("txn_commit(commit)", rc);
+    fail_write("txn_commit(commit)", rc);
   }
   return result;
 }

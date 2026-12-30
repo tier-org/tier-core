@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "gateway_server.hpp"
+#include "mailbox.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/gateway/protocol.hpp"
 
@@ -553,6 +554,13 @@ void run_backlog(const std::string& sock, const std::string& mbox) {
   }
   const int c = dial(sock);
   check(handshake(gw, c, carol), "backlog: carol authenticated");
+  // A client of this node (as every tier client registers on connect): its
+  // queue outlives its connection.
+  {
+    Register r;
+    r.record = {0x61};
+    send_msg(c, r);
+  }
   send_msg(c, Subscribe{});
   send_msg(c, Subscribe{});
   send_msg(c, Subscribe{});
@@ -659,6 +667,74 @@ void run_limits(const std::string& sock, const std::string& mbox) {
   for (int i = 0; i < 5; ++i) gw.poll();
 }
 
+// A queue for a client that never registered lives only while it is attached:
+// its last connection takes it, and a restart drops any left. A registered
+// client's queue stays. (Otherwise fresh keys, each attached once, would each
+// keep a full queue.)
+void run_unregistered_queue(const std::string& sock, const std::string& mbox) {
+  const auto alice = tier::crypto::NodeIdentity::generate();  // registers
+  const auto bob = tier::crypto::NodeIdentity::generate();    // sends
+  const auto dave = tier::crypto::NodeIdentity::generate();   // attached only
+  const auto erin = tier::crypto::NodeIdentity::generate();   // never attached
+  const auto fay = tier::crypto::NodeIdentity::generate();    // delegates only
+  const auto pk = [](const tier::crypto::NodeIdentity& id) {
+    Pubkey p{};
+    std::copy(id.public_key().begin(), id.public_key().end(), p.begin());
+    return p;
+  };
+  const auto queued = [&](const Pubkey& p) {
+    auto store = tier::node::MailboxStore::open(mbox);
+    return store ? store->count(std::span<const Byte>(p.data(), p.size())) : 999;
+  };
+  const auto send_to = [](int fd, const Pubkey& to) {
+    SendSealed ss;
+    ss.recipient = to;
+    ss.sealed = {0x01, 0x02, 0x03};
+    send_msg(fd, ss);
+  };
+  {
+    tier::node::GatewayServer gw(sock, mbox);
+    gw.on_delegate([](const Pubkey&, std::span<const Byte>) { return true; });
+    const int f = dial(sock);
+    check(handshake(gw, f, fay), "unregistered: fay authenticated");
+    send_msg(f, Delegate{{0x01}});
+    const int a = dial(sock);
+    check(handshake(gw, a, alice), "unregistered: alice authenticated");
+    Register r;
+    r.record = {0x51};
+    send_msg(a, r);
+    const int d = dial(sock);
+    check(handshake(gw, d, dave), "unregistered: dave authenticated");
+    const int b = dial(sock);
+    check(handshake(gw, b, bob), "unregistered: bob authenticated");
+    send_to(b, pk(alice));
+    send_to(b, pk(dave));
+    send_to(b, pk(erin));
+    send_to(b, pk(fay));
+    for (int i = 0; i < 10; ++i) gw.poll();
+    check(queued(pk(alice)) == 1 && queued(pk(dave)) == 1 && queued(pk(erin)) == 1,
+          "unregistered: each recipient has its message queued");
+    ::close(d);
+    for (int i = 0; i < 10; ++i) gw.poll();
+    check(queued(pk(dave)) == 0, "unregistered: the queue goes with its last connection");
+    ::close(a);
+    for (int i = 0; i < 10; ++i) gw.poll();
+    check(queued(pk(alice)) == 1, "unregistered: a registered client's queue stays");
+    ::close(f);
+    for (int i = 0; i < 10; ++i) gw.poll();
+    check(queued(pk(fay)) == 1, "unregistered: a delegated client's queue stays");
+    ::close(b);
+    for (int i = 0; i < 10; ++i) gw.poll();
+  }
+  std::filesystem::remove(sock);
+  {
+    tier::node::GatewayServer gw(sock, mbox);
+    check(queued(pk(erin)) == 0, "unregistered: a restart drops a queue nobody registered");
+    check(queued(pk(alice)) == 1 && queued(pk(fay)) == 1,
+          "unregistered: and keeps the queues of registered and delegated clients");
+  }
+}
+
 void cleanup(const std::string& sock, const std::string& mbox) {
   std::filesystem::remove(sock);
   std::filesystem::remove(mbox);
@@ -686,6 +762,8 @@ int main() {
   run_backlog(sock, mbox);
   cleanup(sock, mbox);
   run_limits(sock, mbox);
+  cleanup(sock, mbox);
+  run_unregistered_queue(sock, mbox);
   cleanup(sock, mbox);
   if (g_failures == 0) {
     std::puts("gateway_server: all checks passed");

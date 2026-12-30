@@ -17,13 +17,19 @@
 namespace tier::net {
 
 inline constexpr std::size_t kDefaultMaxPresenceEntries = 100000;
+// How long a presence record lives: a node signs its record for this long and
+// re-registers well before it runs out. The registry keeps a record no longer
+// than this past its arrival, whatever expiry its owner signed, so a record
+// signed to expire in years cannot hold a table slot that long.
+inline constexpr std::uint64_t kPresenceTtlSeconds = 300;
 
 class PresenceRegistry {
  public:
   PresenceRegistry() = default;
   explicit PresenceRegistry(std::size_t max_entries) : max_entries_(max_entries) {}
 
-  // Store (or refresh) the record for `id`. Rejects a record whose incarnation
+  // Store (or refresh) the record for `id`, kept until `expiry_unix` but no
+  // later than kPresenceTtlSeconds after `now_unix`. Rejects a record whose incarnation
   // is not newer than the one already held for that id, and - when the table is
   // full of unexpired entries and `id` is new - rejects rather than evict a
   // live entry. `now_unix` lets a full table make room by dropping expired

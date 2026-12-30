@@ -98,29 +98,30 @@ void test_guard() {
   using std::chrono::milliseconds;
   using std::chrono::seconds;
   const auto t0 = std::chrono::steady_clock::now();
+  const auto kComm = pid(500);  // the communicator that relays the signals
 
   {
     Guard g;
-    check(!g.allow_signal(pid(1), false, false, t0),
+    check(!g.allow_signal(kComm, pid(1), false, false, t0),
           "a signal not from a communicator makes no dial");
-    check(g.allow_signal(pid(1), false, true, t0), "a communicator's initiate dials");
-    check(!g.allow_signal(pid(1), false, true, t0 + milliseconds(1900)),
+    check(g.allow_signal(kComm, pid(1), false, true, t0), "a communicator's initiate dials");
+    check(!g.allow_signal(kComm, pid(1), false, true, t0 + milliseconds(1900)),
           "a repeated initiate from one origin is refused within the interval");
-    check(g.allow_signal(pid(1), false, true, t0 + Guard::kRepeatInterval),
+    check(g.allow_signal(kComm, pid(1), false, true, t0 + Guard::kRepeatInterval),
           "an initiate after the interval dials again");
   }
   {
     Guard g;
-    check(!g.allow_signal(pid(2), true, true, t0), "an unasked respond makes no dial");
+    check(!g.allow_signal(kComm, pid(2), true, true, t0), "an unasked respond makes no dial");
     g.note_initiated(pid(2), t0);
-    check(!g.allow_signal(pid(3), true, true, t0),
+    check(!g.allow_signal(kComm, pid(3), true, true, t0),
           "a respond from a peer we did not ask makes no dial");
-    check(g.allow_signal(pid(2), true, true, t0 + seconds(1)),
+    check(g.allow_signal(kComm, pid(2), true, true, t0 + seconds(1)),
           "a respond to our initiate dials");
-    check(!g.allow_signal(pid(2), true, true, t0 + seconds(2)),
+    check(!g.allow_signal(kComm, pid(2), true, true, t0 + seconds(2)),
           "one respond per initiate");
     g.note_initiated(pid(2), t0);
-    check(!g.allow_signal(pid(2), true, true, t0 + Guard::kRespondWindow + seconds(1)),
+    check(!g.allow_signal(kComm, pid(2), true, true, t0 + Guard::kRespondWindow + seconds(1)),
           "a respond after the window makes no dial");
   }
   {
@@ -128,13 +129,52 @@ void test_guard() {
     std::size_t allowed = 0;
     const std::size_t sent = Guard::kDialsPerSecond + 5;
     for (std::size_t i = 0; i < sent; ++i) {
-      if (g.allow_signal(pid(static_cast<unsigned>(100 + i)), false, true, t0)) {
+      // Each from its own communicator, so only the overall budget limits.
+      if (g.allow_signal(pid(static_cast<unsigned>(600 + i)),
+                         pid(static_cast<unsigned>(100 + i)), false, true, t0)) {
         ++allowed;
       }
     }
     check(allowed == Guard::kDialsPerSecond, "at most kDialsPerSecond dials a second");
-    check(g.allow_signal(pid(999), false, true, t0 + seconds(1)),
+    check(g.allow_signal(kComm, pid(999), false, true, t0 + seconds(1)),
           "dials resume the next second");
+    // Initiates that used up the budget do not crowd out the respond to our
+    // own initiate.
+    Guard h;
+    h.note_initiated(pid(7), t0);
+    for (std::size_t i = 0; i < sent; ++i) {
+      (void)h.allow_signal(kComm, pid(static_cast<unsigned>(100 + i)), false, true, t0);
+    }
+    check(h.allow_signal(kComm, pid(7), true, true, t0),
+          "a respond to our initiate dials with the budget used up");
+  }
+  {
+    // One sender gets kDialsPerSender of the budget; what it is refused takes
+    // nothing from the others.
+    Guard g;
+    std::size_t mine = 0;
+    const std::size_t sent = Guard::kDialsPerSecond + 5;
+    for (std::size_t i = 0; i < sent; ++i) {
+      if (g.allow_signal(kComm, pid(static_cast<unsigned>(100 + i)), false, true, t0)) {
+        ++mine;
+      }
+    }
+    check(mine == Guard::kDialsPerSender, "at most kDialsPerSender dials from one sender");
+    std::size_t others = 0;
+    for (std::size_t i = 0; i < sent; ++i) {
+      if (g.allow_signal(pid(static_cast<unsigned>(600 + i)),
+                         pid(static_cast<unsigned>(300 + i)), false, true, t0)) {
+        ++others;
+      }
+    }
+    check(others == Guard::kDialsPerSecond - Guard::kDialsPerSender,
+          "the other senders keep the rest of the budget");
+    check(g.allow_signal(kComm, pid(900), false, true, t0 + seconds(1)),
+          "the sender's share resumes the next second");
+    check(Guard::kDialsPerSender * tier::net::kPresenceReplicas >= Guard::kDialsPerSecond,
+          "the responsible communicators together reach the whole budget");
+    g.prune(t0 + Guard::kRespondWindow + seconds(2));
+    check(g.size() == 0, "prune forgets the sender shares");
   }
   {
     Guard g;

@@ -76,6 +76,32 @@ GatewayServer::GatewayServer(const std::string& socket_path,
   for (const auto& pk : mailbox_.record_pubkeys()) {
     local_registered_.insert(pk);
   }
+  for (const auto& d : mailbox_.delegations()) {
+    delegated_.insert(d.pubkey);
+  }
+  // A queue for a client that never registered lives only while it is
+  // attached (release_session): nobody is attached yet.
+  (void)mailbox_.drop_unregistered();
+}
+
+void GatewayServer::release_session(ConnId id, const gateway::Pubkey& pubkey) {
+  const auto oit = online_.find(pubkey);
+  if (oit == online_.end()) {
+    return;
+  }
+  oit->second.erase(id);
+  if (!oit->second.empty()) {
+    return;
+  }
+  online_.erase(oit);
+  // A client that keeps neither a record (Register) nor a delegation here is
+  // local only while attached, so its queue goes with its last connection:
+  // otherwise fresh keys, each attached once, would each keep a full queue
+  // (any key can attach). A client of this node keeps its queue to collect
+  // later.
+  if (local_registered_.count(pubkey) == 0 && delegated_.count(pubkey) == 0) {
+    (void)mailbox_.drop(span_of(pubkey));
+  }
 }
 
 void GatewayServer::reply(ConnId id, const gateway::Message& m) {
@@ -132,13 +158,7 @@ void GatewayServer::on_close(ConnId id) {
   const auto it = sessions_.find(id);
   if (it != sessions_.end()) {
     if (it->second.authed) {
-      const auto oit = online_.find(it->second.pubkey);
-      if (oit != online_.end()) {
-        oit->second.erase(id);
-        if (oit->second.empty()) {
-          online_.erase(oit);
-        }
-      }
+      release_session(id, it->second.pubkey);
     }
     sessions_.erase(it);
   }
@@ -158,12 +178,7 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
         using T = std::decay_t<decltype(msg)>;
         if constexpr (std::is_same_v<T, gateway::Hello>) {
           if (s.authed) {  // re-handshake: drop the old identity's entry
-            if (const auto oit = online_.find(s.pubkey); oit != online_.end()) {
-              oit->second.erase(id);
-              if (oit->second.empty()) {
-                online_.erase(oit);
-              }
-            }
+            release_session(id, s.pubkey);
           }
           s.pubkey = msg.pubkey;
           s.authed = false;
@@ -276,7 +291,9 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
             reply(id, gateway::Error{kErrDelegate, "delegation refused"});
             return;
           }
-          (void)mailbox_.put_delegation(span_of(s.pubkey), msg.credential);
+          if (mailbox_.put_delegation(span_of(s.pubkey), msg.credential)) {
+            delegated_.insert(s.pubkey);
+          }
         } else if constexpr (std::is_same_v<T, gateway::Subscribe>) {
           if (!s.authed) {
             reply(id, gateway::Error{kErrUnauthenticated, "auth first"});

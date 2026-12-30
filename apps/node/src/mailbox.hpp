@@ -75,6 +75,13 @@ class MailboxStore {
   [[nodiscard]] bool ack(std::span<const std::uint8_t> recipient,
                          const MailId& id);
 
+  // Drop every message queued for `recipient`; returns how many.
+  std::size_t drop(std::span<const std::uint8_t> recipient);
+  // Drop every message queued for a recipient that keeps neither a record nor
+  // a delegation here (put_record, put_delegation): such a queue lives only
+  // while its recipient is attached.
+  std::size_t drop_unregistered();
+
   // How many messages are queued for `recipient`.
   [[nodiscard]] std::size_t count(std::span<const std::uint8_t> recipient) const;
 

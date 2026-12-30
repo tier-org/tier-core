@@ -66,8 +66,8 @@ tier::core::PeerId pid(unsigned n) {
 
 Report v4_report(const std::string& from, const std::string& addr) {
   Report r;
-  r.network = Node::address_network(from).value_or("");
   r.v4 = addr;
+  r.v4_network = Node::address_network(from).value_or("");
   return r;
 }
 
@@ -142,6 +142,7 @@ void address_selection() {
   {
     Report rep = v4_report("198.51.100.1:7777", kReal);
     rep.v6 = "[2001:db8::7]:7777";
+    rep.v6_network = "6:20010db80001";
     Reports r{{pid(1), rep}};
     check(Node::advertised_addresses(r, kWildcard) ==
               std::vector<std::string>({kReal, "[2001:db8::7]:7777"}),
@@ -154,6 +155,7 @@ void address_selection() {
     const auto t = std::chrono::steady_clock::now();
     Report g1 = v4_report("198.51.100.1:7777", "203.0.113.1:7777");
     g1.v6 = "[2001:db8::7]:7777";
+    g1.v6_network = "6:20010db80001";
     g1.gone_since = t;
     Report g2 = v4_report("192.0.2.1:7777", "203.0.113.1:7777");
     g2.gone_since = t;
@@ -171,12 +173,15 @@ void address_selection() {
     Reports r{{pid(1), v4_report("198.51.100.1:7777", kReal)},
               {pid(2), v4_report("192.0.2.1:7777", kReal)}};
     const std::set<tier::core::PeerId> live{pid(1)};
-    Node::age_address_reports(r, live, t0);
+    check(Node::age_address_reports(r, live, t0), "marking a report gone is a change");
     check(r.size() == 2 && !r[pid(1)].gone_since && r[pid(2)].gone_since == t0,
           "a disconnected peer's report is marked gone");
-    Node::age_address_reports(r, live, t0 + Node::kAddressReportTtl - std::chrono::seconds(1));
+    check(!Node::age_address_reports(r, live,
+                                     t0 + Node::kAddressReportTtl - std::chrono::seconds(1)),
+          "nothing changes within the ttl");
     check(r.count(pid(2)) == 1, "a gone report is kept within the ttl");
-    Node::age_address_reports(r, live, t0 + Node::kAddressReportTtl);
+    check(Node::age_address_reports(r, live, t0 + Node::kAddressReportTtl),
+          "dropping a report is a change");
     check(r.count(pid(2)) == 0 && r.count(pid(1)) == 1, "a gone report is dropped after the ttl");
   }
   // Churned ids: at most kMaxGoneAddressReports gone reports, the oldest go.
@@ -200,11 +205,41 @@ void address_selection() {
 
 }  // namespace
 
+// Re-signing for a new address set is paced: a change within the interval is
+// owed, not lost, and goes once the interval is over.
+void address_pacing() {
+  using Pacer = Node::AddressPacer;
+  const auto t0 = std::chrono::steady_clock::now();
+  Pacer p;
+  check(p.try_now(t0), "the first re-sign goes at once");
+  check(!p.owed_due(t0), "nothing is owed after it");
+  check(!p.try_now(t0 + std::chrono::seconds(1)), "a change within the interval waits");
+  check(!p.owed_due(t0 + Pacer::kInterval - std::chrono::seconds(1)),
+        "the owed re-sign waits out the interval");
+  check(p.owed_due(t0 + Pacer::kInterval), "and is due once it is over");
+  check(p.try_now(t0 + Pacer::kInterval), "then it goes");
+  check(!p.owed_due(t0 + Pacer::kInterval * 3), "and nothing is owed any more");
+  // A flipping reporter: many changes in one interval make one re-sign.
+  Pacer q;
+  std::size_t signed_count = 0;
+  const std::size_t flips = 50;
+  for (std::size_t i = 0; i < flips; ++i) {
+    const auto t = t0 + std::chrono::milliseconds(100 * static_cast<long>(i));
+    if (q.try_now(t)) {
+      ++signed_count;
+    }
+  }
+  check(signed_count == 1, "flips within one interval make one re-sign");
+  q.settle();
+  check(!q.owed_due(t0 + Pacer::kInterval * 2), "a settled change is no longer owed");
+}
+
 int main() {
   using tier::core::Role;
 
   codec_roundtrip();
   address_selection();
+  address_pacing();
 
   // Same star bootstrap as the gossip test - B and C only dial the seed A - but
   // here we require an actual full mesh: once B and C learn each other's real

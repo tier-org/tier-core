@@ -2,6 +2,7 @@
 // semantics as the in-memory store, plus persistence across reopen - a lock and
 // a spend must survive closing and reopening the database.
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -127,10 +128,64 @@ void test_spent_paging() {
 
 }  // namespace
 
+// The coin table only grows, so a full map must grow rather than refuse every
+// lock and commit (and with them every vote). Start from a map far too small
+// for the coins locked and spent here.
+void test_map_grows() {
+  const auto path = temp_db_path();
+  remove_db(path);
+  constexpr std::size_t kSmallMap = std::size_t{64} * 1024;
+  constexpr std::size_t kCoins = 4000;
+  constexpr std::size_t kBatch = 100;
+  const auto coin = [](std::size_t i) {
+    Digest256 x{};
+    x[0] = static_cast<tier::crypto::Byte>(i >> 8);
+    x[1] = static_cast<tier::crypto::Byte>(i & 0xFF);
+    x[2] = 0xC0;
+    return x;
+  };
+  bool ok = true;
+  {
+    auto store = tier::ledger::LmdbCoinStore::open(path, kSmallMap);
+    for (std::size_t b = 0; b < kCoins / kBatch; ++b) {
+      std::vector<Digest256> ids;
+      for (std::size_t i = b * kBatch; i < (b + 1) * kBatch; ++i) {
+        ids.push_back(coin(i));
+      }
+      const Digest256 tx = d(static_cast<tier::crypto::Byte>(b + 1));
+      try {
+        ok = ok && store->try_lock(ids, tx);
+        ok = ok && store->commit(ids, tx).committed;
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "batch %zu of %zu: %s\n", b + 1, kCoins / kBatch, e.what());
+        ok = false;
+        break;
+      }
+    }
+  }
+  check(ok, "locks and commits past the initial map size succeed");
+  {
+    // Reopened with the small size again: the grown file is kept whole.
+    auto store = tier::ledger::LmdbCoinStore::open(path, kSmallMap);
+    const auto last = store->lock_state(coin(kCoins - 1));
+    check(last.kind == tier::ledger::CoinLock::spent, "the last coin is spent after a reopen");
+    bool more_ok = true;
+    try {
+      more_ok = store->try_lock({coin(kCoins)}, d(0xEE));
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "lock after reopen: %s\n", e.what());
+      more_ok = false;
+    }
+    check(more_ok, "and the store still takes writes");
+  }
+  remove_db(path);
+}
+
 int main() {
   test_semantics();
   test_persistence();
   test_spent_paging();
+  test_map_grows();
   if (g_failures == 0) {
     std::puts("ledger_lmdb: all checks passed");
   }

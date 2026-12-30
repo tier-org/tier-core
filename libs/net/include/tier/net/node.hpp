@@ -355,15 +355,18 @@ class Node {
       std::chrono::steady_clock::time_point now,
       std::chrono::steady_clock::duration retry);
 
-  // One reporting peer's view of where it sees us (observed_addr): the network
-  // it reports from and at most one address per family, a later report of a
+  // One reporting peer's view of where it sees us (observed_addr): at most one
+  // address per family, each with the network it was reported from (a peer
+  // sees our address of a family only over a connection of that family, so
+  // that is the reporter's network in that family), a later report of a
   // family replacing the earlier one. `gone_since` is set while no connection
   // to the reporter is live; such a report is kept for kAddressReportTtl as a
   // fallback for a family no live peer reports, then dropped.
   struct AddressReport {
-    std::string network;  // the reporter's network, see address_network
-    std::string v4;       // empty: none reported
+    std::string v4;          // empty: none reported
+    std::string v4_network;  // the reporter's network, see address_network
     std::string v6;
+    std::string v6_network;
     std::optional<std::chrono::steady_clock::time_point> gone_since;
   };
   // At most this many addresses of one family are advertised (two families
@@ -398,11 +401,32 @@ class Node {
 
   // Mark the reports of peers with no live connection as gone, drop those gone
   // for kAddressReportTtl and the oldest past kMaxGoneAddressReports (static,
-  // exposed for testing).
-  static void age_address_reports(
+  // exposed for testing). True if any report changed.
+  static bool age_address_reports(
       std::map<tier::core::PeerId, AddressReport>& reports,
       const std::set<tier::core::PeerId>& connected,
       std::chrono::steady_clock::time_point now);
+
+  // Paces re-signing our record for a new address set, so a peer flipping the
+  // address it reports cannot make us re-sign and gossip our record on every
+  // message. A change within kInterval of the last re-sign is owed, not lost:
+  // it goes once the interval is over. Pure state, exposed for testing.
+  class AddressPacer {
+   public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto kInterval = std::chrono::seconds(10);
+    // True if a re-sign may go at `now` (and it is taken as done); otherwise
+    // the change is owed.
+    bool try_now(Clock::time_point now);
+    // True once an owed re-sign may go.
+    [[nodiscard]] bool owed_due(Clock::time_point now) const;
+    // Nothing is owed any more (the set is advertised already).
+    void settle() { owed_ = false; }
+
+   private:
+    std::optional<Clock::time_point> last_;
+    bool owed_ = false;
+  };
 
   // Limits on hole punching, so a punch signal or request cannot be used to
   // make nodes dial arbitrary addresses at will (a reflection of traffic onto
@@ -418,18 +442,25 @@ class Node {
     // A respond is taken only within this long after our own initiate to its
     // origin.
     static constexpr auto kRespondWindow = std::chrono::seconds(10);
-    // At most this many punch signals per second make us dial.
+    // At most this many initiate signals per second make us dial (a respond
+    // is bounded by our own initiates instead).
     static constexpr std::size_t kDialsPerSecond = 10;
+    // Of those, at most this many from one sender: the communicator role is
+    // self-asserted, so one peer claiming it must not take the whole budget.
+    // An initiate toward us comes through our kPresenceReplicas responsible
+    // communicators, which together still reach the full budget.
+    static constexpr std::size_t kDialsPerSender = kDialsPerSecond / kPresenceReplicas;
     // A communicator relays at most this many requests per second per sender.
     static constexpr std::size_t kRelaysPerSecond = 10;
 
     // We sent an initiate toward `target`.
     void note_initiated(const tier::core::PeerId& target, Clock::time_point now);
     // Whether a signal (a respond if `respond`, else an initiate) naming
-    // `origin` may make us dial; `from_communicator`: it came from a peer our
-    // membership lists as a communicator. Counts the dial when it says yes.
-    bool allow_signal(const tier::core::PeerId& origin, bool respond,
-                      bool from_communicator, Clock::time_point now);
+    // `origin`, relayed to us by `from`, may make us dial; `from_communicator`:
+    // `from` is a communicator in our membership. Counts the dial when it says
+    // yes.
+    bool allow_signal(const tier::core::PeerId& from, const tier::core::PeerId& origin,
+                      bool respond, bool from_communicator, Clock::time_point now);
     // Whether a communicator may relay `from`'s request toward `target`.
     // Counts the relay when it says yes.
     bool allow_relay(const tier::core::PeerId& from, const tier::core::PeerId& target,
@@ -444,10 +475,12 @@ class Node {
       Clock::time_point start{};
       std::size_t count = 0;
     };
+    static bool has_room(Window& w, std::size_t limit, Clock::time_point now);
     static bool take(Window& w, std::size_t limit, Clock::time_point now);
     std::map<tier::core::PeerId, Clock::time_point> initiated_;
     std::map<tier::core::PeerId, Clock::time_point> initiates_;
     Window dials_{};
+    std::map<tier::core::PeerId, Window> sender_dials_;
     std::map<std::pair<tier::core::PeerId, tier::core::PeerId>, Clock::time_point>
         relays_;
     std::map<tier::core::PeerId, Window> relay_windows_;
@@ -540,6 +573,9 @@ class Node {
   // record if the advertised set changes (advertised_addresses).
   void handle_observed(const tier::core::PeerId& from, ConnId conn,
                        std::span<const tier::crypto::Byte> payload);
+  // Advertise what the reports now confirm: re-sign our record if the set
+  // differs from the one it carries.
+  void adopt_observed_addresses();
   // Verify a peer's signed enc_keys announce (against the identity key it
   // authenticated with) and cache its encryption keys, so we can send it
   // encrypted messages. A failed verification is dropped.
@@ -868,6 +904,7 @@ class Node {
   std::map<tier::core::PeerId, std::chrono::steady_clock::time_point> punch_grace_;
   std::map<tier::core::PeerId, std::chrono::steady_clock::time_point> punch_sent_;
   PunchGuard punch_guard_;
+  AddressPacer address_pacer_;
   std::chrono::steady_clock::time_point last_punch_prune_{};
   // Target id -> earliest time to fall back to a relay through a communicator
   // when neither the direct dial nor the hole punch has connected (set when we

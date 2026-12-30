@@ -6,6 +6,7 @@
 #include <sqlite3.h>
 #include <unistd.h>
 
+#include <array>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -335,7 +336,23 @@ int main() {
     mo.host = "m";
     mo.tier_version = "0.0.0";
     const std::string marc = (base / "mallory.tbk").string();
-    check(tier::backup::create_backup(mo, marc, nullptr, err), "symlinks: backup written");
+    std::FILE* mlog = std::tmpfile();
+    check(tier::backup::create_backup(mo, marc, mlog, err), "symlinks: backup written");
+    std::string logged;
+    if (mlog != nullptr) {
+      std::rewind(mlog);
+      std::array<char, 4096> chunk{};
+      std::size_t got = 0;
+      while ((got = std::fread(chunk.data(), 1, chunk.size(), mlog)) > 0) {
+        logged.append(chunk.data(), got);
+      }
+      std::fclose(mlog);
+    }
+    // Skipped, but not silently: the run says what it left out.
+    check(logged.find("keystore/k.json: a symbolic link") != std::string::npos &&
+              logged.find("w.db: a symbolic link") != std::string::npos &&
+              logged.find("messenger/keystore: a symbolic link") != std::string::npos,
+          "symlinks: each skipped symlink is reported");
     const std::string text = get(marc);
     check(text.find("MALLORY-OK") != std::string::npos,
           "symlinks: the user's real file is archived");

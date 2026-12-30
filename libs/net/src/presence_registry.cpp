@@ -1,5 +1,6 @@
 #include "tier/net/presence_registry.hpp"
 
+#include <algorithm>
 #include <utility>
 
 namespace tier::net {
@@ -12,6 +13,7 @@ bool PresenceRegistry::store(const tier::core::PeerId& id,
   if (expiry_unix <= now_unix) {
     return false;
   }
+  expiry_unix = std::min(expiry_unix, now_unix + kPresenceTtlSeconds);
 
   const auto it = entries_.find(id);
   if (it != entries_.end()) {

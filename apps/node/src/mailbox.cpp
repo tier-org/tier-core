@@ -282,6 +282,29 @@ std::optional<std::vector<std::uint8_t>> MailboxStore::get_record(
   return out;
 }
 
+std::size_t MailboxStore::drop(std::span<const std::uint8_t> recipient) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_, "DELETE FROM mailbox WHERE recipient = ?1", -1, &st,
+                         nullptr) != SQLITE_OK) {
+    return 0;
+  }
+  bind_blob(st, 1, recipient);
+  const bool ok = sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  return ok ? static_cast<std::size_t>(sqlite3_changes(db_)) : 0;
+}
+
+std::size_t MailboxStore::drop_unregistered() {
+  if (sqlite3_exec(db_,
+                   "DELETE FROM mailbox WHERE recipient NOT IN "
+                   "(SELECT pubkey FROM client_records) AND recipient NOT IN "
+                   "(SELECT pubkey FROM client_delegations)",
+                   nullptr, nullptr, nullptr) != SQLITE_OK) {
+    return 0;
+  }
+  return static_cast<std::size_t>(sqlite3_changes(db_));
+}
+
 std::vector<std::array<std::uint8_t, 32>> MailboxStore::record_pubkeys() const {
   std::vector<std::array<std::uint8_t, 32>> out;
   sqlite3_stmt* st = nullptr;

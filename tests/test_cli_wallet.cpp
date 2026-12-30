@@ -130,6 +130,35 @@ void test_pay_protocol(const std::string& path) {
   // Taken in twice (a resend after a crash past the quorum): nothing doubles.
   (void)tier::cli::record_own_commit(*store, owner, first, cert);
   check(store->spendable(hex32(owner)).size() == 2, "pay: a second record changes nothing");
+
+  // wallet abandon: only a pending spend of this owner, in either case; its
+  // coin is spendable again, and another spend of it can then be kept.
+  const auto stuck = spend_of(coin2, owner, 400, 100);
+  check(tier::cli::reserve_own_spend(*store, owner, stuck, {}), "abandon: a spend is kept");
+  const std::string stuck_hex = hex32(tier::ledger::transfer_hash(stuck));
+  tier::crypto::Digest256 stranger{};
+  stranger[0] = 0x99;
+  check(!tier::cli::abandon_own_spend(*store, stranger, stuck_hex),
+        "abandon: another key cannot abandon it");
+  check(store->pending_spends(hex32(owner)).size() == 1, "abandon: it is still kept");
+  check(!tier::cli::abandon_own_spend(*store, owner, std::string(64, 'e')),
+        "abandon: an unknown spend is reported");
+  std::string upper = stuck_hex;
+  for (char& ch : upper) {
+    if (ch >= 'a' && ch <= 'f') {
+      ch = static_cast<char>(ch - 'a' + 'A');
+    }
+  }
+  check(tier::cli::abandon_own_spend(*store, owner, upper),
+        "abandon: the owner abandons it (hash in upper case)");
+  check(store->pending_spends(hex32(owner)).empty(), "abandon: it is no longer kept");
+  const auto freed = store->coin(hex32(coin2));
+  check(freed && freed->status == 0, "abandon: its coin is spendable again");
+  const auto replacement = spend_of(coin2, owner, 300, 200);
+  check(tier::cli::reserve_own_spend(*store, owner, replacement, {}),
+        "abandon: a new spend of the freed coin is kept");
+  check(!tier::cli::abandon_own_spend(*store, owner, stuck_hex),
+        "abandon: abandoning twice reports nothing");
   std::remove(path.c_str());
 }
 

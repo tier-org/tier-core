@@ -1699,7 +1699,9 @@ int cmd_wallet_pay(const std::string& sock,
   for (const auto& p : store->pending_spends(owner_hex)) {
     const auto t = tier::cli::pending_transfer(p);
     if (!t) {
-      std::fprintf(stderr, "wallet pay: unconfirmed spend %s is unreadable; skipped\n",
+      std::fprintf(stderr,
+                   "wallet pay: unconfirmed spend %s is unreadable; skipped "
+                   "(`tierctl wallet abandon` frees its coin)\n",
                    p.tx_hash.c_str());
       continue;
     }
@@ -1998,6 +2000,85 @@ int cmd_wallet_resend(const std::string& sock,
   return 0;
 }
 
+// tierctl wallet abandon --key <seed> --wallet <db> --tx <hash> [--yes]
+// Give up on an unconfirmed spend that will never commit: its coin is
+// spendable again. Dangerous (see wallet_pay.hpp), so it asks first unless
+// --yes; without a terminal to ask on, --yes is required. Offline; no tierd.
+int cmd_wallet_abandon(const std::vector<std::string_view>& args) {
+  std::string key_file;
+  std::string wallet_db;
+  std::string tx;
+  bool yes = false;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const auto need = [&](std::string& dst) -> bool {
+      if (i + 1 >= args.size()) return false;
+      dst = std::string(args[++i]);
+      return true;
+    };
+    if (args[i] == "--key") {
+      if (!need(key_file)) return usage();
+    } else if (args[i] == "--wallet") {
+      if (!need(wallet_db)) return usage();
+    } else if (args[i] == "--tx") {
+      if (!need(tx)) return usage();
+    } else if (args[i] == "--yes") {
+      yes = true;
+    } else {
+      return usage();
+    }
+  }
+  if (key_file.empty() || wallet_db.empty() || tx.empty()) {
+    return usage();
+  }
+  tier::crypto::NodeIdentity identity = tier::crypto::NodeIdentity::generate();
+  tier::ledger::GenesisFile gen;
+  tier::crypto::Digest256 owner_id{};
+  auto store = wallet_prologue(key_file, wallet_db, "wallet abandon", identity, gen,
+                               owner_id);
+  if (!store) {
+    return 2;
+  }
+  std::string lower = tx;
+  for (char& ch : lower) {
+    if (ch >= 'A' && ch <= 'F') {
+      ch = static_cast<char>(ch - 'A' + 'a');
+    }
+  }
+  const auto pending = store->pending_spend(lower);
+  if (!pending || pending->owner_id != hex_of(owner_id)) {
+    std::fprintf(stderr, "wallet abandon: no unconfirmed spend %s of this key\n",
+                 tx.c_str());
+    return 1;
+  }
+  std::printf(
+      "Abandoning spend %s frees its coin for another spend.\n"
+      "If any validator voted for it, a different spend of that coin can split\n"
+      "the committee and freeze it for good. Abandon it only if it never\n"
+      "reached a validator, or its coin is spent elsewhere already.\n",
+      lower.c_str());
+  std::fflush(stdout);
+  if (!yes) {
+    if (::isatty(STDIN_FILENO) == 0) {
+      std::fputs("wallet abandon: no terminal to ask on; pass --yes\n", stderr);
+      return 1;
+    }
+    std::fputs("abandon it? [y/N] ", stdout);
+    std::fflush(stdout);
+    char answer[16] = {};
+    if (std::fgets(answer, sizeof(answer), stdin) == nullptr ||
+        (answer[0] != 'y' && answer[0] != 'Y')) {
+      std::fputs("wallet abandon: kept\n", stderr);
+      return 1;
+    }
+  }
+  if (!tier::cli::abandon_own_spend(*store, owner_id, lower)) {
+    std::fputs("wallet abandon: the spend is gone already\n", stderr);
+    return 1;
+  }
+  std::printf("abandoned; its coin is spendable again\n");
+  return 0;
+}
+
 // tierctl wallet id new <label> --wallet <db> [--seed-out <file>]
 //                    ls  --wallet <db>
 //                    rm  <label> --wallet <db>
@@ -2126,6 +2207,9 @@ int cmd_wallet(const std::string& sock,
   }
   if (sub == "resend") {
     return cmd_wallet_resend(sock, rest);
+  }
+  if (sub == "abandon") {
+    return cmd_wallet_abandon(rest);
   }
   return usage();
 }
@@ -2492,6 +2576,11 @@ int usage() {
       "  wallet resend --key <seed> --wallet <db>\n"
       "                             re-deliver payment parcels still pending "
       "(recipient was offline)\n"
+      "  wallet abandon --key <seed> --wallet <db> --tx <hash> [--yes]\n"
+      "                             give up on an unconfirmed spend that will "
+      "never\n"
+      "                             commit; its coin is spendable again (asks "
+      "first)\n"
       "\n"
       "The socket defaults to " "/run/tierd/tierd.sock"
       ", or $TIER_ADMIN_SOCK.\n",

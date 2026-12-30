@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <map>
 #include <optional>
@@ -48,7 +49,6 @@ std::uint64_t unix_now() {
 // Presence record lifetime and how often an edge client republishes it (well
 // before expiry, so a refresh always lands first). Also the per-target budget
 // for resolving and the lookup re-issue interval.
-constexpr std::uint64_t kPresenceTtlSeconds = 300;
 constexpr auto kPresenceRegisterInterval = std::chrono::seconds(120);
 constexpr auto kPendingSendTimeout = std::chrono::seconds(20);
 constexpr auto kLookupRetryInterval = std::chrono::seconds(2);
@@ -484,12 +484,17 @@ void Node::poll(int timeout_ms) {
   const auto now = std::chrono::steady_clock::now();
   if (!observed_.empty()) {
     const std::set<tier::core::PeerId> live(neighbors.begin(), neighbors.end());
-    age_address_reports(observed_, live, now);
+    if (age_address_reports(observed_, live, now)) {
+      adopt_observed_addresses();  // a reporter came or went: the set may move
+    }
   }
   if (now - last_punch_prune_ >= std::chrono::seconds(1)) {
     last_punch_prune_ = now;
     punch_guard_.prune(now);
     std::erase_if(dialed_, [&](const auto& e) { return now - e.second >= kDialedTtl; });
+  }
+  if (address_pacer_.owed_due(now)) {
+    adopt_observed_addresses();
   }
   autodial(now);
   fd_.tick(now, neighbors);
@@ -896,7 +901,7 @@ std::vector<std::string> Node::advertised_addresses(
       if (r.gone_since.has_value() == any_live || pick(r).empty()) {
         continue;
       }
-      ++by_network[r.network][pick(r)];
+      ++by_network[v6 ? r.v6_network : r.v4_network][pick(r)];
     }
     // Each network backs one address: the one most of its peers report (the
     // smaller string on a tie). Many ids in one network naming many addresses
@@ -939,18 +944,22 @@ std::vector<std::string> Node::advertised_addresses(
   return out;
 }
 
-void Node::age_address_reports(std::map<tier::core::PeerId, AddressReport>& reports,
+bool Node::age_address_reports(std::map<tier::core::PeerId, AddressReport>& reports,
                                const std::set<tier::core::PeerId>& connected,
                                std::chrono::steady_clock::time_point now) {
+  bool changed = false;
   std::size_t gone = 0;
   for (auto it = reports.begin(); it != reports.end();) {
     AddressReport& r = it->second;
     if (connected.count(it->first) != 0) {
+      changed = changed || r.gone_since.has_value();
       r.gone_since.reset();
     } else if (!r.gone_since) {
       r.gone_since = now;
+      changed = true;
     } else if (now - *r.gone_since >= kAddressReportTtl) {
       it = reports.erase(it);
+      changed = true;
       continue;
     }
     if (r.gone_since) {
@@ -972,15 +981,35 @@ void Node::age_address_reports(std::map<tier::core::PeerId, AddressReport>& repo
     }
     reports.erase(oldest);
     --gone;
+    changed = true;
   }
+  return changed;
 }
 
-bool Node::PunchGuard::take(Window& w, std::size_t limit, Clock::time_point now) {
+bool Node::AddressPacer::try_now(Clock::time_point now) {
+  if (last_ && now - *last_ < kInterval) {
+    owed_ = true;
+    return false;
+  }
+  last_ = now;
+  owed_ = false;
+  return true;
+}
+
+bool Node::AddressPacer::owed_due(Clock::time_point now) const {
+  return owed_ && (!last_ || now - *last_ >= kInterval);
+}
+
+bool Node::PunchGuard::has_room(Window& w, std::size_t limit, Clock::time_point now) {
   if (now - w.start >= std::chrono::seconds(1)) {
     w.start = now;
     w.count = 0;
   }
-  if (w.count >= limit) {
+  return w.count < limit;
+}
+
+bool Node::PunchGuard::take(Window& w, std::size_t limit, Clock::time_point now) {
+  if (!has_room(w, limit, now)) {
     return false;
   }
   ++w.count;
@@ -992,7 +1021,8 @@ void Node::PunchGuard::note_initiated(const tier::core::PeerId& target,
   initiated_[target] = now;
 }
 
-bool Node::PunchGuard::allow_signal(const tier::core::PeerId& origin, bool respond,
+bool Node::PunchGuard::allow_signal(const tier::core::PeerId& from,
+                                    const tier::core::PeerId& origin, bool respond,
                                     bool from_communicator, Clock::time_point now) {
   if (!from_communicator) {
     return false;
@@ -1008,14 +1038,20 @@ bool Node::PunchGuard::allow_signal(const tier::core::PeerId& origin, bool respo
       return false;
     }
   }
-  if (!take(dials_, kDialsPerSecond, now)) {
+  if (respond) {
+    // Bounded by our own initiates (one respond each), so it takes nothing
+    // from the budget below: initiates relayed by a peer claiming the
+    // communicator role cannot crowd out the answers to our own punches.
+    initiated_.erase(origin);
+    return true;
+  }
+  // The sender's share first, so a refused dial takes from neither budget.
+  Window& mine = sender_dials_[from];
+  if (!has_room(mine, kDialsPerSender, now) || !take(dials_, kDialsPerSecond, now)) {
     return false;
   }
-  if (respond) {
-    initiated_.erase(origin);  // one respond per initiate
-  } else {
-    initiates_[origin] = now;
-  }
+  ++mine.count;
+  initiates_[origin] = now;
   return true;
 }
 
@@ -1045,11 +1081,14 @@ void Node::PunchGuard::prune(Clock::time_point now) {
   std::erase_if(relay_windows_, [&](const auto& e) {
     return now - e.second.start >= std::chrono::seconds(1);
   });
+  std::erase_if(sender_dials_, [&](const auto& e) {
+    return now - e.second.start >= std::chrono::seconds(1);
+  });
 }
 
 std::size_t Node::PunchGuard::size() const noexcept {
   return initiated_.size() + initiates_.size() + relays_.size() +
-         relay_windows_.size();
+         relay_windows_.size() + sender_dials_.size();
 }
 
 std::vector<tier::core::PeerId> Node::ring_dial_targets(
@@ -1117,22 +1156,37 @@ void Node::handle_observed(const tier::core::PeerId& from, ConnId conn,
   if (!network) {
     return;  // cannot tell where the report comes from: do not count it
   }
+  // A peer sees our address of a family only over a connection of that
+  // family: an IPv6 address reported over IPv4 (or the reverse) is not an
+  // observation, and would count under a network of the other family.
+  const bool v6 = is_ipv6(msg->address);
+  if (v6 != is_ipv6(*remote)) {
+    return;
+  }
   // One address per family per peer, the latest winning: a dual-stack peer
   // backs both families, and a peer sending many addresses holds two slots.
   AddressReport& report = observed_[from];
-  report.network = *network;
   report.gone_since.reset();
-  (is_ipv6(msg->address) ? report.v6 : report.v4) = msg->address;
+  (v6 ? report.v6 : report.v4) = msg->address;
+  (v6 ? report.v6_network : report.v4_network) = *network;
+  adopt_observed_addresses();
+}
 
+void Node::adopt_observed_addresses() {
   std::vector<std::string> confirmed =
       advertised_addresses(observed_, self_address_);
   if (confirmed.empty()) {
+    address_pacer_.settle();
     return;
   }
 
   const auto self = membership_.find(self_id_);
   if (!self || self->addresses == confirmed) {
+    address_pacer_.settle();
     return;  // already advertising exactly this set
+  }
+  if (!address_pacer_.try_now(std::chrono::steady_clock::now())) {
+    return;  // owed: poll adopts it once the interval is over
   }
   // Adopt it: raise our incarnation so the new address set supersedes the old
   // one everywhere (the same mechanism SWIM uses to refute a stale report).
@@ -1652,7 +1706,7 @@ void Node::handle_hole_punch_signal(ConnId conn, const tier::core::PeerId& from,
   const auto sender = membership_.find(from);
   const bool from_communicator =
       sender && tier::core::has_role(sender->roles, tier::core::Role::communicator);
-  if (!punch_guard_.allow_signal(sig->origin,
+  if (!punch_guard_.allow_signal(from, sig->origin,
                                  sig->phase == tier::msg::PunchPhase::respond,
                                  from_communicator, now)) {
     return;
@@ -2128,42 +2182,28 @@ void Node::handle_user_result(const tier::core::PeerId& from,
   // Each device is verified against the user's key (open_user_result), and the
   // answer is taken only from a communicator responsible for that user - the
   // ones a lookup goes to - so no other peer can feed a fake "offline".
+  // The frame names its user right after the type byte: only that user can
+  // match (open_user_result checks it), so look that one up before any work.
   const std::uint64_t now_unix = unix_now();
-  const auto comms = live_communicators();
-  const auto from_responsible = [&](const tier::core::PeerId& u) {
-    const auto r = responsible_communicators(u, comms, kPresenceReplicas);
-    return std::find(r.begin(), r.end(), from) != r.end();
-  };
+  constexpr std::size_t kUserIdAt = 1;
   tier::core::PeerId user{};
-  std::vector<tier::core::PeerId> devices;
-  bool matched = false;
-  for (const auto& [u, queue] : pending_user_sends_) {
-    if (!from_responsible(u)) {
-      continue;
-    }
-    if (const auto res = tier::msg::open_user_result(network_, u, now_unix, payload)) {
-      user = u;
-      devices = res->device_ids;
-      matched = true;
-      break;
-    }
-  }
-  if (!matched) {
-    for (const auto& [u, e] : presence_) {
-      if (!from_responsible(u)) {
-        continue;
-      }
-      if (const auto res = tier::msg::open_user_result(network_, u, now_unix, payload)) {
-        user = u;
-        devices = res->device_ids;
-        matched = true;
-        break;
-      }
-    }
-  }
-  if (!matched) {
+  if (payload.size() < kUserIdAt + user.size()) {
     return;
   }
+  std::memcpy(user.data(), payload.data() + kUserIdAt, user.size());
+  if (pending_user_sends_.count(user) == 0 && presence_.count(user) == 0) {
+    return;
+  }
+  const auto comms = live_communicators();
+  const auto responsible = responsible_communicators(user, comms, kPresenceReplicas);
+  if (std::find(responsible.begin(), responsible.end(), from) == responsible.end()) {
+    return;
+  }
+  const auto res = tier::msg::open_user_result(network_, user, now_unix, payload);
+  if (!res) {
+    return;
+  }
+  const std::vector<tier::core::PeerId> devices = res->device_ids;
   // Update the presence cache. A non-empty device set means online. An empty set
   // means offline ONLY if no responsible replica has reported this user online
   // within kPresenceTtl: the replicas do NOT always agree. A user enrolls only

@@ -38,4 +38,11 @@ std::vector<std::uint8_t> record_own_commit(WalletStore& store,
                                             const tier::ledger::Transfer& t,
                                             const tier::codec::Certificate& cert);
 
+// Give up on pending spend `tx_hash` (64 hex, either case) of coins owned by
+// `owner_id`: its coins become spendable again. false (nothing changed) if no
+// such spend of that owner is pending. Unsafe if any validator voted for the
+// spend (see above); the caller warns and asks first.
+[[nodiscard]] bool abandon_own_spend(WalletStore& store, const tier::crypto::Digest256& owner_id,
+                                     const std::string& tx_hash);
+
 }  // namespace tier::cli

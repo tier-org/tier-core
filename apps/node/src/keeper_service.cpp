@@ -470,10 +470,19 @@ std::string KeeperService::accept(const kp::Record& r, bool from_keeper) {
       if (r.type == kp::RecordType::proposal) {
         // A certified transfer kept for a multisig (a payout marker, which
         // every keeper also makes itself) costs a real transfer, not spam: it
-        // is not charged, so a full quota cannot keep it out. One this keeper
-        // cannot certify (another committee's) is charged to the multisig.
+        // is not charged, so a full quota cannot keep it out. Any other
+        // transfer (one this keeper cannot certify, or one that is no part of
+        // this multisig's payout) is charged to the recipient.
         if (const auto c = kp::decode_bare_commit(r.data)) {
-          charged = !certified(c->cert);
+          // Free only as what keep_commit makes itself: a certified part of
+          // this multisig's payout (it spends one of its markers). Any other
+          // certified transfer under any recipient would be free storage.
+          const bool marks = std::any_of(
+              c->body.inputs.begin(), c->body.inputs.end(), [&](const auto& in) {
+                return in.source == tier::codec::InputSource::marker &&
+                       in.module_id == r.recipient;
+              });
+          charged = !(marks && certified(c->cert));
           break;
         }
         // Anything else must be a coordination parcel signed by a current

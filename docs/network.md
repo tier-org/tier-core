@@ -182,19 +182,24 @@ Punching is limited so that it cannot be used to make nodes dial addresses of
 someone else's choosing. A node dials on a punch signal only if the signal
 comes from a communicator, a reply only answers its own punch request of the
 last 10 seconds, it takes one request from the same peer at most every 2
-seconds, and it dials on at most 10 signals a second. A communicator relays
+seconds, and it dials on at most 10 requests a second, at most 5 of them
+relayed by one communicator (replies to its own requests do not count against
+that). A communicator relays
 the same request (sender and target) at most every 2 seconds and at most 10
 requests a second from one sender.
 
 A node learns its own reachable addresses from its peers: each peer tells it
 the address it sees the node at, and the node signs them into its record (with
 any concrete bind address first). Peers vote by network, a /24 for IPv4 and a
-/48 for IPv6, so many keys from one network count once. Once an address of one
+/48 for IPv6, so many keys from one network count once. A peer reports only the
+address of the family it is connected over. Once an address of one
 family is confirmed from two networks, addresses of that family seen from only
 one are not advertised; at most 4 addresses of each family are advertised,
 the most confirmed first. A peer that disconnected still counts for an hour,
 but only for a family that no connected peer reports, so after an IP change
-the new address replaces the old one as soon as a peer sees it.
+the new address replaces the old one as soon as a peer sees it. A node re-signs
+its record for a new address set at most once every 10 seconds; a change in
+between goes out when the 10 seconds are over.
 
 Messages from `tier` clients (the messenger, the wallet's parcels) reach
 offline recipients: the recipient's home node keeps them in its mailbox, or
@@ -221,6 +226,11 @@ keeps records of at most 10000 clients, and as many delegations
 earlier is dropped for it. A `tier` client whose message is refused leaves it
 with the recipient's keepers. A message relayed from another node into a full
 mailbox is dropped, and the node logs the count once an hour.
+
+Mail is kept for a client of the node, one that registered or delegated there
+(every `tier` client does both on connect). For a connected client that did
+neither, mail is queued only while it is connected: it is dropped when its last
+connection closes, and on a node restart.
 
 ## Node administration
 

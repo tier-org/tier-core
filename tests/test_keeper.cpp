@@ -215,6 +215,24 @@ void test_store() {
   const auto other = rec(kp::RecordType::message, 2, 4, 2000);
   check(s.put(m1, {}, now) == PR::stored, "message stored");
   check(s.put(m1, {}, now) == PR::duplicate, "duplicate detected");
+  // Whoever put a record first does not choose how long it is kept: a later
+  // put of the same record with a longer expiry extends it, a shorter one
+  // does not cut it.
+  {
+    auto q = kp::Store::open("");
+    if (q) {
+      const auto early = rec(kp::RecordType::message, 6, 6, 1001);
+      const auto late = rec(kp::RecordType::message, 6, 6, 3000);
+      check(kp::record_id(early) == kp::record_id(late), "the expiry is not in the id");
+      check(q->put(early, {}, now) == PR::stored, "a short-lived copy stored first");
+      check(q->put(late, {}, now) == PR::duplicate, "the sender's put is a duplicate");
+      check(q->put(early, {}, now) == PR::duplicate, "a shorter put again");
+      q->expire(2000);
+      check(q->has(kp::record_id(late)), "the longer expiry holds");
+      q->expire(3000);
+      check(!q->has(kp::record_id(late)), "and it still expires");
+    }
+  }
   check(s.put(m2, {}, now) == PR::stored, "second message stored");
   check(s.put(u1, {filled(0xA1), filled(0xA2)}, now) == PR::stored, "utxo stored");
   check(s.put(other, {}, now) == PR::stored, "another recipient stored");
@@ -357,6 +375,21 @@ void test_store() {
     check(passed.changes.size() == 1 && passed.changes[0].deleted &&
               passed.proofs.size() == 1 && passed.proofs[0] == ack_proof,
           "a synced deletion passes on with its proof");
+    // A deletion proved for one recipient does not touch another's record:
+    // a keeper may sync an ack it signed itself for a recipient of its own,
+    // naming the id of someone else's record.
+    const auto victim = rec(kp::RecordType::message, 7, 9, 2000);
+    const auto vid = kp::record_id(victim);
+    check(fresh->put(victim, {}, now) == PR::stored, "a victim's record stored");
+    fresh->apply_delete(vid, filled(8), now, ap);
+    check(fresh->has(vid), "a deletion under another recipient leaves the record");
+    const auto victim2 = rec(kp::RecordType::message, 7, 10, 2000);
+    const auto vid2 = kp::record_id(victim2);
+    fresh->apply_delete(vid2, filled(8), now, ap);
+    check(fresh->put(victim2, {}, now) == PR::stored,
+          "a tombstone under another recipient does not bar the record");
+    fresh->apply_delete(vid2, victim2.recipient, now, ap);
+    check(!fresh->has(vid2), "a deletion under the record's own recipient removes it");
     const auto g = rec(kp::RecordType::genesis, 3, 1);
     check(fresh->put(g, {filled(0xB1)}, now) == PR::stored, "genesis record stored");
     const auto ch = fresh->changes_after(0, now, [](const Digest256&) { return true; });

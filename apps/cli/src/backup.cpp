@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <string_view>
@@ -605,13 +606,27 @@ bool ends_with(const std::string& s, std::string_view suffix) {
          s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+// Say what a home's symbolic link kept out of the archive: the run succeeds
+// without it, so it must not go unnoticed.
+void note_symlink_skipped(std::FILE* log, const fs::path& p) {
+  if (log != nullptr) {
+    std::fprintf(log, "  skipped %s: a symbolic link in a home is not followed\n", p.c_str());
+    std::fflush(log);
+  }
+}
+
 void add_source(std::vector<Source>& out, Category cat, const fs::path& p,
                 const std::string& name, Method method,
-                const std::optional<HomeUser>& user = std::nullopt) {
+                const std::optional<HomeUser>& user = std::nullopt, std::FILE* log = nullptr) {
   struct stat st {};
   // In a home: no symlinks (lstat); system paths are root's own.
-  if ((user ? ::lstat(p.c_str(), &st) : ::stat(p.c_str(), &st)) != 0 ||
-      !S_ISREG(st.st_mode)) {
+  if ((user ? ::lstat(p.c_str(), &st) : ::stat(p.c_str(), &st)) != 0) {
+    return;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    if (user && S_ISLNK(st.st_mode)) {
+      note_symlink_skipped(log, p);
+    }
     return;
   }
   Source s;
@@ -661,7 +676,7 @@ void add_tree(std::vector<Source>& out, Category cat, const fs::path& dir,
 // `home`, `dir` and every level between them must be real directories.
 void add_matching(std::vector<Source>& out, Category cat, const fs::path& dir,
                   std::string_view suffix, const std::string& prefix,
-                  const std::optional<HomeUser>& user = std::nullopt) {
+                  const std::optional<HomeUser>& user = std::nullopt, std::FILE* log = nullptr) {
   std::error_code ec;
   if (!fs::is_directory(dir, ec)) {
     return;
@@ -669,23 +684,26 @@ void add_matching(std::vector<Source>& out, Category cat, const fs::path& dir,
   if (user && !open_dir_under(user->home, dir.lexically_relative(user->home), false,
                               std::nullopt)
                    .ok()) {
-    return;  // a symlinked level in the user's home: not followed
+    note_symlink_skipped(log, dir);  // a symlinked level in the user's home: not followed
+    return;
   }
   std::vector<fs::path> files;
   for (const auto& de : fs::directory_iterator(dir, ec)) {
     const std::string n = de.path().filename().string();
-    if (de.is_regular_file(ec) && ends_with(n, suffix) && !is_side_file(n)) {
+    // A symlink is listed too (under a home add_source refuses and notes it).
+    const bool file = user ? (de.is_symlink(ec) || de.is_regular_file(ec)) : de.is_regular_file(ec);
+    if (file && ends_with(n, suffix) && !is_side_file(n)) {
       files.push_back(de.path());
     }
   }
   std::sort(files.begin(), files.end());
   for (const auto& f : files) {
     add_source(out, cat, f, prefix + f.filename().string(),
-               method_for(f.filename().string()), user);
+               method_for(f.filename().string()), user, log);
   }
 }
 
-std::vector<Source> collect(const BackupOptions& opt) {
+std::vector<Source> collect(const BackupOptions& opt, std::FILE* log) {
   std::vector<Source> out;
   const auto has = [&](Category c) { return opt.categories.count(c) != 0; };
   const fs::path state(opt.layout.state_dir);
@@ -716,16 +734,16 @@ std::vector<Source> collect(const BackupOptions& opt) {
     const std::string pre = "home/" + u.name + "/";
     if (has(Category::wallet)) {
       add_matching(out, Category::wallet, t / "wallet" / "keystore", ".json",
-                   pre + "wallet/keystore/", home);
-      add_matching(out, Category::wallet, t / "wallet", ".db", pre + "wallet/", home);
+                   pre + "wallet/keystore/", home, log);
+      add_matching(out, Category::wallet, t / "wallet", ".db", pre + "wallet/", home, log);
     }
     if (has(Category::messenger)) {
       add_matching(out, Category::messenger, t / "messenger" / "keystore", ".json",
-                   pre + "messenger/keystore/", home);
+                   pre + "messenger/keystore/", home, log);
     }
     if (has(Category::history)) {
       add_matching(out, Category::history, t / "messenger", ".db",
-                   pre + "messenger/", home);
+                   pre + "messenger/", home, log);
     }
   }
   return out;
@@ -842,27 +860,89 @@ bool as_user(const HomeUser& user, const F& f) {
   return ok && r;
 }
 
-// sqlite_copy of a database in `user`'s home, read with their ids. The copy is
-// written in a directory of theirs inside the private staging directory (not
-// reachable by them: staging is root's, 0700), then moved to `staged`.
-bool sqlite_copy_as(const HomeUser& user, const fs::path& src, const Staging& staging,
-                    std::size_t index, const fs::path& staged, std::string& err) {
-  const fs::path box = staging.file(index).string() + ".u";
-  if (::mkdir(box.c_str(), 0700) != 0 ||
-      (::geteuid() == 0 && ::chown(box.c_str(), user.uid, user.gid) != 0)) {
-    err = "cannot stage " + src.string();
+// Copy the regular file `name` in the directory `dir` (an fd) to `out`, a new
+// 0600 file. The file must be `owner`'s (when we are root) and have no other
+// link, and it is opened without following a symlink, so a file in a directory
+// its user controls cannot make us read anything but what they wrote there.
+bool copy_out_of(int dir, const char* name, std::optional<uid_t> owner, const fs::path& out) {
+  const int in = ::openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (in < 0) {
     return false;
   }
-  const fs::path tmp = box / "db";
-  const bool ok = as_user(user, [&] { return sqlite_copy(src, tmp, err); });
-  std::error_code ec;
+  struct stat st {};
+  bool ok = ::fstat(in, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+            (!owner || st.st_uid == *owner);
+  const int o = ok ? ::open(out.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                            0600)
+                   : -1;
+  ok = ok && o >= 0;
+  std::array<char, 65536> buf{};
+  while (ok) {
+    const ssize_t n = ::read(in, buf.data(), buf.size());
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n <= 0) {
+      ok = n == 0;
+      break;
+    }
+    std::size_t done = 0;
+    while (ok && done < static_cast<std::size_t>(n)) {
+      const ssize_t w = ::write(o, buf.data() + done, static_cast<std::size_t>(n) - done);
+      if (w < 0 && errno == EINTR) {
+        continue;
+      }
+      ok = w > 0;
+      done += ok ? static_cast<std::size_t>(w) : 0;
+    }
+  }
+  if (o >= 0 && ::close(o) != 0) {
+    ok = false;
+  }
+  ::close(in);
+  if (!ok && o >= 0) {
+    std::error_code ec;
+    fs::remove(out, ec);
+  }
+  return ok;
+}
+
+// sqlite_copy of a database in `user`'s home, read with their ids. With their
+// ids the private staging directory (root's, 0700) cannot be entered, so the
+// copy is written in a box of its own: a fresh private directory given to the
+// user, held open by fd. The copy is then taken out of that fd (not by path:
+// the user may move their box) into `staged`, and the box is removed.
+bool sqlite_copy_as(const HomeUser& user, const fs::path& src, const fs::path& staged,
+                    std::string& err) {
+  err = "cannot stage " + src.string();
+  std::string tmpl = (fs::temp_directory_path() / "tier-backup-user-XXXXXX").string();
+  if (::mkdtemp(tmpl.data()) == nullptr) {
+    return false;
+  }
+  const fs::path box = tmpl;
+  const bool root = ::geteuid() == 0;
+  const int dir = ::open(box.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  bool ok = dir >= 0 && (!root || ::fchown(dir, user.uid, user.gid) == 0);
   if (ok) {
-    fs::rename(tmp, staged, ec);
+    std::string copy_err;
+    ok = as_user(user, [&] { return sqlite_copy(src, box / "db", copy_err); });
+    if (!ok && !copy_err.empty()) {
+      err = copy_err;
+    }
   }
-  fs::remove_all(box, ec);
-  if (ok && !fs::exists(staged, ec)) {
-    err = "cannot stage " + src.string();
-    return false;
+  if (ok) {
+    ok = copy_out_of(dir, "db", root ? std::optional<uid_t>(user.uid) : std::nullopt, staged);
+  }
+  if (dir >= 0) {
+    for (const char* f : {"db", "db-journal", "db-wal", "db-shm"}) {
+      (void)::unlinkat(dir, f, 0);
+    }
+    ::close(dir);
+  }
+  std::error_code ec;
+  fs::remove_all(box, ec);  // does not follow a symlink put in its place
+  if (ok) {
+    err.clear();
   }
   return ok;
 }
@@ -1182,7 +1262,7 @@ bool create_backup(const BackupOptions& opt, const std::string& out_path,
     err = "cannot create a staging directory";
     return false;
   }
-  std::vector<Source> sources = collect(opt);
+  std::vector<Source> sources = collect(opt, log);
 
   // Snapshot every file into staging first (DBs through their own copy APIs),
   // so the manifest can carry final sizes and hashes.
@@ -1219,7 +1299,7 @@ bool create_backup(const BackupOptions& opt, const std::string& out_path,
         break;
       }
       case Method::sqlite:
-        ok = s.user ? sqlite_copy_as(*s.user, s.path, staging, i, staged, err)
+        ok = s.user ? sqlite_copy_as(*s.user, s.path, staged, err)
                     : sqlite_copy(s.path, staged, err);
         break;
       case Method::lmdb:

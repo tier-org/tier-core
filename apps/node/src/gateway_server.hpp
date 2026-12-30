@@ -186,8 +186,12 @@ class GatewayServer {
   // Authed pubkey -> its live connections. One identity may have several at
   // once (a receiver plus a one-shot sender, or a TUI); queued mail is pushed
   // to every subscribed one, so a short-lived extra session cannot steal it.
+  // Connection `id` of `pubkey` is gone: forget it, and with the last one the
+  // queue of a client that never registered.
+  void release_session(ConnId id, const gateway::Pubkey& pubkey);
   std::map<gateway::Pubkey, std::set<ConnId>> online_;
   std::set<gateway::Pubkey> local_registered_;  // clients that registered here
+  std::set<gateway::Pubkey> delegated_;  // clients that keep a delegation here
   std::chrono::steady_clock::time_point last_housekeep_{};
   bool housekept_ = false;
   std::uint64_t refused_mail_ = 0;  // since the last housekeep

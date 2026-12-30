@@ -166,13 +166,29 @@ Store::PutResult Store::put(const Record& r, const std::vector<Digest256>& coins
                             std::uint64_t now, bool charged, ByteSpan quota_key) {
   const Digest256 id = record_id(r);
   {
-    Stmt t(db_, "SELECT 1 FROM tombs WHERE id = ?1;");
+    // Only a tombstone under the record's own recipient bars it: the id binds
+    // the recipient, so one under another recipient (a synced deletion proved
+    // by someone else's ack) says nothing about this record.
+    Stmt t(db_, "SELECT 1 FROM tombs WHERE id = ?1 AND recipient = ?2;");
     t.blob(1, span(id));
+    t.blob(2, span(r.recipient));
     if (t.row()) {
       return PutResult::deleted;
     }
   }
   if (has(id)) {
+    // The id leaves out the expiry, so whoever stored a record first chose
+    // how long it is kept: a copy seen in transit, put with an expiry a second
+    // away, would cut the sender's own put short. A later put of the same
+    // record extends it (never shortens it, never touches one kept until its
+    // coins are spent or it is acked); the caller has bounded the expiry.
+    if (r.expires != 0) {
+      Stmt up(db_, "UPDATE records SET expires = ?2 WHERE id = ?1 AND expires <> 0 AND "
+                   "expires < ?2;");
+      up.blob(1, span(id));
+      up.i64(2, r.expires);
+      (void)up.done();
+    }
     return PutResult::duplicate;
   }
   if (r.expires != 0 && r.expires <= now) {
@@ -467,10 +483,25 @@ Changes Store::changes_after(std::uint64_t from, std::uint64_t now,
 
 void Store::apply_delete(const Digest256& id, const Digest256& recipient, std::uint64_t now,
                          ByteSpan proof) {
-  Stmt t(db_, "SELECT 1 FROM tombs WHERE id = ?1;");
-  t.blob(1, span(id));
-  if (t.row()) {
-    return;
+  // The proof is an ack signed for `recipient`; it deletes only that
+  // recipient's record. A record held under another recipient stays. Not
+  // holding the record, it leaves a tombstone only where none is held: one
+  // under another recipient is not replaced, as which of the two is the
+  // record's own cannot be told without the record.
+  {
+    Stmt r(db_, "SELECT recipient FROM records WHERE id = ?1;");
+    r.blob(1, span(id));
+    if (r.row()) {
+      if (r.col_digest(0) != recipient) {
+        return;
+      }
+    } else {
+      Stmt t(db_, "SELECT 1 FROM tombs WHERE id = ?1;");
+      t.blob(1, span(id));
+      if (t.row()) {
+        return;
+      }
+    }
   }
   exec(db_, "BEGIN IMMEDIATE;");
   delete_record(id, recipient, now, proof);

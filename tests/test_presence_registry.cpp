@@ -105,6 +105,22 @@ int main() {
     check(reg.lookup(id_from(200), 160).has_value(), "the new id is stored");
   }
 
+  // The owner signs the expiry, but a record is kept no longer than
+  // kPresenceTtlSeconds past its arrival: one signed to expire in years does
+  // not hold a slot that long.
+  {
+    PresenceRegistry reg;
+    const auto a = id_from(1);
+    const std::uint64_t now = 1000;
+    const std::uint64_t ttl = tier::net::kPresenceTtlSeconds;
+    check(reg.store(a, blob(0x40), 1, /*expiry=*/~std::uint64_t{0}, now),
+          "a record with a far-future expiry is stored");
+    check(reg.lookup(a, now + ttl - 1).has_value(), "it lives the presence TTL");
+    check(!reg.lookup(a, now + ttl).has_value(), "and no longer");
+    reg.prune(now + ttl);
+    check(reg.size() == 0, "prune drops it then");
+  }
+
   if (g_failures == 0) {
     std::puts("ok");
     return 0;
