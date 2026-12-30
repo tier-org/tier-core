@@ -21,9 +21,9 @@ For network behavior and the current feature scope, see
 
 The install script downloads the release `.deb`, installs it with apt (so
 dependencies resolve), and puts the chosen node config preset into
-`/etc/tier/tierd.toml`. The package itself installs that file with
-`preset = "client"`; the script replaces it only while it is still the
-package's unedited copy. An edited config is never overwritten: if it selects
+`/etc/tier/tierd.toml`. The package itself creates that file with
+`preset = "client"` on a first install; the script replaces it only while it is
+still the package's unedited copy. An edited config is never overwritten: if it selects
 another preset, the script stops and tells you what to change. Re-running is
 safe: an already-installed version and an already-applied preset are skipped.
 
@@ -77,7 +77,8 @@ Use `apt install ./file.deb`, not `dpkg -i`, so dependencies are pulled in.
 ## Updating
 
 The update script installs the latest release only if it is newer than what you
-have, preserving your `/etc/tier/tierd.toml` (it is a dpkg conffile). The
+have. Upgrades never touch `/etc/tier/tierd.toml`: the package creates it on a
+first install only, so dpkg never asks about it and never replaces it. The
 package does not restart tierd on upgrade, so the script restarts it itself -
 **only if it was already running**, leaving a deliberately stopped node stopped.
 

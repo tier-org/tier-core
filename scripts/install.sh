@@ -167,12 +167,14 @@ fi
 # ---------------------------------------------------------------------------
 # Step 3: apply the config preset
 # ---------------------------------------------------------------------------
-# The package itself ships /etc/tier/tierd.toml (a conffile, preset "client"),
-# so the file always exists after apt. It is replaced only when it is still the
-# package's unedited copy (its md5 equals the one dpkg recorded); an operator's
-# edits are never overwritten.
+# The package creates /etc/tier/tierd.toml (preset "client") on a first install,
+# so the file exists after apt. It is replaced only when it is still unedited:
+# equal to the packaged template, or, for a config from a release that shipped it
+# as a conffile, to the md5 dpkg recorded. An operator's edits are never
+# overwritten.
 CONFIG_DST="/etc/tier/tierd.toml"
 CONFIG_SRC="/usr/share/doc/${PACKAGE}/tierd.${PRESET}.toml"
+CONFIG_TEMPLATE="/usr/share/tier/tierd.toml"
 CONFIG_CHANGED=0
 
 # The preset a config file selects ("" if none).
@@ -183,9 +185,13 @@ config_preset() {
 # Whether the config is still the copy the package installed.
 config_unedited() {
     local shipped current
+    current="$(md5sum "$CONFIG_DST" | awk '{ print $1 }')"
+    if [ -f "$CONFIG_TEMPLATE" ] &&
+       [ "$(md5sum "$CONFIG_TEMPLATE" | awk '{ print $1 }')" = "$current" ]; then
+        return 0
+    fi
     shipped="$(dpkg-query -W -f='${Conffiles}\n' "$PACKAGE" 2>/dev/null \
         | awk -v f="$CONFIG_DST" '$1 == f { print $2 }')"
-    current="$(md5sum "$CONFIG_DST" | awk '{ print $1 }')"
     [ -n "$shipped" ] && [ "$shipped" = "$current" ]
 }
 

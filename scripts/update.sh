@@ -120,7 +120,8 @@ step "Upgrading ${installed} -> ${PKGVER}"
 # public release artifact anyway).
 chmod 0755 "$tmp"
 chmod 0644 "${tmp}/${DEB}"
-# Conffiles (/etc/tier/tierd.toml, tierd.env) are preserved by dpkg on upgrade.
+# /etc/tier/tierd.toml is never touched on upgrade (postinst creates it on a
+# first install only); the tierd.env conffile is preserved by dpkg.
 apt-get install -y "${tmp}/${DEB}"
 
 if [ "$was_active" = true ]; then

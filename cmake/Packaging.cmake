@@ -17,10 +17,13 @@ install(FILES "${CMAKE_SOURCE_DIR}/packaging/systemd/tierd.service"
         DESTINATION "${CMAKE_INSTALL_LIBDIR}/systemd/system")
 install(FILES "${CMAKE_SOURCE_DIR}/packaging/tierd.env"
         DESTINATION "/etc/tier")
-# Structured node configuration (roles, network, seeds, version policy). Also a
-# conffile, so operator edits survive package upgrades.
+# Structured node configuration (roles, network, seeds, version policy). Shipped
+# as a template, NOT into /etc: postinst copies it to /etc/tier/tierd.toml on a
+# first install only. The active config is then no conffile, so an upgrade never
+# asks about it or changes it (a conffile prompt would also make
+# unattended-upgrades skip the package), and the template may change freely.
 install(FILES "${CMAKE_SOURCE_DIR}/packaging/tierd.toml"
-        DESTINATION "/etc/tier")
+        DESTINATION "share/tier")
 
 # Ready-made example configs (client, validator), both preset-based. These go to
 # the package doc dir - NOT /etc, so they are plain reference files overwritten
