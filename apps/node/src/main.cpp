@@ -1772,6 +1772,13 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
             gateway->accept_incoming(it->second, sealed);
           }
         });
+    // An idle client the gateway forgot: no longer routed or enrolled here.
+    gw.on_forget([&node, client_routing, routing_id](const tier::gateway::Pubkey& pk) {
+      const auto d = routing_id(pk);
+      client_routing->erase(d);
+      node.remove_local_client(d);
+      node.remove_client_delegation(d);
+    });
     {
       const tier::node::MailboxLimits& l = gateway->mailbox_limits();
       std::printf("client gateway: %s (mailbox %s: per recipient %llu bytes, "

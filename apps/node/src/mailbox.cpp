@@ -219,12 +219,14 @@ std::size_t MailboxStore::purge_expired(std::int64_t now) {
 std::vector<std::array<std::uint8_t, 32>> MailboxStore::idle_clients(std::int64_t now) const {
   std::vector<std::array<std::uint8_t, 32>> out;
   sqlite3_stmt* st = nullptr;
-  // Idle: no record or delegation of the client was put after the cutoff.
+  // Idle: no record or delegation of the client was put after the cutoff, and
+  // nothing is queued for it (a queued message is kept for its own TTL).
   if (sqlite3_prepare_v2(db_,
                          "SELECT pubkey FROM ("
                          "SELECT pubkey, ts FROM client_records UNION ALL "
                          "SELECT pubkey, ts FROM client_delegations) "
-                         "GROUP BY pubkey HAVING MAX(ts) <= ?1",
+                         "GROUP BY pubkey HAVING MAX(ts) <= ?1 "
+                         "AND pubkey NOT IN (SELECT recipient FROM mailbox)",
                          -1, &st, nullptr) != SQLITE_OK) {
     return out;
   }
@@ -248,8 +250,7 @@ std::vector<std::array<std::uint8_t, 32>> MailboxStore::idle_clients(std::int64_
 
 void MailboxStore::forget_client(std::span<const std::uint8_t> pubkey) {
   for (const char* sql : {"DELETE FROM client_records WHERE pubkey=?1",
-                          "DELETE FROM client_delegations WHERE pubkey=?1",
-                          "DELETE FROM mailbox WHERE recipient=?1"}) {
+                          "DELETE FROM client_delegations WHERE pubkey=?1"}) {
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) {
       continue;

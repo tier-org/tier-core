@@ -314,6 +314,9 @@ class Node {
   bool add_client_delegation(const tier::crypto::Ed25519PublicKey& client_pub,
                              std::vector<tier::crypto::Byte> credential);
   [[nodiscard]] bool has_client_delegation(const tier::core::PeerId& device) const;
+  // Stop enrolling a delegated client (the gateway forgot it): it is no longer
+  // refreshed in the directory, whose TTL then drops it. By user id.
+  void remove_client_delegation(const tier::core::PeerId& device);
 
   // Fetch the record a client of ANOTHER node published there (its signed
   // enc_keys announce), so one of our clients can seal to it: resolve the

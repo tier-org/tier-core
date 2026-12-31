@@ -394,6 +394,16 @@ void PbftReplica::note_external_commit(Clock::time_point now, std::uint64_t seq,
   update_timer(now);
 }
 
+bool PbftReplica::adopt_commit_proof(const CommitProof& p,
+                                     const tier::crypto::Digest256& req_digest) {
+  if (last_committed_ == 0 || p.seq != last_committed_ || p.req_digest != req_digest ||
+      !verify_commit_proof(p)) {
+    return false;
+  }
+  last_commit_proof_ = p;
+  return true;
+}
+
 void PbftReplica::reset_slot() {
   phase_ = Phase::kIdle;
   have_active_value_ = false;

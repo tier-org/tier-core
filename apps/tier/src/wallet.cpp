@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <map>
 #include <set>
@@ -611,8 +612,35 @@ std::optional<std::uint16_t> executor_check(const ms::ConfigView& cfg,
 
 // A committed transfer of the multisig `mda_hex` that executed a part of one
 // of its payouts the wallet knows: record the part as done ("D") and, for the
-// first part, keep the transfer as the payout's anchor ("A"). Returns whether
-// the part's index if it was one.
+// first part, keep the transfer as the payout's anchor ("A"). Returns the
+// part's index if it was one.
+//
+// Kept proposals are not all genuine (anyone can send one), so: a payout is
+// its intent, and every kept proposal naming that intent gets the record (a
+// copy under another epoch cannot take it from the real one); each intent is
+// searched once; and a part past the first is searched for only in a payout
+// proposed by a known signer (known_signers) or whose anchor is known here (a
+// certified transfer the members approved), so a made-up proposal with many
+// parts costs nothing per commit. Parts not yet done are tried first: an
+// executor runs them in order.
+// The multisig's signers as this wallet knows them (64 hex): those of the last
+// registry answer it kept ("R"), and those it was added with.
+std::set<std::string> known_signers(const tier::cli::WalletStore& store, const std::string& mda_hex) {
+  std::set<std::string> out;
+  for (const auto& it : store.ms_items(mda_hex, "R")) {
+    const auto v = ms::decode_config_view(tier::crypto::ByteSpan(it.data.data(), it.data.size()));
+    if (v && *v && hex_of((*v)->mda) == mda_hex) {
+      for (const auto& k : (*v)->signers.members) {
+        out.insert(hex_of(k));
+      }
+    }
+  }
+  if (const auto m = store.multisig_by_mda(mda_hex)) {
+    out.insert(m->members.begin(), m->members.end());
+  }
+  return out;
+}
+
 std::optional<std::uint32_t> note_parts(const tier::crypto::Digest256& network_id,
                                         tier::cli::WalletStore& store,
                                         const std::string& mda_hex,
@@ -627,30 +655,64 @@ std::optional<std::uint32_t> note_parts(const tier::crypto::Digest256& network_i
   if (markers.empty()) {
     return std::nullopt;
   }
-  const auto tx = hex_of(tier::codec::transfer_tx_hash(body));
-  const auto now = static_cast<std::int64_t>(std::time(nullptr));
+  struct Payout {
+    std::uint64_t slot = 0;
+    std::uint32_t parts = 0;
+    bool by_signer = false;
+    std::vector<std::string> subjects;
+  };
+  const auto signers = known_signers(store, mda_hex);
+  std::map<tier::crypto::Digest256, Payout> payouts;
   for (const auto& pi : store.ms_items(mda_hex, "P")) {
     const auto decoded = ms::decode_proposal(network_id, pi.data);
     if (!decoded || decoded->kind != ms::kKindPay) {
       continue;
     }
     const ms::Proposal& p = *decoded;
-    const auto iid = ms::intent_id(ms::Intent{p.mda, p.slot, p.root, p.parts});
-    std::uint32_t part = p.parts;  // p.parts: none of its parts
-    if (markers.front() == ms::slot_marker(p.slot) && body.memo_hash == ms::anchor_memo(iid)) {
+    Payout& po = payouts[ms::intent_id(ms::Intent{p.mda, p.slot, p.root, p.parts})];
+    po.slot = p.slot;
+    po.parts = p.parts;
+    po.by_signer = po.by_signer || signers.count(hex_of(p.creator)) != 0;
+    if (std::find(po.subjects.begin(), po.subjects.end(), pi.subject) == po.subjects.end()) {
+      po.subjects.push_back(pi.subject);
+    }
+  }
+  const auto tx = hex_of(tier::codec::transfer_tx_hash(body));
+  const auto now = static_cast<std::int64_t>(std::time(nullptr));
+  for (const auto& [iid, po] : payouts) {
+    std::uint32_t part = po.parts;  // po.parts: none of its parts
+    if (markers.front() == ms::slot_marker(po.slot) && body.memo_hash == ms::anchor_memo(iid)) {
       part = 0;
-      (void)store.put_ms_item(tier::cli::MultisigItem{mda_hex, "A", pi.subject, "", bare, now});
     } else {
-      for (std::uint32_t i = 1; i < p.parts && part == p.parts; ++i) {
-        if (markers.front() == ms::part_marker(iid, i)) {
-          part = i;
+      std::set<std::uint32_t> done;
+      bool anchored = false;
+      for (const auto& subject : po.subjects) {
+        anchored = anchored || !store.ms_items(mda_hex, "A", subject).empty();
+        for (const auto& d : store.ms_items(mda_hex, "D", subject)) {
+          done.insert(static_cast<std::uint32_t>(std::strtoul(d.key.c_str(), nullptr, 10)));
+        }
+      }
+      if (!anchored && !po.by_signer) {
+        continue;
+      }
+      for (int pass = 0; pass < 2 && part == po.parts; ++pass) {
+        for (std::uint32_t i = 1; i < po.parts; ++i) {
+          if ((done.count(i) == 0) == (pass == 0) && markers.front() == ms::part_marker(iid, i)) {
+            part = i;
+            break;
+          }
         }
       }
     }
-    if (part < p.parts) {
-      (void)store.put_ms_item(tier::cli::MultisigItem{
-          mda_hex, "D", pi.subject, chunk_key(part), std::vector<std::uint8_t>(tx.begin(), tx.end()),
-          now});
+    if (part < po.parts) {
+      for (const auto& subject : po.subjects) {
+        if (part == 0) {
+          (void)store.put_ms_item(tier::cli::MultisigItem{mda_hex, "A", subject, "", bare, now});
+        }
+        (void)store.put_ms_item(tier::cli::MultisigItem{
+            mda_hex, "D", subject, chunk_key(part), std::vector<std::uint8_t>(tx.begin(), tx.end()),
+            now});
+      }
       return part;
     }
   }
@@ -1249,15 +1311,14 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
   return w.store.put_ms_item(item);
 }
 
-std::optional<FullProposal> load_proposal(const tier::crypto::Digest256& network_id,
-                                          const tier::cli::WalletStore& store,
-                                          const std::string& mda_hex,
-                                          const std::string& subject_hex) {
-  const auto items = store.ms_items(mda_hex, "P", subject_hex);
-  if (items.empty()) {
-    return std::nullopt;
-  }
-  auto p = ms::decode_proposal(network_id, items.front().data);
+namespace {
+
+// One kept proposal of `subject_hex` with the payments its creator sent.
+std::optional<FullProposal> load_one_proposal(const tier::crypto::Digest256& network_id,
+                                              const tier::cli::WalletStore& store,
+                                              const tier::cli::MultisigItem& item,
+                                              const std::string& subject_hex) {
+  auto p = ms::decode_proposal(network_id, item.data);
   if (!p) {
     return std::nullopt;
   }
@@ -1303,6 +1364,41 @@ std::optional<FullProposal> load_proposal(const tier::crypto::Digest256& network
     f.complete = true;
   }
   return f;
+}
+
+}  // namespace
+
+std::optional<FullProposal> load_proposal(
+    const tier::crypto::Digest256& network_id, const tier::cli::WalletStore& store,
+    const std::string& mda_hex, const std::string& subject_hex,
+    const std::vector<tier::crypto::Ed25519PublicKey>* members) {
+  // Several proposals can share a subject (it binds what is approved, not who
+  // proposed it or the memo), and anyone can send one. Prefer one made by a
+  // current member, then one whose payments are all here: a stranger's copy
+  // without its chunks must not leave the real payout incomplete.
+  auto items = store.ms_items(mda_hex, "P", subject_hex);
+  const auto by_member = [&](const tier::cli::MultisigItem& it) {
+    if (members == nullptr) {
+      return false;
+    }
+    const auto p = ms::decode_proposal(network_id, it.data);
+    return p && std::find(members->begin(), members->end(), p->creator) != members->end();
+  };
+  std::stable_partition(items.begin(), items.end(), by_member);
+  std::optional<FullProposal> first;
+  for (const auto& it : items) {
+    auto f = load_one_proposal(network_id, store, it, subject_hex);
+    if (!f) {
+      continue;
+    }
+    if (f->complete) {
+      return f;
+    }
+    if (!first) {
+      first = std::move(f);
+    }
+  }
+  return first;
 }
 
 // ---- Exchange files ----

@@ -417,6 +417,26 @@ void run_multisig(const fs::path& dir) {
             full->payments[0].output.amount == 1200,
         "the full proposal is assembled from the creator's chunk only");
   {
+    // A stranger's copy of the proposal (same subject: it binds the intent, not
+    // the creator or the memo), sent without payments: the real one is still
+    // loaded complete, and with the signers known a member's is preferred.
+    const auto stranger = NodeIdentity::generate();
+    ms::Proposal fake = p;
+    fake.creator = stranger.public_key();
+    fake.memo = "fake";
+    fake.sig = sign_ms(c.version.network_id, stranger, ms::proposal_digest(fake));
+    check(ms::proposal_subject(fake) == subject &&
+              tier::client::store_coordination(*w1, ms::encode_proposal(fake)),
+          "a stranger's copy with the same subject is stored");
+    const auto got = tier::client::load_proposal(c.version.network_id, w1->store, mda_hex, subject_hex);
+    check(got && got->complete && got->proposal.memo == "march",
+          "the stranger's copy does not leave the real proposal incomplete");
+    const auto by_member = tier::client::load_proposal(c.version.network_id, w1->store, mda_hex,
+                                                       subject_hex, &cfg->signers.members);
+    check(by_member && by_member->proposal.creator == m2.public_key(),
+          "a current member's proposal is preferred");
+  }
+  {
     // The creator signing two different chunks for one index: nothing to
     // choose between, the proposal stays incomplete.
     ms::Proposal q = p;
@@ -510,6 +530,17 @@ void run_multisig(const fs::path& dir) {
     if (!w4) {
       return;
     }
+    // A stranger's copy under another epoch: the same payout (intent), another
+    // subject. Stored first, it must not take the anchor from the real one.
+    const auto stranger = NodeIdentity::generate();
+    ms::Proposal copy = p;
+    copy.creator = stranger.public_key();
+    copy.epoch = p.epoch + 1;
+    copy.sig = sign_ms(c.version.network_id, stranger, ms::proposal_digest(copy));
+    const std::string copy_subject = tier::client::to_hex(ms::proposal_subject(copy));
+    check(copy_subject != subject_hex &&
+              tier::client::store_coordination(*w4, ms::encode_proposal(copy)),
+          "a stranger's copy under another epoch is stored");
     check(tier::client::store_coordination(*w4, proposal), "the fresh wallet holds the proposal");
     std::size_t to_multisig = 0;
     for (const auto& o : anchor->transfer.body.outputs) {
@@ -524,6 +555,8 @@ void run_multisig(const fs::path& dir) {
     check(!w4->store.ms_items(mda_hex, "A", subject_hex).empty() &&
               !w4->store.ms_items(mda_hex, "D", subject_hex).empty(),
           "the fresh wallet recorded the anchor and part 0");
+    check(!w4->store.ms_items(mda_hex, "A", copy_subject).empty(),
+          "the copy naming the same payout got the record too, not instead");
     check(w4->store.spendable(mda_hex).size() == before + to_multisig,
           "the change to the multisig is recorded");
   }

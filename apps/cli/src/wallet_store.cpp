@@ -495,28 +495,38 @@ void WalletStore::drop_pending(const std::string& tx_hash) {
 
 bool WalletStore::abandon_pending(const std::string& tx_hash) {
   const bool existed = pending_spend(tx_hash).has_value();
-  sqlite3_stmt* st = nullptr;
-  // Keep the signed transfer: only its coins are freed.
-  if (sqlite3_prepare_v2(db_,
-                         "INSERT OR REPLACE INTO abandoned_spends "
-                         "SELECT tx_hash, owner_id, transfer, recipients, ts "
-                         "FROM pending_spends WHERE tx_hash=?1",
-                         -1, &st, nullptr) == SQLITE_OK) {
-    bind_text(st, 1, tx_hash);
-    sqlite3_step(st);
+  if (!existed) {
+    return false;
   }
-  sqlite3_finalize(st);
-  st = nullptr;
-  if (sqlite3_prepare_v2(db_,
-                         "UPDATE coins SET status=0, spent_tx='' "
-                         "WHERE status=1 AND spent_tx=?1",
-                         -1, &st, nullptr) == SQLITE_OK) {
-    bind_text(st, 1, tx_hash);
-    sqlite3_step(st);
+  // One transaction: the transfer is kept, its coins freed and the pending
+  // entry dropped together, or none of it (a crash cannot leave the coins free
+  // while the spend is still sent again as pending).
+  if (!exec_sql(db_, "BEGIN IMMEDIATE")) {
+    return false;
   }
-  sqlite3_finalize(st);
-  drop_pending(tx_hash);
-  return existed;
+  bool ok = true;
+  for (const char* sql : {"INSERT OR REPLACE INTO abandoned_spends "
+                          "SELECT tx_hash, owner_id, transfer, recipients, ts "
+                          "FROM pending_spends WHERE tx_hash=?1",
+                          "UPDATE coins SET status=0, spent_tx='' "
+                          "WHERE status=1 AND spent_tx=?1",
+                          "DELETE FROM pending_spends WHERE tx_hash=?1"}) {
+    sqlite3_stmt* st = nullptr;
+    ok = sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) == SQLITE_OK;
+    if (ok) {
+      bind_text(st, 1, tx_hash);
+      ok = sqlite3_step(st) == SQLITE_DONE;
+    }
+    sqlite3_finalize(st);
+    if (!ok) {
+      break;
+    }
+  }
+  if (!exec_sql(db_, ok ? "COMMIT" : "ROLLBACK")) {
+    (void)exec_sql(db_, "ROLLBACK");
+    return false;
+  }
+  return ok;
 }
 
 void WalletStore::add_outgoing(const OutgoingParcel& p) {

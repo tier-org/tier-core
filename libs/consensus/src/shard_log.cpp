@@ -380,6 +380,10 @@ bool ShardLog::commit(const Entry& entry, const tier::state::WriteSet& writes,
   });
 }
 
+bool ShardLog::set_commit_proof(ByteSpan commit_proof) {
+  return set_meta(db_, "commit_proof", to_hex(commit_proof));
+}
+
 std::vector<Byte> ShardLog::commit_proof() const {
   std::vector<Byte> out;
   const auto h = get_meta(db_, "commit_proof");

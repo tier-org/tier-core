@@ -2221,7 +2221,7 @@ int apply_nonpay_proposal(Acting& a, const ms::Proposal& p, const std::string& s
 
 // Pay out (the rest of) an approved payout. The executor only.
 int execute_payout(Acting& a, const std::string& subject_hex, bool keep) {
-  const auto full = tier::client::load_proposal(a.wallet.genesis.committee.network_id, a.wallet.store, mda_hex(a), subject_hex);
+  const auto full = tier::client::load_proposal(a.wallet.genesis.committee.network_id, a.wallet.store, mda_hex(a), subject_hex, &a.cfg.signers.members);
   if (!full || !full->complete) {
     std::fputs("tier: this wallet does not hold all of the payout's payments yet "
                "(`sync`, or ask the proposer to send it again)\n",
@@ -2506,7 +2506,8 @@ int cmd_multisig_add(const std::vector<std::string>& args) {
 void print_proposal_line(const tier::crypto::Digest256& network_id,
                          const tier::cli::WalletStore& store, const std::string& mda,
                          const tier::cli::MultisigItem& it, const ms::ConfigView* cfg) {
-  const auto full = tier::client::load_proposal(network_id, store, mda, it.subject);
+  const auto full = tier::client::load_proposal(network_id, store, mda, it.subject,
+                                                cfg != nullptr ? &cfg->signers.members : nullptr);
   if (!full) {
     return;
   }
@@ -2636,7 +2637,8 @@ int cmd_multisig_proposal(const Keyring& ring, const std::vector<std::string>& a
   if (!net) {
     return 1;
   }
-  const auto full = tier::client::load_proposal(*net, *store, mda, *subject);
+  const auto full = tier::client::load_proposal(*net, *store, mda, *subject,
+                                                cfg ? &cfg->signers.members : nullptr);
   if (!full) {
     return 1;
   }
@@ -2979,7 +2981,7 @@ int cmd_multisig_cancel(const Keyring& ring, const std::vector<std::string>& arg
     return 1;
   }
   const auto subject = find_proposal(a->wallet.store, mda_hex(*a), args[5]);
-  const auto full = subject ? tier::client::load_proposal(a->wallet.genesis.committee.network_id, a->wallet.store, mda_hex(*a), *subject)
+  const auto full = subject ? tier::client::load_proposal(a->wallet.genesis.committee.network_id, a->wallet.store, mda_hex(*a), *subject, &a->cfg.signers.members)
                             : std::nullopt;
   if (!subject || !full || full->proposal.kind != ms::kKindPay) {
     std::fputs("tier: only a payout can be cancelled\n", stderr);
@@ -3061,7 +3063,7 @@ int cmd_multisig_vote(const Keyring& ring, const std::vector<std::string>& args,
       return 1;
     }
   }
-  const auto loaded = tier::client::load_proposal(a->wallet.genesis.committee.network_id, a->wallet.store, mda_hex(*a), *subject);
+  const auto loaded = tier::client::load_proposal(a->wallet.genesis.committee.network_id, a->wallet.store, mda_hex(*a), *subject, &a->cfg.signers.members);
   const auto subj_opt = digest_from_hex(*subject);
   if (!loaded || !subj_opt) {
     return 1;
@@ -3141,7 +3143,7 @@ int cmd_multisig_withdraw(const Keyring& ring, const std::vector<std::string>& a
     return 1;
   }
   const auto subject = find_proposal(a->wallet.store, mda_hex(*a), args[5]);
-  const auto full = subject ? tier::client::load_proposal(a->wallet.genesis.committee.network_id, a->wallet.store, mda_hex(*a), *subject)
+  const auto full = subject ? tier::client::load_proposal(a->wallet.genesis.committee.network_id, a->wallet.store, mda_hex(*a), *subject, &a->cfg.signers.members)
                             : std::nullopt;
   const auto subject_d = subject ? digest_from_hex(*subject) : std::nullopt;
   if (!full || !subject || !subject_d) {
@@ -3180,7 +3182,7 @@ int cmd_multisig_execute(const Keyring& ring, const std::vector<std::string>& ar
     return 1;
   }
   const auto subject = find_proposal(a->wallet.store, mda_hex(*a), args[5]);
-  const auto full = subject ? tier::client::load_proposal(a->wallet.genesis.committee.network_id, a->wallet.store, mda_hex(*a), *subject)
+  const auto full = subject ? tier::client::load_proposal(a->wallet.genesis.committee.network_id, a->wallet.store, mda_hex(*a), *subject, &a->cfg.signers.members)
                             : std::nullopt;
   if (!full || !subject) {
     return 1;
@@ -3409,7 +3411,7 @@ int cmd_multisig_run(const Keyring& ring, const std::vector<std::string>& args) 
       if (const auto r = retry.find(subject); r != retry.end() && now < r->second.at) {
         continue;
       }
-      const auto full = tier::client::load_proposal(act.wallet.genesis.committee.network_id, act.wallet.store, owner, subject);
+      const auto full = tier::client::load_proposal(act.wallet.genesis.committee.network_id, act.wallet.store, owner, subject, &act.cfg.signers.members);
       if (!full || !full->complete) {
         continue;
       }

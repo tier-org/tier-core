@@ -411,9 +411,11 @@ void GatewayServer::housekeep() {
     std::printf("client gateway: dropped %zu expired message(s) from the mailbox\n",
                 expired);
   }
-  // A client that has not attached for the message TTL gives up its slot
-  // (max_clients), else idle keys would fill the node for good. One attached
-  // now keeps it: it puts its record again on its next session.
+  // A client that has not attached for the message TTL, with nothing left
+  // queued for it, gives up its slot (max_clients), else idle keys would fill
+  // the node for good. One attached now keeps it: it puts its record again on
+  // its next session. The daemon stops routing it here (forget_), so mail for
+  // it is no longer taken in: the sender leaves it with the keepers.
   std::size_t forgotten = 0;
   for (const auto& pk : mailbox_.idle_clients(wall)) {
     if (online_.count(pk) != 0) {
@@ -422,6 +424,9 @@ void GatewayServer::housekeep() {
     mailbox_.forget_client(span_of(pk));
     local_registered_.erase(pk);
     delegated_.erase(pk);
+    if (forget_) {
+      forget_(pk);
+    }
     ++forgotten;
   }
   if (forgotten > 0) {

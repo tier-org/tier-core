@@ -308,10 +308,12 @@ struct FullProposal {
   std::vector<tier::modules::multisig::Payment> payments;
   bool complete = false;  // all chunks present and matching
 };
-[[nodiscard]] std::optional<FullProposal> load_proposal(const tier::crypto::Digest256& network_id,
-                                                        const tier::cli::WalletStore& store,
-                                                        const std::string& mda_hex,
-                                                        const std::string& subject_hex);
+// Several kept proposals may share the subject (anyone can send one): one by
+// a current member (`members`, when known) is preferred, then a complete one.
+[[nodiscard]] std::optional<FullProposal> load_proposal(
+    const tier::crypto::Digest256& network_id, const tier::cli::WalletStore& store,
+    const std::string& mda_hex, const std::string& subject_hex,
+    const std::vector<tier::crypto::Ed25519PublicKey>* members = nullptr);
 
 // ---- Assets (tokens) ----
 //

@@ -169,8 +169,8 @@ fi
 # ---------------------------------------------------------------------------
 # The package creates /etc/tier/tierd.toml (preset "client") on a first install,
 # so the file exists after apt. It is replaced only when it is still unedited:
-# equal to the packaged template, or, for a config from a release that shipped it
-# as a conffile, to the md5 dpkg recorded. An operator's edits are never
+# the same settings as the packaged template (comments aside), or, for a config
+# from a release that shipped it as a conffile, the md5 dpkg recorded. An operator's edits are never
 # overwritten.
 CONFIG_DST="/etc/tier/tierd.toml"
 CONFIG_SRC="/usr/share/doc/${PACKAGE}/tierd.${PRESET}.toml"
@@ -182,12 +182,19 @@ config_preset() {
     sed -nE 's/^[[:space:]]*preset[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$1" | head -n1
 }
 
-# Whether the config is still the copy the package installed.
+# A config's settings: its lines without comment-only and blank lines.
+config_settings() {
+    grep -vE '^[[:space:]]*(#|$)' "$1" || true
+}
+
+# Whether the config is still the copy the package installed. Compared by its
+# settings, so a config created from an older template (one whose comments
+# changed since) still counts as unedited.
 config_unedited() {
     local shipped current
     current="$(md5sum "$CONFIG_DST" | awk '{ print $1 }')"
     if [ -f "$CONFIG_TEMPLATE" ] &&
-       [ "$(md5sum "$CONFIG_TEMPLATE" | awk '{ print $1 }')" = "$current" ]; then
+       [ "$(config_settings "$CONFIG_TEMPLATE")" = "$(config_settings "$CONFIG_DST")" ]; then
         return 0
     fi
     shipped="$(dpkg-query -W -f='${Conffiles}\n' "$PACKAGE" 2>/dev/null \

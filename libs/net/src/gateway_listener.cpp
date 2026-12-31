@@ -20,6 +20,9 @@ namespace {
 // this many chunks per connection, so a flood can never monopolise the loop.
 constexpr int kMaxAcceptPerPass = 8;
 constexpr int kReadChunk = 16384;
+// What is left past these chunks stays in the socket: poll() reports it again
+// next pass (level-triggered), after every other connection had its turn.
+constexpr int kMaxReadChunksPerPass = 8;
 constexpr std::size_t kCompactAt = std::size_t{1} << 20;
 
 std::array<GatewayListener::Byte, 4> u32_be(std::uint32_t v) {
@@ -240,7 +243,7 @@ void GatewayListener::poll(const OnMessage& on_message,
     if ((re & (POLLIN | POLLHUP | POLLERR)) != 0) {
       std::array<Byte, kReadChunk> buf{};
       bool closed = false;
-      for (;;) {
+      for (int chunk = 0; chunk < kMaxReadChunksPerPass; ++chunk) {
         const ssize_t n = ::recv(c.fd, buf.data(), buf.size(), 0);
         if (n > 0) {
           c.rbuf.insert(c.rbuf.end(), buf.data(), buf.data() + n);

@@ -102,14 +102,17 @@ class Shard {
   // --- Catch-up (design section 6) -----------------------------------------
 
   // Encode a SyncRequest for the entries this replica is missing: everything
-  // after last_committed_seq(), up to `max` (capped at kSyncMaxEntries). Send it
-  // to any committee peer; feed its reply to apply_sync().
+  // after last_committed_seq(), up to `max` (capped at kSyncMaxEntries), and the
+  // commit proof of last_committed_seq() when this replica has none. Send it to
+  // any committee peer; feed its reply to apply_sync().
   [[nodiscard]] std::vector<Byte> sync_request(std::size_t max) const;
 
   // Answer a peer's SyncRequest from the durable log: the contiguous committed
   // run it asked for, encoded as a SyncResponse (cut to kSyncMaxResponseBytes).
   // Returns empty when there is no log to serve from, the request does not
-  // parse, it names a different committee, or there is nothing past after_seq.
+  // parse, it names a different committee, or there is nothing past after_seq
+  // (unless the peer wants the proof of that seq, our head too: then the proof
+  // alone).
   [[nodiscard]] std::vector<Byte> serve_sync(ByteSpan request) const;
 
   // Apply a peer's SyncResponse, NOT trusting the sender: each entry's shard

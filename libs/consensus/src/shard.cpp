@@ -114,6 +114,7 @@ std::vector<Byte> Shard::sync_request(std::size_t max) const {
   r.committee_hash = tier::codec::committee_version_hash(committee_);
   r.after_seq = replica_->last_committed_seq();
   r.max = static_cast<std::uint16_t>(std::min<std::size_t>(max, kSyncMaxEntries));
+  r.want_proof = replica_->needs_commit_proof();
   return encode_sync_request(r);
 }
 
@@ -137,14 +138,21 @@ std::vector<Byte> Shard::serve_sync(ByteSpan request) const {
   resp.committee_hash = req->committee_hash;
   resp.entries = log_->entries_after(req->after_seq, want);
   trim_sync_response(resp, kSyncMaxResponseBytes);
+  const std::optional<CommitProof>& proof = replica_->last_commit_proof();
   if (resp.entries.empty()) {
+    // At our head without its proof (a log from before proofs, or an entry
+    // that came without one): the proof alone, so it can vote in view changes.
+    if (req->want_proof && proof && req->after_seq == replica_->last_committed_seq() &&
+        proof->seq == req->after_seq) {
+      resp.head_proof = *proof;
+      return encode_sync_response(resp);
+    }
     return {};  // nothing past their point; no reply worth sending
   }
   // Ending at our head: send its commit proof too, within the budget (else
   // end one entry earlier, where no proof is due). One entry alone may exceed
   // the budget up to the frame; one too large for the frame with the proof
-  // goes without it: the peer then sits out view changes until its next commit.
-  const std::optional<CommitProof>& proof = replica_->last_commit_proof();
+  // goes without it: the peer asks for it alone next (want_proof).
   if (proof && resp.entries.back().seq == replica_->last_committed_seq() &&
       proof->seq == resp.entries.back().seq) {
     resp.head_proof = *proof;
@@ -210,6 +218,23 @@ std::size_t Shard::apply_sync(Clock::time_point now, ByteSpan response) {
     record(std::move(cr));
     replica_->note_external_commit(now, e.seq, tier::crypto::sha256(request), proof);
     ++applied;
+  }
+  // The proof alone, of our head: it must name exactly the entry we committed
+  // there (its request and result) and verify; then it is kept and stored.
+  if (resp->entries.empty() && resp->head_proof && log_ != nullptr &&
+      replica_->needs_commit_proof() &&
+      resp->head_proof->seq == replica_->last_committed_seq()) {
+    const auto head = log_->entries_after(resp->head_proof->seq - 1, 1);
+    if (head.size() == 1 && head[0].seq == resp->head_proof->seq &&
+        head[0].result_digest == resp->head_proof->result_digest &&
+        replica_->adopt_commit_proof(
+            *resp->head_proof,
+            tier::crypto::sha256(ByteSpan(head[0].request.data(), head[0].request.size())))) {
+      const std::vector<Byte> raw = encode_commit_proof(*resp->head_proof);
+      if (!log_->set_commit_proof(ByteSpan(raw.data(), raw.size()))) {
+        persist_ok_ = false;
+      }
+    }
   }
   return applied;
 }

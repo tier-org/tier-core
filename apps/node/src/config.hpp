@@ -37,7 +37,7 @@
 //   ttl_days = 30                  # a queued message older than this is dropped
 //   max_clients = 10000            # client records, and delegations, kept;
 //                                  # a tenth per local user; one idle for
-//                                  # ttl_days is forgotten
+//                                  # ttl_days with nothing queued is forgotten
 //
 // Top-level keys must come before the first table header, as in TOML. The
 // tables are [witness], [payments], [shard] and [mailbox]. [mailbox] values

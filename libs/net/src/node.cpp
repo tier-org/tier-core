@@ -1977,6 +1977,10 @@ bool Node::has_client_delegation(const tier::core::PeerId& device) const {
   return delegated_clients_.find(device) != delegated_clients_.end();
 }
 
+void Node::remove_client_delegation(const tier::core::PeerId& device) {
+  delegated_clients_.erase(device);
+}
+
 void Node::on_client_record_request(
     std::function<std::optional<std::vector<tier::crypto::Byte>>(
         const tier::crypto::Ed25519PublicKey&)>

@@ -27,6 +27,11 @@ std::vector<Byte> encode_sync_request(const SyncRequest& r) {
   e.fixed(r.committee_hash);
   e.u64(r.after_seq);
   e.u16(r.max);
+  // Only when set: a request without it is byte for byte the one older nodes
+  // send and accept.
+  if (r.want_proof) {
+    e.boolean(true);
+  }
   return e.take();
 }
 
@@ -44,6 +49,12 @@ std::optional<SyncRequest> decode_sync_request(ByteSpan input) {
     r.committee_hash = d.fixed<tier::crypto::kDigest256Size>();
     r.after_seq = d.u64();
     r.max = d.u16();
+    if (d.remaining() > 0) {
+      r.want_proof = d.boolean();
+      if (!r.want_proof) {
+        return std::nullopt;  // the flag is written only when set
+      }
+    }
     d.expect_end();
     return r;
   } catch (const tier::codec::CodecError&) {
@@ -65,8 +76,10 @@ std::vector<Byte> encode_sync_response(const SyncResponse& r) {
     const std::vector<Byte> cert = tier::codec::encode_certificate(entry.certificate);
     e.bytes_u32(ByteSpan(cert.data(), cert.size()));
   }
-  e.boolean(r.head_proof.has_value());
+  // The proof only when there is one: a response without it is byte for byte
+  // the one older nodes send and accept.
   if (r.head_proof) {
+    e.boolean(true);
     const std::vector<Byte> proof = encode_commit_proof(*r.head_proof);
     e.bytes_u32(ByteSpan(proof.data(), proof.size()));
   }
@@ -109,10 +122,13 @@ std::optional<SyncResponse> decode_sync_response(ByteSpan input) {
       entry.certificate = std::move(*decoded);
       r.entries.push_back(std::move(entry));
     }
-    if (d.boolean()) {
+    if (d.remaining() > 0) {
+      if (!d.boolean()) {
+        return std::nullopt;  // the flag is written only with a proof
+      }
       const std::vector<Byte> raw = d.bytes_u32(kMaxCommitProofBytes);
       auto proof = decode_commit_proof(ByteSpan(raw.data(), raw.size()));
-      if (!proof || r.entries.empty() || proof->seq != r.entries.back().seq) {
+      if (!proof || (!r.entries.empty() && proof->seq != r.entries.back().seq)) {
         return std::nullopt;
       }
       r.head_proof = std::move(*proof);
@@ -126,7 +142,7 @@ std::optional<SyncResponse> decode_sync_response(ByteSpan input) {
 
 void trim_sync_response(SyncResponse& r, std::size_t budget) {
   // Header: format, type, committee_number, committee_hash, count; and the
-  // proof flag.
+  // proof flag (written only with a proof; counted always, to keep room).
   std::size_t total = 1 + 1 + 8 + tier::crypto::kDigest256Size + 2 + 1;
   std::size_t keep = 0;
   for (const ShardLog::Entry& entry : r.entries) {

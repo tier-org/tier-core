@@ -39,6 +39,10 @@ struct SyncRequest {
   Digest256 committee_hash{};
   std::uint64_t after_seq = 0;      // deliver entries with seq > after_seq
   std::uint16_t max = 0;            // at most this many (capped at kSyncMaxEntries)
+  // The asker holds after_seq committed but no commit proof of it (its log
+  // predates proofs, or the entry came without one): a server at the same head
+  // answers with the proof alone.
+  bool want_proof = false;
 };
 
 struct SyncResponse {
@@ -47,12 +51,14 @@ struct SyncResponse {
   std::vector<ShardLog::Entry> entries;  // ascending seq, contiguous
   // The commit proof of the last entry, when it is the server's head and the
   // proof fits the frame: a replica caught up to it can then prove its
-  // committed seq in a view change.
+  // committed seq in a view change. With no entries: the proof of the asker's
+  // own head (SyncRequest::want_proof).
   std::optional<CommitProof> head_proof;
 };
 
 // [format:1][type:1=kRequest][committee_number:8][committee_hash:32]
-//   [after_seq:8][max:2]
+//   [after_seq:8][max:2] then [want_proof:1=1] only when set (a request
+//   without it is the pre-proof format, accepted both ways)
 [[nodiscard]] std::vector<tier::codec::Byte> encode_sync_request(
     const SyncRequest& r);
 [[nodiscard]] std::optional<SyncRequest> decode_sync_request(
@@ -61,11 +67,12 @@ struct SyncResponse {
 // [format:1][type:1=kResponse][committee_number:8][committee_hash:32]
 //   [count:2] then count x Entry, where Entry is
 //   [seq:8][request:bytes_u32][result_digest:32][certificate:bytes_u32]
-//   then [has_proof:1] and, if set, [commit_proof:bytes_u32]
+//   then, only with a proof, [has_proof:1=1][commit_proof:bytes_u32] (a
+//   response without it is the pre-proof format, accepted both ways)
 // Rejects count > kSyncMaxEntries, an over-long request/certificate, a
 // non-contiguous or non-ascending seq run, a malformed certificate, a proof
-// for another seq than the last entry's (or with no entry), or trailing
-// bytes.
+// for another seq than the last entry's (with entries), a proof flag of 0,
+// or trailing bytes.
 [[nodiscard]] std::vector<tier::codec::Byte> encode_sync_response(
     const SyncResponse& r);
 [[nodiscard]] std::optional<SyncResponse> decode_sync_response(

@@ -184,16 +184,20 @@ void run_limits() {
   check(mb->get_record(a).has_value() && mb->delegations().size() == 2,
         "the purge leaves records and delegations");
 
-  // Idle clients: past the ttl with nothing put, A and B are idle; forgetting
-  // B frees its slot on the full node.
+  // Idle clients: past the ttl with nothing put and nothing queued. A message
+  // waiting for B keeps B (the message lives its own ttl); once it is gone, B
+  // is idle too, and forgetting B frees its slot on the full node.
   check(mb->idle_clients(now).empty(), "no client idle before the ttl");
   check(mb->enqueue(b, blob({1})).has_value(), "a message waits for B");
   const auto later = now + 101;
   const auto idle = mb->idle_clients(later);
-  check(idle.size() == 2, "both idle past the ttl");
+  check(idle.size() == 1 && idle[0] == a, "only A idle: a message still waits for B");
+  check(mb->count(b) == 1, "the message for B is kept");
+  check(mb->purge_expired(later) == 1 && mb->idle_clients(later).size() == 2,
+        "B idle once its message expired");
   mb->forget_client(b);
-  check(!mb->get_record(b).has_value() && mb->count(b) == 0 && mb->delegations().size() == 1,
-        "a forgotten client's record, delegation and queue are gone");
+  check(!mb->get_record(b).has_value() && mb->delegations().size() == 1,
+        "a forgotten client's record and delegation are gone");
   check(mb->has_record_room(c, uid_of(c)) && mb->put_record(c, blob({3}), uid_of(c)) &&
             mb->has_delegation_room(c, uid_of(c)) && mb->put_delegation(c, blob({3}), uid_of(c)),
         "its slot takes a new client");

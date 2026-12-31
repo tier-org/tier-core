@@ -89,6 +89,8 @@ class ShardLog final : public tier::state::StateView {
   [[nodiscard]] bool commit(const Entry& entry, const tier::state::WriteSet& writes,
                             const Digest256& head, ByteSpan commit_proof = {});
 
+  // Keep `commit_proof` beside the head entry (one learned after its commit).
+  [[nodiscard]] bool set_commit_proof(ByteSpan commit_proof);
   // The encoded commit proof of the head entry, as commit() last kept it
   // (empty when none).
   [[nodiscard]] std::vector<Byte> commit_proof() const;

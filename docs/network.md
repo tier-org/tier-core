@@ -225,9 +225,11 @@ Defaults: 64 MiB and 10000 messages queued per recipient (`max_bytes`,
 keeps records of at most 10000 clients, and as many delegations
 (`max_clients`). One local user keeps at most a tenth of them (1000 by
 default), so no user's keys can fill the node. A client that has not
-connected for `ttl_days` is forgotten: its record, delegation and queued mail
-are dropped, and its place is free for a new client. A message that does not fit is refused, and nothing queued
-earlier is dropped for it. A `tier` client whose message is refused leaves it
+connected for `ttl_days` and has no mail left in its queue is forgotten: its
+record and delegation are dropped, the node no longer takes in mail for it, and
+its place is free for a new client. Mail queued for a client is kept its full
+`ttl_days` either way. A message that does not fit is refused, and nothing
+queued earlier is dropped for it. A `tier` client whose message is refused leaves it
 with the recipient's keepers. A message relayed from another node into a full
 mailbox is dropped, and the node logs the count once an hour.
 

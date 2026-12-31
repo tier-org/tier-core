@@ -234,6 +234,31 @@ void test_catchup_rejects_tampered_request() {
     check(!net.shards[3]->replica().last_commit_proof().has_value(),
           "a forged head proof is not kept");
     check(net.logs[3].commit_proof().empty(), "nor written beside the head");
+    // Caught up without a proof, the replica asks for it alone and keeps it.
+    const std::vector<Byte> ask = net.shards[3]->sync_request(100);
+    const auto ask_req = cns::decode_sync_request(ByteSpan(ask.data(), ask.size()));
+    check(ask_req && ask_req->want_proof, "a replica without its head's proof asks for it");
+    const std::vector<Byte> alone = net.shards[0]->serve_sync(ByteSpan(ask.data(), ask.size()));
+    const auto alone_resp = cns::decode_sync_response(ByteSpan(alone.data(), alone.size()));
+    check(alone_resp && alone_resp->entries.empty() && alone_resp->head_proof.has_value(),
+          "the server answers with the proof alone");
+    if (alone_resp && alone_resp->head_proof) {
+      auto bad_alone = *alone_resp;
+      bad_alone.head_proof->commits[0].commit_sig[0] ^= 1;
+      const std::vector<Byte> bb = cns::encode_sync_response(bad_alone);
+      (void)net.shards[3]->apply_sync(net.now, ByteSpan(bb.data(), bb.size()));
+      check(!net.shards[3]->replica().last_commit_proof().has_value(),
+            "a forged proof alone is not kept");
+      (void)net.shards[3]->apply_sync(net.now, ByteSpan(alone.data(), alone.size()));
+      check(net.shards[3]->replica().last_commit_proof().has_value() &&
+                !net.logs[3].commit_proof().empty(),
+            "the proof alone is kept and written beside the head");
+      const std::vector<Byte> then = net.shards[3]->sync_request(100);
+      const auto then_req = cns::decode_sync_request(ByteSpan(then.data(), then.size()));
+      check(then_req && !then_req->want_proof &&
+                net.shards[0]->serve_sync(ByteSpan(then.data(), then.size())).empty(),
+            "with the proof held, nothing more is asked or served");
+    }
     // A proof of another seq than the last entry's does not decode.
     auto other = cns::decode_sync_response(ByteSpan(good.data(), good.size()));
     other->head_proof->seq -= 1;
@@ -288,7 +313,40 @@ void test_catchup_large_gap() {
 
 }  // namespace
 
+// Without a proof wanted or sent, requests and responses are the pre-proof
+// encoding, so nodes of the previous release still sync with this one while a
+// committee upgrades; the flags are written only when set.
+void test_sync_format_compat() {
+  cns::SyncRequest r;
+  r.committee_number = 1;
+  r.after_seq = 7;
+  r.max = 10;
+  const std::vector<Byte> plain = cns::encode_sync_request(r);
+  check(plain.size() == 1 + 1 + 8 + 32 + 8 + 2, "a request without want_proof keeps the old size");
+  const auto back = cns::decode_sync_request(ByteSpan(plain.data(), plain.size()));
+  check(back && !back->want_proof && back->after_seq == 7, "and decodes");
+  r.want_proof = true;
+  const std::vector<Byte> asking = cns::encode_sync_request(r);
+  const auto asked = cns::decode_sync_request(ByteSpan(asking.data(), asking.size()));
+  check(asking.size() == plain.size() + 1 && asked && asked->want_proof,
+        "want_proof adds one byte and decodes");
+  std::vector<Byte> zero = plain;
+  zero.push_back(0);
+  check(!cns::decode_sync_request(ByteSpan(zero.data(), zero.size())).has_value(),
+        "a written want_proof of 0 is refused (written only when set)");
+  cns::SyncResponse resp;
+  resp.committee_number = 1;
+  const std::vector<Byte> empty = cns::encode_sync_response(resp);
+  check(empty.size() == 1 + 1 + 8 + 32 + 2 && cns::decode_sync_response(ByteSpan(empty.data(), empty.size())),
+        "a response without a proof keeps the old encoding");
+  std::vector<Byte> flag0 = empty;
+  flag0.push_back(0);
+  check(!cns::decode_sync_response(ByteSpan(flag0.data(), flag0.size())).has_value(),
+        "a written proof flag of 0 is refused");
+}
+
 int main() {
+  test_sync_format_compat();
   test_catchup();
   test_catchup_large_gap();
   test_catchup_rejects_tampered_request();

@@ -72,10 +72,12 @@ class MailboxStore {
   std::size_t purge_expired(std::int64_t now);
 
   // Clients whose record and delegation (whichever they keep) were last put
-  // at or before `now` - ttl_seconds: a client puts both on every session, so
-  // these have not attached for as long as a message is kept for them.
-  // max_clients counts the kept entries, and an idle one must not hold a slot
-  // forever. forget_client removes a client's record, delegation and queue.
+  // at or before `now` - ttl_seconds and that have nothing queued: a client
+  // puts both on every session, so these have not attached for as long as a
+  // message is kept, and every message for them has expired (purge_expired) or
+  // was taken. max_clients counts the kept entries, and an idle one must not
+  // hold a slot forever. forget_client removes a client's record and
+  // delegation; its queue is left to its own TTL (empty for an idle client).
   [[nodiscard]] std::vector<std::array<std::uint8_t, 32>> idle_clients(std::int64_t now) const;
   void forget_client(std::span<const std::uint8_t> pubkey);
 

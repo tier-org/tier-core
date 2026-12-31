@@ -126,6 +126,10 @@ class GatewayServer {
   void on_delegate(DelegateFn fn) { delegate_ = std::move(fn); }
   void on_module_query(ModuleQueryFn fn) { module_query_ = std::move(fn); }
   void on_keeper(KeeperFn fn) { keeper_ = std::move(fn); }
+  // An idle client was forgotten (record and delegation removed): the daemon
+  // stops routing and enrolling it here.
+  using ForgetFn = std::function<void(const gateway::Pubkey&)>;
+  void on_forget(ForgetFn fn) { forget_ = std::move(fn); }
 
   // Stored delegations, for re-enrolling the clients after a restart.
   [[nodiscard]] std::vector<MailboxStore::Delegation> delegations() const {
@@ -179,6 +183,7 @@ class GatewayServer {
   ForwardFn forward_;
   LookupFn lookup_;
   DelegateFn delegate_;
+  ForgetFn forget_;
   ModuleQueryFn module_query_;
   KeeperFn keeper_;
   std::optional<gateway::Pubkey> node_id_;

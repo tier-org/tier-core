@@ -117,6 +117,13 @@ class PbftReplica {
 
   // A quorum of distinct members' valid Commit signatures and result votes.
   [[nodiscard]] bool verify_commit_proof(const CommitProof& p) const;
+  // Whether the last committed seq has no proof here (it then sits out view
+  // changes): catch-up asks a peer for it.
+  [[nodiscard]] bool needs_commit_proof() const noexcept { return !can_prove_committed(); }
+  // Keep `p` as the proof of the last committed seq, learned after the commit
+  // (catch-up): only for that seq, with the request digest committed there, and
+  // when it verifies. The caller checks the result digest against its log.
+  bool adopt_commit_proof(const CommitProof& p, const tier::crypto::Digest256& req_digest);
   // The proof of the last committed seq, if this replica holds one.
   [[nodiscard]] const std::optional<CommitProof>& last_commit_proof() const noexcept {
     return last_commit_proof_;

@@ -1,11 +1,13 @@
 // libs/net GatewayListener: a persistent client connection round-trips framed
 // messages (including two frames in one write and a frame split across writes),
 // the daemon can push a frame back, and on_close fires when the peer goes away.
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -237,9 +239,63 @@ void run_limits() {
 
 }  // namespace
 
+// A client that writes without pause is read a bounded amount per pass: a
+// frame near kMaxFrame still arrives whole over several passes, and another
+// client's frame is served in the meantime.
+void run_read_budget() {
+  const std::string path =
+      (std::filesystem::temp_directory_path() / "tier_gw_read.sock").string();
+  std::filesystem::remove(path);
+  GatewayListener gw(path);
+  std::vector<std::vector<Byte>> got;
+  const auto on_msg = [&](GatewayListener::ConnId, std::span<const Byte> p) {
+    got.emplace_back(p.begin(), p.end());
+  };
+  const auto on_close = [](GatewayListener::ConnId) {};
+  const int big = dial(path);
+  const int small = dial(path);
+  check(big >= 0 && small >= 0, "two clients connected");
+  ::fcntl(big, F_SETFL, ::fcntl(big, F_GETFL) | O_NONBLOCK);
+  std::vector<Byte> payload(GatewayListener::kMaxFrame - 8, 0x5A);
+  payload.front() = 1;
+  payload.back() = 2;
+  const auto frame = framed(payload);
+  std::size_t sent = 0;
+  int passes = 0;
+  bool small_first = false;
+  while ((sent < frame.size() || got.empty() ||
+          (got.size() == 1 && got[0].size() != payload.size())) &&
+         passes < 2000) {
+    if (sent < frame.size()) {
+      const ssize_t n = ::send(big, frame.data() + sent, frame.size() - sent, 0);
+      if (n > 0) {
+        sent += static_cast<std::size_t>(n);
+      }
+    }
+    if (passes == 1) {
+      write_all(small, framed({4, 2}));
+    }
+    gw.poll(on_msg, on_close);
+    ++passes;
+    if (!got.empty() && got[0] == std::vector<Byte>({4, 2})) {
+      small_first = true;
+    }
+  }
+  const bool whole = std::any_of(got.begin(), got.end(), [&](const std::vector<Byte>& g) {
+    return g.size() == payload.size() && g.front() == 1 && g.back() == 2;
+  });
+  check(whole, "a frame near kMaxFrame arrives whole");
+  check(passes > 8, "it took several passes (bounded reads)");
+  check(small_first, "the other client's frame was served before it");
+  ::close(big);
+  ::close(small);
+  std::filesystem::remove(path);
+}
+
 int main() {
   run();
   run_limits();
+  run_read_budget();
   if (g_failures == 0) {
     std::puts("gateway_listener: all checks passed");
   }
