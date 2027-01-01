@@ -603,6 +603,19 @@ void run_multisig(const fs::path& dir) {
                     *w4, ms::encode_vote(ms::Vote{unknown_subject, 0, true,
                                                   sign_ms(c.version.network_id, outsider, unknown_subject)})),
             "nothing is kept for a proposal not kept here (it comes again with the next sync)");
+      {
+        // Held, not dropped: the caller leaves it unacknowledged until the
+        // proposal is in.
+        tier::client::HeldParcel held;
+        check(!tier::client::store_coordination(
+                  *w4, chunk_by(outsider, other_pays, unknown_subject), nullptr, &held) &&
+                  held.later && held.mda.empty(),
+              "a chunk for a proposal not here yet is held for later");
+        tier::client::HeldParcel junk;
+        check(!tier::client::store_coordination(*w4, {ms::kTagChunk, 1, 2}, nullptr, &junk) &&
+                  !junk.later,
+              "a malformed parcel is not held");
+      }
       // Fetched together in any order (a sync): the chunk before its proposal
       // is kept too, as proposals go in first.
       ms::Proposal op2 = op;
@@ -614,8 +627,11 @@ void run_multisig(const fs::path& dir) {
       ms::Proposal random_msig = op;
       random_msig.mda[1] ^= 1;
       random_msig.sig = sign_ms(c.version.network_id, outsider, ms::proposal_digest(random_msig));
-      check(!tier::client::store_coordination(*w4, ms::encode_proposal(random_msig)),
-            "a proposal for a multisig unknown here is not kept");
+      tier::client::HeldParcel held_p;
+      check(!tier::client::store_coordination(*w4, ms::encode_proposal(random_msig), nullptr,
+                                              &held_p) &&
+                held_p.later && held_p.mda == tier::client::to_hex(random_msig.mda),
+            "a proposal for a multisig unknown here is not kept, held naming its multisig");
     }
     std::size_t to_multisig = 0;
     for (const auto& o : anchor->transfer.body.outputs) {

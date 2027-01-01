@@ -148,7 +148,9 @@ void GatewayListener::trust(ConnId id) {
 
 void GatewayListener::untrust(ConnId id) {
   const auto it = conns_.find(id);
-  if (it != conns_.end()) {
+  // Only a trusted one goes back on the clock: an untrusted one keeps the
+  // time it has left (a Hello every few seconds must not hold a slot forever).
+  if (it != conns_.end() && it->second.trusted) {
     it->second.trusted = false;
     it->second.accepted_at = std::chrono::steady_clock::now();
   }

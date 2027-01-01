@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -454,27 +455,77 @@ void test_store_global_cap() {
         "cap: room comes back once records go");
 
   // One recipient filling the store on purpose does not shut it for the rest:
-  // a recipient under its equal share pushes out the largest holder's oldest.
-  auto fresh = kp::Store::open("");
-  check(fresh.has_value(), "cap: a second store opens");
-  if (!fresh) {
-    return;
+  // a recipient under its equal share pushes out the largest holder's oldest
+  // messages. Full-size records: only recipients holding a full record's
+  // worth count toward the share.
+  const auto big = [](kp::RecordType t, Byte who, Byte tag) {
+    auto r = rec(t, who, tag, 2000);
+    r.data.assign(kp::kMaxRecordData, tag);
+    return r;
+  };
+  const std::uint64_t full = kp::kMaxRecordData;
+  {
+    auto fresh = kp::Store::open("");
+    check(fresh.has_value(), "cap: a second store opens");
+    if (!fresh) {
+      return;
+    }
+    kp::Store& f = *fresh;
+    f.set_max_charged_bytes(3 * full);
+    for (Byte tag = 1; tag <= 3; ++tag) {
+      check(f.put(big(kp::RecordType::message, 1, tag), {}, now) == PR::stored,
+            "cap: one recipient fills the store");
+    }
+    check(f.put(big(kp::RecordType::message, 5, 50), {}, now) == PR::stored,
+          "cap: another recipient's message still goes in");
+    check(!f.has(kp::record_id(big(kp::RecordType::message, 1, 1))) &&
+              f.has(kp::record_id(big(kp::RecordType::message, 1, 3))),
+          "cap: the largest holder's oldest message made the room");
+    check(f.put(big(kp::RecordType::message, 1, 4), {}, now) == PR::full,
+          "cap: the large holder, past its share, gets no more");
+    check(f.put(big(kp::RecordType::message, 5, 51), {}, now) == PR::full,
+          "cap: nor does the other past its own share");
   }
-  kp::Store& f = *fresh;
-  f.set_max_charged_bytes(3 * one);
-  for (Byte tag = 1; tag <= 3; ++tag) {
-    check(f.put(rec(kp::RecordType::message, 1, tag, 2000), {}, now) == PR::stored,
-          "cap: one recipient fills the store");
+  {
+    // Many recipients holding a few bytes each do not shrink the share: the
+    // large holder still gives room to one under it.
+    auto st = kp::Store::open("");
+    check(st.has_value(), "cap: a third store opens");
+    if (!st) {
+      return;
+    }
+    kp::Store& f = *st;
+    const std::size_t tiny = rec(kp::RecordType::message, 1, 1, 2000).data.size();
+    f.set_max_charged_bytes(3 * full + 50 * tiny);
+    for (Byte tag = 1; tag <= 3; ++tag) {
+      (void)f.put(big(kp::RecordType::message, 1, tag), {}, now);
+    }
+    for (Byte who = 100; who < 150; ++who) {
+      check(f.put(rec(kp::RecordType::message, who, 1, 2000), {}, now) == PR::stored,
+            "cap: a tiny record under a fresh id");
+    }
+    check(f.put(big(kp::RecordType::message, 5, 50), {}, now) == PR::stored,
+          "cap: fresh ids with a few bytes each do not shut the store");
   }
-  check(f.put(rec(kp::RecordType::message, 5, 50, 2000), {}, now) == PR::stored,
-        "cap: another recipient's message still goes in");
-  check(!f.has(kp::record_id(rec(kp::RecordType::message, 1, 1, 2000))) &&
-            f.has(kp::record_id(rec(kp::RecordType::message, 1, 3, 2000))),
-        "cap: the largest holder's oldest record made the room");
-  check(f.put(rec(kp::RecordType::message, 1, 4, 2000), {}, now) == PR::full,
-        "cap: the large holder, past its share, gets no more");
-  check(f.put(rec(kp::RecordType::message, 5, 51, 2000), {}, now) == PR::full,
-        "cap: nor does the other past its own share");
+  {
+    // A multisig's proposals (signed by its members) are never pushed out.
+    auto st = kp::Store::open("");
+    check(st.has_value(), "cap: a fourth store opens");
+    if (!st) {
+      return;
+    }
+    kp::Store& f = *st;
+    f.set_max_charged_bytes(3 * full);
+    const std::vector<Byte> member(32, 7);
+    for (Byte tag = 1; tag <= 3; ++tag) {
+      check(f.put(big(kp::RecordType::proposal, 1, tag), {}, now, true,
+                  ByteSpan(member.data(), member.size())) == PR::stored,
+            "cap: proposals fill the store");
+    }
+    check(f.put(big(kp::RecordType::message, 5, 50), {}, now) == PR::full &&
+              f.has(kp::record_id(big(kp::RecordType::proposal, 1, 1))),
+          "cap: a message does not push out a proposal");
+  }
 }
 
 void test_store_upgrade() {
@@ -569,6 +620,17 @@ void test_sync_retries() {
   }
   check(!r.pending(a, 9) && tries == kp::SyncRetries::kMaxTries + 1,
         "retries: given up after kMaxTries refusals");
+  // A reply to a retry that does not bring a waiting record (gone at the peer)
+  // settles it; one it brought, or beyond what it covered, still waits.
+  r.refused(a, 20, t);
+  r.refused(a, 21, t);
+  r.refused(a, 40, t);
+  r.settle(a, 19, 30, {21});
+  check(!r.pending(a, 20) && r.pending(a, 21) && r.pending(a, 40),
+        "retries: one missing from a reply covering it is dropped");
+  r.settle(a, 19, std::numeric_limits<std::uint64_t>::max(), {});
+  check(!r.pending(a, 21) && !r.pending(a, 40) && !r.due(a, t + 100000).has_value(),
+        "retries: the peer's last page covers everything after it");
   for (std::uint64_t seq = 1; seq <= kp::SyncRetries::kMaxPerPeer + 10; ++seq) {
     r.refused(b, seq, t);
   }

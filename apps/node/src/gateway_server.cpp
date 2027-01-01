@@ -341,6 +341,13 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
                           false, std::vector<Byte>(why.begin(), why.end())});
             return;
           }
+          if (!is_transfer && !admit_registry(listener_.uid(id).value_or(0), blob)) {
+            const std::string why =
+                "too many registry requests from this user of the node; try again in a minute";
+            reply(id, gateway::SubmitResult{
+                          false, std::vector<Byte>(why.begin(), why.end())});
+            return;
+          }
           submit_(is_transfer, blob,
                   [this, id](bool ok, std::vector<Byte> detail) {
                     // The client may have gone while the committee answered.
@@ -453,6 +460,27 @@ void GatewayServer::poll() {
   for (auto& [id, s] : sessions_) {
     pump(id, s);  // top up a backlog the client has been reading
   }
+}
+
+bool GatewayServer::admit_registry(std::uint32_t uid, std::span<const Byte> frame) {
+  namespace rr = registry_rate;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - uid_buckets_pruned_ >= std::chrono::minutes(1)) {
+    for (auto* m : {&free_by_uid_, &signed_by_uid_}) {
+      std::erase_if(*m, [&](const auto& kv) { return now - kv.second.at >= std::chrono::minutes(1); });
+    }
+    uid_buckets_pruned_ = now;
+  }
+  // [shard_message][kind][request]: the request's op says which budget.
+  const bool free_op = frame.size() > 2 && rr::is_free_op(frame.subspan(2));
+  RateBucket& b = free_op ? free_by_uid_[uid] : signed_by_uid_[uid];
+  const double per_minute =
+      (free_op ? rr::kFreeOpsPerMinute : rr::kSignedOpsPerMinute) * rr::kLocalShare;
+  if (!rr::refill(b, now, per_minute)) {
+    return false;
+  }
+  b.tokens -= 1.0;
+  return true;
 }
 
 }  // namespace tier::node

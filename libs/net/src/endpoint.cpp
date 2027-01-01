@@ -344,6 +344,10 @@ struct Endpoint::Impl {
   // Connections with a proven source address, by source_key
   // (kMaxConnectionsPerSource).
   std::map<std::array<std::uint8_t, 9>, std::size_t> validated_from;
+  // Every server connection by source, proven or not: a source with this many
+  // open is asked for a Retry before any more state (a burst of handshakes
+  // from one host cannot run past its share before they complete).
+  std::map<std::array<std::uint8_t, 9>, std::size_t> open_from;
   void mark_validated(Connection& c);
 
   // Test-only NAT simulation (see Endpoint::set_simulated_restricted_nat). When
@@ -884,6 +888,10 @@ Endpoint::Impl::Connection* Endpoint::Impl::accept_server(
   const auto src = source_key(ra);
   const auto counted = validated_from.find(src);
   const bool source_full = counted != validated_from.end() && counted->second >= per_source;
+  // Open but not proven (possibly spoofed in its name): a Retry, never a
+  // refusal, so half-open handshakes cannot shut a host out.
+  const auto open = open_from.find(src);
+  const bool source_busy = open != open_from.end() && open->second >= per_source;
   std::optional<ngtcp2_cid> retried_odcid;
   if (hd.tokenlen > 0 && hd.token[0] == NGTCP2_CRYPTO_TOKEN_MAGIC_RETRY) {
     ngtcp2_cid odcid{};
@@ -897,7 +905,7 @@ Endpoint::Impl::Connection* Endpoint::Impl::accept_server(
       return nullptr;  // a proven source past its share
     }
     retried_odcid = odcid;
-  } else if (conns.size() >= retry_above || source_full) {
+  } else if (conns.size() >= retry_above || source_full || source_busy) {
     send_retry(hd, ra, ral);
     return nullptr;
   }
@@ -957,6 +965,7 @@ Endpoint::Impl::Connection* Endpoint::Impl::accept_server(
   register_cid(*c, vcid.dcid, vcid.dcidlen);
   Connection* const raw = c.get();
   conns.push_back(std::move(c));
+  ++open_from[src];
   if (retried_odcid) {
     mark_validated(*raw);
   }
@@ -1167,6 +1176,12 @@ void Endpoint::Impl::reap_closed() {
           validated_from.erase(it);
         }
       }
+      if (c->server) {
+        const auto it = open_from.find(c->source);
+        if (it != open_from.end() && --it->second == 0) {
+          open_from.erase(it);
+        }
+      }
     }
   }
   std::erase_if(conns, [](const std::unique_ptr<Connection>& c) {
@@ -1180,6 +1195,14 @@ void Endpoint::Impl::note_handshake(Connection& c) {
   }
   c.handshake_done = true;
   c.acked_at = timestamp();
+  if (c.server && !c.validated) {
+    // Proven only now: still within the source's share, or closed.
+    const auto it = validated_from.find(c.source);
+    if (it != validated_from.end() && it->second >= per_source) {
+      c.closing = true;
+      return;
+    }
+  }
   mark_validated(c);  // a completed handshake proves the source address
   c.peer_id = extract_peer_id(c.ssl);
   if (c.peer_id == self_pubkey) {

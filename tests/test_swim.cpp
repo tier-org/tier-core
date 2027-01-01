@@ -405,6 +405,35 @@ int main() {
     h.fd.handle(h.at(0), mk(0x07), tier::core::encode_ping_req(10, h.self));
     check(h.outbox.empty(), "ping_req: never asked to ping ourselves");
   }
+  {
+    // Requesters outside the membership filling the relay bound do not keep
+    // a member's ping_req out.
+    Harness h;
+    const PeerId member = mk(0x09);
+    h.m.apply(alive_peer(member));
+    std::uint64_t seq = 1;
+    for (int r = 0; r < 80; ++r) {
+      PeerId req{};
+      req[0] = 0x30;
+      req[1] = static_cast<std::uint8_t>(r);
+      for (std::size_t i = 0; i < FailureDetector::kMaxRelaysPerRequester; ++i) {
+        h.fd.handle(h.at(0), req, tier::core::encode_ping_req(seq++, mk(0x50)));
+      }
+    }
+    check(h.outbox.size() == FailureDetector::kMaxRelays,
+          "ping_req flood: strangers get at most kMaxRelays pings in all");
+    h.outbox.clear();
+    h.fd.handle(h.at(0), member, tier::core::encode_ping_req(seq++, mk(0x51)));
+    check(h.outbox.size() == 1 && is_to(h.outbox[0], mk(0x51), ControlType::ping),
+          "ping_req flood: a member is still served");
+    // Once the period passes the bound frees up again.
+    h.fd.tick(h.at(10000), {});
+    h.outbox.clear();
+    PeerId late{};
+    late[0] = 0x31;
+    h.fd.handle(h.at(10000), late, tier::core::encode_ping_req(seq++, mk(0x52)));
+    check(h.outbox.size() == 1, "ping_req flood: the bound frees up after the probe period");
+  }
 
   if (g_failures == 0) {
     std::puts("ok");

@@ -51,9 +51,12 @@ member key cannot crowd out the others. Storage is free for now, within
 bounds: 256 MiB of messages and, apart, of proposals per recipient, 32 MiB per
 multisig member, and 4 GiB of such records per keeper in all (a recipient id
 costs nothing to make). When that is full, a recipient holding less than an
-equal share of it still gets its records in: the oldest records of the
-recipient holding the most make room, so records stuffed in on purpose do not
-shut a keeper for everyone else. A record another keeper offers in a sync
+equal share of it still gets its records in: the oldest messages of the
+recipient holding the most messages make room, so records stuffed in on
+purpose do not shut a keeper for everyone else. The share counts only
+recipients holding at least one full record (60000 bytes), so ids holding a
+few bytes each do not shrink it, and a multisig's coordination records are
+never pushed out. A record another keeper offers in a sync
 that does not fit at the moment is asked for again later (up to 5 times, the
 first a minute later), so a keeper that was full once does not miss it for
 good. Records holding coins (a certified transfer paying the
@@ -138,15 +141,18 @@ them in at a bounded rate:
   from all nodes together;
 - every other registry request (signed by a multisig member or an asset
   authority: proposals, rotations, executor changes, mint, freeze and the
-  like): at most 120 a minute from the clients of any one node, with no limit
-  in all.
+  like): at most 120 a minute from the clients of any one node, and at most
+  1200 a minute from all nodes together.
 
 A request past a limit is dropped and goes in when the client submits it
 again later. The limits are counted by each validator for its own queue.
-Transfers do not go through the registry and are not limited by it. Since
-creating and registering are free, many nodes sending them at once can use
-up the 300 a minute: new assets and multisigs are then delayed while it
-lasts; requests of existing ones are not.
+On the node a client is attached to, one local user (uid) gets at most a
+third of each per-node limit (10 free and 40 signed requests a minute), so
+one user of a shared node does not take it all; past it the client is told
+to try again in a minute. Transfers do not go through the registry and are
+not limited by it. Since creating and registering are free, many nodes
+sending them at once can use up the 300 a minute: new assets and multisigs
+are then delayed while it lasts.
 The assets module holds no coins: a transfer that pays it, or spends a coin
 it holds, is refused.
 
@@ -254,8 +260,9 @@ The mailbox has limits, set in the `[mailbox]` table of `/etc/tier/tierd.toml`.
 Defaults: 64 MiB and 10000 messages queued per recipient (`max_bytes`,
 `max_messages`), 4 GiB queued for all recipients together (`max_total_bytes`;
 half of it is open to any recipient, the other half is split into an equal
-share each recipient the node can keep always has, so mailboxes filled on
-purpose do not stop mail to the rest), a queued message
+share of each client registered on the node at the time, so mailboxes filled
+on purpose do not stop mail to the rest; a recipient that is not registered
+has no share and gets mail only while the open half has room), a queued message
 is kept 30 days (`ttl_days`), and the node
 keeps records of at most 10000 clients, and as many delegations
 (`max_clients`). One local user keeps at most a tenth of them (1000 by

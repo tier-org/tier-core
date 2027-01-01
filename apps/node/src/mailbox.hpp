@@ -35,16 +35,15 @@ struct MailboxLimits {
   // to a registered client, and there may be max_clients of them, so the
   // per-recipient bound alone does not bound the disk. Half of it is open to
   // any recipient; the other half is a guaranteed share (guaranteed_bytes) of
-  // every recipient, so a few mailboxes filled on purpose cannot shut the
-  // mailbox for the rest.
+  // every registered recipient, so a few mailboxes filled on purpose cannot
+  // shut the mailbox for the rest.
   std::uint64_t max_total_bytes = std::uint64_t{4} << 30;
-  // What each recipient may always queue, however full the rest is: the
-  // reserved half split over every recipient the node can keep (max_clients
-  // records and as many delegations).
-  [[nodiscard]] std::uint64_t guaranteed_bytes() const {
-    const std::uint64_t reserved = max_total_bytes / 2;
-    const std::uint64_t recipients = max_clients > 0 ? max_clients * 2 : 1;
-    return reserved / recipients;
+  // What each registered recipient may queue however full the open half is:
+  // the reserved half split over the `registered` recipients this node keeps
+  // now (client records and delegations; registering takes a local user, at
+  // most max_clients_per_user each).
+  [[nodiscard]] std::uint64_t guaranteed_bytes(std::uint64_t registered) const {
+    return (max_total_bytes / 2) / (registered > 0 ? registered : 1);
   }
   // A queued message older than this is dropped (purge_expired).
   std::uint64_t ttl_seconds = std::uint64_t{30} * 24 * 3600;

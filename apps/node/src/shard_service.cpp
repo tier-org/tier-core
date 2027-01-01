@@ -206,18 +206,10 @@ void ShardService::submit(Clock::time_point now, ByteSpan request) {
 
 namespace {
 
-// Refill `b` (a minute's worth at most) and say whether it holds one token.
-template <typename Bucket, typename TimePoint>
-bool refill(Bucket& b, TimePoint now, double per_minute) {
-  if (b.at == TimePoint{}) {
-    b.tokens = per_minute;  // a new origin starts full
-  } else if (now > b.at) {
-    const double minutes = std::chrono::duration<double>(now - b.at).count() / 60.0;
-    b.tokens = std::min(per_minute, b.tokens + (minutes * per_minute));
-  }
-  b.at = now;
-  return b.tokens >= 1.0;
-}
+static_assert(registry_rate::kOpRegister == tier::modules::multisig::kOpRegister &&
+                  registry_rate::kOpCreate == tier::modules::assets::kOpCreate,
+              "registry_rate's free ops are the modules' own");
+using registry_rate::refill;
 
 }  // namespace
 
@@ -230,19 +222,19 @@ void ShardService::admit(Clock::time_point now, const PeerId& origin, ByteSpan r
     }
     buckets_pruned_ = now;
   }
-  const bool free_op =
-      !request.empty() && (request[0] == tier::modules::multisig::kOpRegister ||
-                           request[0] == tier::modules::assets::kOpCreate);
-  if (!free_op) {
+  if (!registry_rate::is_free_op(request)) {
     Bucket& mine = signed_by_origin_[origin];
-    if (refill(mine, now, kSignedOpsPerMinute) && shard_->submit(now, request)) {
+    const bool origin_ok = refill(mine, now, registry_rate::kSignedOpsPerMinute);
+    const bool global_ok = refill(signed_global_, now, registry_rate::kSignedOpsGlobalPerMinute);
+    if (origin_ok && global_ok && shard_->submit(now, request)) {
       mine.tokens -= 1.0;
+      signed_global_.tokens -= 1.0;
     }
     return;
   }
   Bucket& mine = free_by_origin_[origin];
-  const bool origin_ok = refill(mine, now, kFreeOpsPerMinute);
-  const bool global_ok = refill(free_global_, now, kFreeOpsGlobalPerMinute);
+  const bool origin_ok = refill(mine, now, registry_rate::kFreeOpsPerMinute);
+  const bool global_ok = refill(free_global_, now, registry_rate::kFreeOpsGlobalPerMinute);
   if (origin_ok && global_ok && shard_->submit(now, request)) {
     mine.tokens -= 1.0;
     free_global_.tokens -= 1.0;

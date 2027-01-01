@@ -70,6 +70,24 @@ void bind_blob(sqlite3_stmt* st, int idx, std::span<const std::uint8_t> b) {
 
 // One more row for `pubkey` in `table` (client_records or client_delegations)
 // fits: it is already there (a replace), or fewer than `max` rows are.
+// A COUNT(*) with an optional blob bound to ?1; `fallback` when it cannot run.
+std::uint64_t count_where(sqlite3* db, const char* sql, std::span<const std::uint8_t> key,
+                          std::uint64_t fallback) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) {
+    return fallback;
+  }
+  if (!key.empty()) {
+    bind_blob(st, 1, key);
+  }
+  std::uint64_t n = fallback;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    n = static_cast<std::uint64_t>(sqlite3_column_int64(st, 0));
+  }
+  sqlite3_finalize(st);
+  return n;
+}
+
 std::uint64_t count_rows(sqlite3* db, const std::string& sql, std::uint32_t uid,
                          bool bind_uid) {
   sqlite3_stmt* st = nullptr;
@@ -203,10 +221,26 @@ std::optional<MailId> MailboxStore::enqueue(std::span<const std::uint8_t> recipi
   // The open half (max_total_bytes less the reserve) takes anyone's mail; past
   // it a recipient still gets its guaranteed share (MailboxLimits).
   const std::uint64_t open = limits_.max_total_bytes - limits_.max_total_bytes / 2;
-  const bool fits_open = total_bytes() + sealed.size() <= open;
-  const bool fits_share = bytes + sealed.size() <= limits_.guaranteed_bytes();
-  if (!fits_open && !fits_share) {
-    return std::nullopt;  // the open part is full and so is this recipient's share
+  const std::uint64_t total = total_bytes();
+  if (total + sealed.size() > limits_.max_total_bytes) {
+    return std::nullopt;  // the whole bound, whatever the shares
+  }
+  if (total + sealed.size() > open) {
+    // Past the open half: a registered recipient's share of the reserve. One
+    // not registered (a queue kept only while attached) has none.
+    const bool registered =
+        count_where(db_, "SELECT COUNT(*) FROM client_records WHERE pubkey=?1", recipient, 0) +
+            count_where(db_, "SELECT COUNT(*) FROM client_delegations WHERE pubkey=?1",
+                        recipient, 0) >
+        0;
+    // Unreadable: as many as may be kept (the smallest share).
+    const std::uint64_t most = limits_.max_clients;
+    const std::uint64_t kept =
+        count_where(db_, "SELECT COUNT(*) FROM client_records", {}, most) +
+        count_where(db_, "SELECT COUNT(*) FROM client_delegations", {}, most);
+    if (!registered || bytes + sealed.size() > limits_.guaranteed_bytes(kept)) {
+      return std::nullopt;  // the open part is full and so is this recipient's share
+    }
   }
 
   MailId id{};

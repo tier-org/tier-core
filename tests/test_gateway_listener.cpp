@@ -341,6 +341,28 @@ void run_auth_timeout() {
         "auth timeout: one that starts over and does not authenticate again is closed");
   ::close(silent);
   ::close(authed);
+
+  // One never trusted does not buy time by starting over again and again.
+  const int again = dial(path);
+  ids.clear();
+  write_all(again, framed({1}));
+  for (int k = 0; k < 20 && ids.empty(); ++k) {
+    gw.poll(on_msg, on_close);
+  }
+  const std::size_t closed_before = closed.size();
+  for (int k = 0; k < 6; ++k) {
+    ::usleep(50 * 1000);
+    if (!ids.empty()) {
+      gw.untrust(ids[0]);
+    }
+    gw.poll(on_msg, on_close);
+  }
+  for (int k = 0; k < 5; ++k) {
+    gw.poll(on_msg, on_close);
+  }
+  check(closed.size() == closed_before + 1,
+        "auth timeout: an untrusted one starting over keeps its deadline");
+  ::close(again);
   std::filesystem::remove(path);
 }
 

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "mailbox.hpp"
+#include "registry_rate.hpp"
 #include "tier/gateway/protocol.hpp"
 #include "tier/net/gateway_listener.hpp"
 
@@ -198,6 +199,15 @@ class GatewayServer {
   void release_session(ConnId id, const gateway::Pubkey& pubkey);
   std::map<gateway::Pubkey, std::set<ConnId>> online_;
   std::set<gateway::Pubkey> local_registered_;  // clients that registered here
+  // Registry requests (SubmitShardEnvelope) per local user: a share of what a
+  // replica takes from this node (registry_rate::kLocalShare), so no one user
+  // of a shared node takes all of it. Past it the client is told to retry.
+  using RateBucket = registry_rate::Bucket<std::chrono::steady_clock::time_point>;
+  std::map<std::uint32_t, RateBucket> free_by_uid_;
+  std::map<std::uint32_t, RateBucket> signed_by_uid_;
+  std::chrono::steady_clock::time_point uid_buckets_pruned_{};
+  // Take one registry request from local user `uid` within its share.
+  [[nodiscard]] bool admit_registry(std::uint32_t uid, std::span<const Byte> frame);
   std::set<gateway::Pubkey> delegated_;  // clients that keep a delegation here
   std::chrono::steady_clock::time_point last_housekeep_{};
   bool housekept_ = false;

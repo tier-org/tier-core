@@ -364,6 +364,40 @@ void run_submit(const std::string& sock, const std::string& mbox) {
   for (int i = 0; i < 5; ++i) gw.poll();
 }
 
+// Registry requests from one local user: a third of what a replica takes from
+// this node, free ones and signed ones apart; past it the client is told to
+// try again and nothing reaches the proxy.
+void run_registry_share(const std::string& sock, const std::string& mbox) {
+  std::size_t forwarded = 0;
+  tier::node::GatewayServer gw(
+      sock, mbox,
+      [&](bool, std::span<const Byte>, tier::node::GatewayServer::SubmitDone done) {
+        ++forwarded;
+        done(true, {});
+      });
+  const auto alice = tier::crypto::NodeIdentity::generate();
+  const int a = dial(sock);
+  check(handshake(gw, a, alice), "registry share: authenticated");
+  const auto submit = [&](Byte op) {
+    SubmitShardEnvelope env;
+    env.frame = {0, 2, op, 9, 9};
+    send_msg(a, env);
+    const auto r = recv_msg(gw, a);
+    return r && std::holds_alternative<SubmitResult>(*r) && std::get<SubmitResult>(*r).ok;
+  };
+  const auto free_share = static_cast<std::size_t>(
+      tier::node::registry_rate::kFreeOpsPerMinute * tier::node::registry_rate::kLocalShare);
+  std::size_t ok = 0;
+  for (std::size_t i = 0; i < free_share + 5; ++i) {
+    ok += submit(tier::node::registry_rate::kOpRegister) ? 1U : 0U;
+  }
+  check(ok == free_share && forwarded == free_share,
+        "registry share: one user's free requests stop at its share");
+  check(submit(0x07), "registry share: its signed requests have their own budget");
+  ::close(a);
+  for (int i = 0; i < 5; ++i) gw.poll();
+}
+
 // Delegation and remote lookup: with a node id set, AuthOk is followed by
 // NodeInfo; a Delegate reaches the callback and, when accepted, is stored (and
 // restored by a new server on the same mailbox); a refused one answers Error.
@@ -827,6 +861,8 @@ int main() {
   run_unregistered_queue(sock, mbox);
   cleanup(sock, mbox);
   run_rehello(sock, mbox);
+  cleanup(sock, mbox);
+  run_registry_share(sock, mbox);
   cleanup(sock, mbox);
   if (g_failures == 0) {
     std::puts("gateway_server: all checks passed");

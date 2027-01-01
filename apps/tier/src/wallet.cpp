@@ -1312,10 +1312,23 @@ std::size_t store_coordination_all(Wallet& w,
   return kept;
 }
 
-bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std::string* what) {
+bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std::string* what,
+                        HeldParcel* held) {
   if (parcel.empty()) {
     return false;
   }
+  // Verified, refused only for what this wallet does not know yet.
+  const auto hold = [&](const std::string& mda) {
+    if (held != nullptr) {
+      held->later = true;
+      held->mda = mda;
+    }
+    return false;
+  };
+  const auto hold_for = [&](const tier::crypto::Digest256& subject) {
+    const auto mdas = proposal_mdas(w.store, subject);
+    return hold(mdas.empty() ? std::string() : *mdas.begin());
+  };
   // Parcels are kept only when signed by one of the multisig's signers as this
   // wallet knows them (anyone can send one; a stranger's would only grow the
   // store and every lookup of the proposal): a proposal only for a multisig
@@ -1346,7 +1359,7 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
       }
       item.mda = hex_of(p->mda);
       if (known_signers(w.store, item.mda).count(hex_of(p->creator)) == 0) {
-        return false;  // not proposed by a signer of this multisig (or one unknown here)
+        return hold(item.mda);  // not proposed by a signer of this multisig as known here
       }
       item.kind = "P";
       item.subject = hex_of(ms::proposal_subject(*p));
@@ -1360,7 +1373,7 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
         return false;
       }
       if (!signs_for_proposal(w.store, c->subject, hex_of(c->creator))) {
-        return false;
+        return hold_for(c->subject);
       }
       item.kind = "C";
       item.subject = hex_of(c->subject);
@@ -1378,7 +1391,7 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
         return false;
       }
       if (!vote_signed_by_signer(w.genesis.committee.network_id, w.store, *v)) {
-        return false;
+        return hold_for(v->subject);
       }
       item.kind = "V";
       item.subject = hex_of(v->subject);
@@ -1395,7 +1408,7 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
         return false;
       }
       if (!signs_for_proposal(w.store, x->subject, hex_of(x->creator))) {
-        return false;
+        return hold_for(x->subject);
       }
       item.kind = "W";
       item.subject = hex_of(x->subject);

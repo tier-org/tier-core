@@ -154,7 +154,10 @@ class KeeperService {
   // Synced records refused as full, asked for again (kp::SyncRetries), and
   // the peers whose pending sync is such a retry.
   tier::keeper::SyncRetries sync_retries_;
-  std::set<core::PeerId> retrying_;
+  std::map<core::PeerId, std::uint64_t> retrying_;  // the cursor the retry asked from
+  // Peers whose last sync request was a retry: the next one is a regular sync,
+  // so retries never hold up the cursor, whatever the peer answers.
+  std::set<core::PeerId> retried_last_;
 };
 
 }  // namespace tier::node

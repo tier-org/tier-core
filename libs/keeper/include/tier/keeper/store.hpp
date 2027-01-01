@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -36,9 +37,12 @@ class Store {
   // cost nothing to make (a message record is not authenticated), so the
   // per-recipient quota alone does not bound the disk. Past it, a recipient
   // holding less than an equal share (this over the recipients with charged
-  // records) makes room by pushing out the oldest charged records of the
-  // recipient holding the most; one at or past its share is refused. Records
-  // stuffed in on purpose then cannot shut the store for everyone else.
+  // records, counting only those holding a full record's worth) makes room by
+  // pushing out the oldest messages of the recipient holding the most
+  // messages, while that one holds more than its share; one at or past its
+  // share is refused. A multisig's proposals (signed by its members) are
+  // never pushed out. Records stuffed in on purpose then cannot shut the
+  // store for everyone else.
   static constexpr std::uint64_t kMaxChargedBytes = std::uint64_t{4} << 30;
   static constexpr std::uint64_t kTombstoneTtl = kMaxTtl + std::uint64_t{24} * 3600;
 
@@ -123,6 +127,8 @@ class Store {
   [[nodiscard]] std::uint64_t meta_value(const char* key) const;
   // Charged bytes held (kept exact by triggers, kChargedSchema).
   [[nodiscard]] std::uint64_t charged_total() const;
+  // Charged bytes held for `recipient`.
+  [[nodiscard]] std::uint64_t charged_of(const Digest256& recipient) const;
   // Free `need` bytes of charged records for `recipient` (see
   // kMaxChargedBytes); false if it holds its equal share already.
   bool make_room(const Digest256& recipient, std::uint64_t need);
@@ -151,6 +157,12 @@ class SyncRetries {
                                                  std::uint64_t now) const;
   // Whether `seq` from `peer` is waiting to be asked for again.
   [[nodiscard]] bool pending(const Ed25519PublicKey& peer, std::uint64_t seq) const;
+  // A reply to a retry from `after` brought `seen` and covered seqs up to
+  // `upto` (all of them when it was the peer's last page): a waiting seq in
+  // that range it did not bring is gone there (acked, expired, or not ours to
+  // keep any more), so it is not asked for again.
+  void settle(const Ed25519PublicKey& peer, std::uint64_t after, std::uint64_t upto,
+              const std::set<std::uint64_t>& seen);
 
  private:
   struct Entry {

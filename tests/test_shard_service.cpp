@@ -391,6 +391,45 @@ void test_signed_ops_bounded() {
   std::printf("signed ops: %llu of %llu committed in the first minute\n",
               static_cast<unsigned long long>(first), static_cast<unsigned long long>(rounds * 2));
   check(first <= 120 && first >= 100, "signed ops: about 120 a minute from one origin");
+
+  // From many origins together: at most kSignedOpsGlobalPerMinute a minute in
+  // all, however many nodes relay them.
+  Net many(4, m);
+  std::vector<PeerId> origins;
+  for (int i = 0; i < 12; ++i) {
+    origins.push_back(peer_of(NodeIdentity::generate().public_key()));
+  }
+  const auto total = static_cast<std::size_t>(tier::node::registry_rate::kSignedOpsGlobalPerMinute);
+  for (std::size_t i = 0; i < total + 240; ++i) {
+    const auto cfg = ms::read_config(many.svcs[0]->state(), m.mda);
+    if (!cfg) {
+      break;
+    }
+    const std::vector<Byte> req =
+        cfg->executor ? ms::encode_release(m.mda, 0, cfg->lease,
+                                           sign(m.ids[0], ms::release_digest(m.mda, 0, cfg->lease)))
+                      : m.claim(0, cfg->lease);
+    std::vector<Byte> frame;
+    frame.push_back(static_cast<Byte>(tier::core::ControlType::shard_message));
+    frame.push_back(static_cast<Byte>(ShardService::Kind::kSubmit));
+    frame.insert(frame.end(), req.begin(), req.end());
+    const PeerId& from = origins[i % origins.size()];
+    for (std::size_t r = 0; r < many.n; ++r) {
+      many.svcs[r]->handle(many.now, from, ByteSpan(frame.data(), frame.size()));
+    }
+    many.pump();
+    if ((i + 1) % 300 == 0) {
+      std::printf("signed ops, many origins: %zu of %zu sent, %llu committed\n", i + 1,
+                  total + 240,
+                  static_cast<unsigned long long>(many.svcs[0]->last_committed_seq()));
+      std::fflush(stdout);
+    }
+  }
+  const std::uint64_t all = many.svcs[0]->last_committed_seq();
+  std::printf("signed ops: %llu committed from %zu origins in the first minute\n",
+              static_cast<unsigned long long>(all), origins.size());
+  check(all <= total && all + 50 >= total,
+        "signed ops: about kSignedOpsGlobalPerMinute a minute from all origins together");
 }
 
 int main() {

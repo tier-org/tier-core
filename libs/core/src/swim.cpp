@@ -95,11 +95,28 @@ void FailureDetector::scan_membership(Clock::time_point now) {
 void FailureDetector::expire_relays(Clock::time_point now) {
   for (auto it = relaying_.begin(); it != relaying_.end();) {
     if (now - it->second.when >= cfg_.probe_period) {
-      it = relaying_.erase(it);  // the requester's period is over; useless now
+      it = drop_relay(it);  // the requester's period is over; useless now
     } else {
       ++it;
     }
   }
+}
+
+bool FailureDetector::stranger(const PeerId& id) const {
+  const auto info = m_.find(id);
+  return !info || info->liveness == Liveness::dead;
+}
+
+std::map<std::uint64_t, FailureDetector::Relay>::iterator FailureDetector::drop_relay(
+    std::map<std::uint64_t, Relay>::iterator it) {
+  const auto n = relays_by_requester_.find(it->second.requester);
+  if (n != relays_by_requester_.end() && --n->second == 0) {
+    relays_by_requester_.erase(n);
+  }
+  if (it->second.stranger && stranger_relays_ > 0) {
+    --stranger_relays_;
+  }
+  return relaying_.erase(it);
 }
 
 void FailureDetector::check_probe_timeouts(
@@ -264,19 +281,24 @@ bool FailureDetector::handle(Clock::time_point now, const PeerId& from,
       if (const auto itr = relaying_.find(a->seq);
           itr != relaying_.end() && itr->second.target == from) {
         send_(itr->second.requester, encode_ack(itr->second.orig_seq));
-        relaying_.erase(itr);  // relayed the target's ack back to the requester
+        (void)drop_relay(itr);  // relayed the target's ack back to the requester
       }
       return true;
     }
     case ControlType::ping_req: {
       const auto pr = decode_ping_req(msg);
-      if (pr && pr->target != self_ && pr->target != from && relaying_.size() < kMaxRelays &&
-          static_cast<std::size_t>(std::count_if(relaying_.begin(), relaying_.end(), [&](const auto& kv) {
-            return kv.second.requester == from;
-          })) < kMaxRelaysPerRequester) {
+      const bool outsider = stranger(from);
+      if (pr && pr->target != self_ && pr->target != from &&
+          (!outsider || stranger_relays_ < kMaxRelays) &&
+          relays_by_requester_[from] < kMaxRelaysPerRequester) {
         const std::uint64_t relay_seq = next_seq_++;
-        relaying_[relay_seq] = Relay{from, pr->seq, now, pr->target};
+        relaying_[relay_seq] = Relay{from, pr->seq, now, pr->target, outsider};
+        ++relays_by_requester_[from];
+        stranger_relays_ += outsider ? 1U : 0U;
         send_(pr->target, encode_ping(relay_seq));
+      } else if (const auto it = relays_by_requester_.find(from);
+                 it != relays_by_requester_.end() && it->second == 0) {
+        relays_by_requester_.erase(it);
       }
       return true;
     }

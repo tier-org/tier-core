@@ -194,6 +194,34 @@ int main() {
           "per source: past its share a source is asked to prove itself, then refused");
   }
 
+  // A burst of handshakes from one host at once does not run past its share
+  // before they complete: past it the rest are asked for a Retry, and then
+  // refused or closed.
+  {
+    tier::net::Endpoint srv(tier::crypto::NodeIdentity::generate(), "127.0.0.1", 0);
+    srv.set_admission_limits(1000, 2);
+    int srv_handshakes = 0;
+    srv.on_handshake([&](tier::net::ConnId, bool, const tier::net::PeerId&) { ++srv_handshakes; });
+    std::vector<std::unique_ptr<tier::net::Endpoint>> burst;
+    for (int k = 0; k < 6; ++k) {
+      burst.push_back(std::make_unique<tier::net::Endpoint>(tier::crypto::NodeIdentity::generate(),
+                                                            "127.0.0.1", 0));
+      burst.back()->connect("127.0.0.1", srv.local_port());
+    }
+    for (int i = 0; i < 600; ++i) {
+      for (auto& e : burst) {
+        e->poll(0);
+      }
+      srv.poll(5);
+    }
+    std::printf("burst: %d of %zu handshakes taken with a share of 2\n", srv_handshakes,
+                burst.size());
+    check(srv_handshakes == 2 && srv.connections().size() == 2,
+          "per source: a simultaneous burst stops at the share");
+    check(srv.retries_sent() > 0,
+          "per source: past the share of open ones, a burst is asked for a Retry first");
+  }
+
   // A peer that stops reading: once its queue is full and it has acknowledged
   // nothing for the stall timeout, the connection is closed (its queued frames
   // reported undelivered), not kept as a hole that swallows every message.

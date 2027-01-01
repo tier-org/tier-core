@@ -54,9 +54,10 @@ struct SwimConfig {
 class FailureDetector {
  public:
   // Any peer may ask us to ping any target: at most this many such pings
-  // outstanding per requester (an honest one has a few probes in flight) and
-  // in all, each outstanding for one probe period, so a flood of ping_req
-  // neither grows relaying_ nor turns us into a pinger of arbitrary nodes.
+  // outstanding per requester (an honest one has a few probes in flight), and
+  // for requesters outside our membership at most kMaxRelays in all, each
+  // outstanding for one probe period. A flood of ping_req then neither grows
+  // relaying_ without bound nor takes the relaying members need.
   static constexpr std::size_t kMaxRelaysPerRequester = 16;
   static constexpr std::size_t kMaxRelays = 1024;
   using Clock = std::chrono::steady_clock;
@@ -139,8 +140,14 @@ class FailureDetector {
     std::uint64_t orig_seq = 0;
     Clock::time_point when{};
     PeerId target{};  // the peer we pinged for the requester: its ack only
+    bool stranger = false;  // the requester was outside our membership
   };
   std::map<std::uint64_t, Relay> relaying_;
+  std::map<PeerId, std::size_t> relays_by_requester_;  // counts in relaying_
+  std::size_t stranger_relays_ = 0;  // those for requesters outside the membership
+  bool stranger(const PeerId& id) const;
+  // Drop one relaying_ entry, keeping the counts.
+  std::map<std::uint64_t, Relay>::iterator drop_relay(std::map<std::uint64_t, Relay>::iterator it);
 
   // Peers we currently hold as suspect, with when suspicion began and at which
   // incarnation (a higher incarnation refutes it).

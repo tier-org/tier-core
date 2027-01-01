@@ -68,7 +68,24 @@ constexpr const char* kChargedSchema =
     "CREATE TRIGGER IF NOT EXISTS charged_in AFTER INSERT ON charged "
     "BEGIN UPDATE meta SET v = v + 1 WHERE k = 'charged_recipients'; END;"
     "CREATE TRIGGER IF NOT EXISTS charged_out AFTER DELETE ON charged "
-    "BEGIN UPDATE meta SET v = v - 1 WHERE k = 'charged_recipients'; END;";
+    "BEGIN UPDATE meta SET v = v - 1 WHERE k = 'charged_recipients'; END;"
+    // Of those, message bytes per recipient: make_room pushes out messages
+    // only (a multisig's proposals are signed by its members, never crowded
+    // out by unsigned records).
+    "CREATE TABLE IF NOT EXISTS charged_msgs(recipient BLOB PRIMARY KEY, bytes INTEGER NOT NULL);"
+    "CREATE INDEX IF NOT EXISTS charged_msgs_by_bytes ON charged_msgs(bytes);"
+    "CREATE TRIGGER IF NOT EXISTS charged_msgs_add AFTER INSERT ON records "
+    "WHEN NEW.charged = 1 AND NEW.type = 1 "
+    "BEGIN"
+    "  INSERT OR IGNORE INTO charged_msgs(recipient, bytes) VALUES(NEW.recipient, 0);"
+    "  UPDATE charged_msgs SET bytes = bytes + LENGTH(NEW.data) WHERE recipient = NEW.recipient;"
+    "END;"
+    "CREATE TRIGGER IF NOT EXISTS charged_msgs_sub AFTER DELETE ON records "
+    "WHEN OLD.charged = 1 AND OLD.type = 1 "
+    "BEGIN"
+    "  UPDATE charged_msgs SET bytes = bytes - LENGTH(OLD.data) WHERE recipient = OLD.recipient;"
+    "  DELETE FROM charged_msgs WHERE recipient = OLD.recipient AND bytes <= 0;"
+    "END;";
 
 // A prepared statement, finalized on scope exit.
 class Stmt {
@@ -180,6 +197,15 @@ std::optional<Store> Store::open(const std::string& path) {
                       "FROM records WHERE charged = 1 GROUP BY recipient;",
                       nullptr, nullptr, nullptr) == SQLITE_OK;
   }
+  exec(db, "INSERT OR IGNORE INTO meta(k, v) VALUES('charged_msgs', 1);");
+  if (ok && sqlite3_changes(db) == 1) {
+    ok = sqlite3_exec(db,
+                      "DELETE FROM charged_msgs;"
+                      "INSERT INTO charged_msgs(recipient, bytes) SELECT recipient, "
+                      "SUM(LENGTH(data)) FROM records WHERE charged = 1 AND type = 1 "
+                      "GROUP BY recipient;",
+                      nullptr, nullptr, nullptr) == SQLITE_OK;
+  }
   if (sqlite3_exec(db, ok ? "COMMIT;" : "ROLLBACK;", nullptr, nullptr, nullptr) != SQLITE_OK ||
       !ok) {
     sqlite3_close(db);
@@ -212,37 +238,48 @@ std::uint64_t Store::meta_value(const char* key) const {
 
 std::uint64_t Store::charged_total() const { return meta_value("charged_bytes"); }
 
+std::uint64_t Store::charged_of(const Digest256& recipient) const {
+  Stmt st(db_, "SELECT bytes FROM charged WHERE recipient = ?1;");
+  st.blob(1, span(recipient));
+  return st.row() ? st.col_u64(0) : 0;
+}
+
 bool Store::make_room(const Digest256& recipient, std::uint64_t need) {
   std::uint64_t total = charged_total();
-  std::uint64_t recipients = meta_value("charged_recipients");
-  std::uint64_t mine = 0;
+  const std::uint64_t mine = charged_of(recipient);
+  // The share is the bound over the recipients holding at least one full
+  // record's worth (at most max_charged_ / kMaxRecordData of them, counted on
+  // the index): ids are free, so ones holding a few bytes each would
+  // otherwise shrink everyone's share for next to nothing.
+  std::uint64_t recipients = 0;
   {
-    Stmt st(db_, "SELECT bytes FROM charged WHERE recipient = ?1;");
-    st.blob(1, span(recipient));
-    mine = st.row() ? st.col_u64(0) : 0;
+    Stmt st(db_, "SELECT COUNT(*) FROM charged WHERE bytes >= ?1;");
+    st.i64(1, kMaxRecordData);
+    recipients = st.row() ? st.col_u64(0) : 0;
   }
-  Digest256 top{};
-  std::uint64_t top_bytes = 0;
-  {
-    Stmt st(db_, "SELECT recipient, bytes FROM charged ORDER BY bytes DESC LIMIT 1;");
-    if (st.row()) {
-      top = st.col_digest(0);
-      top_bytes = st.col_u64(1);
-    }
-  }
-  if (mine == 0 || recipients == 0) {
-    ++recipients;  // this one would be a recipient too
+  if (mine < kMaxRecordData || recipients == 0) {
+    ++recipients;  // this one counts too
   }
   const std::uint64_t share = max_charged_ / recipients;
+  // Room comes from the recipient holding the most messages.
+  Digest256 top{};
+  {
+    Stmt st(db_, "SELECT recipient FROM charged_msgs ORDER BY bytes DESC LIMIT 1;");
+    if (!st.row()) {
+      return total + need <= max_charged_;
+    }
+    top = st.col_digest(0);
+  }
+  std::uint64_t top_bytes = charged_of(top);
   if (mine + need > share || top == recipient || top_bytes <= share) {
     return total + need <= max_charged_;
   }
-  // The oldest of the largest holder's charged records, until this fits (each
-  // at most kMaxRecordData, so a few). Pushed out, not deleted: no tombstone,
-  // the recipient's keepers may still hold it.
+  // Its oldest messages, until this fits (each at most kMaxRecordData, so a
+  // few). Pushed out, not deleted: no tombstone, the recipient's keepers may
+  // still hold it.
   while (total + need > max_charged_ && top_bytes > share) {
     Stmt st(db_, "SELECT id, LENGTH(data) FROM records WHERE recipient = ?1 AND charged = 1 "
-                 "ORDER BY seq LIMIT 1;");
+                 "AND type = 1 ORDER BY seq LIMIT 1;");
     st.blob(1, span(top));
     if (!st.row()) {
       break;
@@ -692,6 +729,20 @@ std::optional<std::uint64_t> SyncRetries::due(const Ed25519PublicKey& peer,
     }
   }
   return std::nullopt;
+}
+
+void SyncRetries::settle(const Ed25519PublicKey& peer, std::uint64_t after, std::uint64_t upto,
+                         const std::set<std::uint64_t>& seen) {
+  const auto it = by_peer_.find(peer);
+  if (it == by_peer_.end()) {
+    return;
+  }
+  for (auto e = it->second.upper_bound(after); e != it->second.end() && e->first <= upto;) {
+    e = seen.count(e->first) == 0 ? it->second.erase(e) : std::next(e);
+  }
+  if (it->second.empty()) {
+    by_peer_.erase(it);
+  }
 }
 
 bool SyncRetries::pending(const Ed25519PublicKey& peer, std::uint64_t seq) const {

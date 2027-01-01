@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
+#include <limits>
+#include <set>
 #include <utility>
 
 #include "tier/codec/coin.hpp"
@@ -356,14 +358,21 @@ void KeeperService::on_message(const core::PeerId& from, std::span<const Byte> p
         return;
       }
       sync_pending_.erase(from);
-      const bool retry = retrying_.erase(from) != 0;
+      const auto asked = retrying_.find(from);
+      const bool retry = asked != retrying_.end();
+      const std::uint64_t retry_from = retry ? asked->second : 0;
+      if (retry) {
+        retrying_.erase(asked);
+      }
       const auto key = key_of_.find(from);
       const auto c = kp::decode_changes(f->body);
       if (key == key_of_.end() || !c) {
         return;
       }
       const std::uint64_t now = unix_now();
+      std::set<std::uint64_t> seen;
       for (const auto& ch : c->changes) {
+        seen.insert(ch.seq);
         const bool again = sync_retries_.pending(key->second, ch.seq);
         if (retry && !again) {
           continue;  // a retry takes only the records it asked for again
@@ -379,6 +388,11 @@ void KeeperService::on_message(const core::PeerId& from, std::span<const Byte> p
         }
       }
       if (retry) {
+        // Asked for again but not in a reply that covers its seq: the record is
+        // gone at the peer (acked, expired, or not ours to keep any more).
+        sync_retries_.settle(key->second, retry_from,
+                             c->more ? c->next : std::numeric_limits<std::uint64_t>::max(),
+                             seen);
         return;  // the cursor stays; the rest comes in the regular sync
       }
       role_->store->set_cursor(key->second, c->next);
@@ -758,7 +772,7 @@ void KeeperService::keep_genesis(const std::vector<Ed25519PublicKey>& set) {
 void KeeperService::tick_sync(Clock::time_point now, const std::vector<Ed25519PublicKey>& set) {
   for (auto it = sync_pending_.begin(); it != sync_pending_.end();) {
     if (now - it->second > kSyncStale) {
-      retrying_.erase(it->first);
+      (void)retrying_.erase(it->first);
       it = sync_pending_.erase(it);
     } else {
       ++it;
@@ -790,13 +804,16 @@ void KeeperService::tick_sync(Clock::time_point now, const std::vector<Ed25519Pu
   // Records refused as full that are due again come first, one page; the
   // regular sync from the cursor on this peer's next turn.
   const auto& key = key_of_[peer];
-  const auto again = sync_retries_.due(key, unix_now());
+  const bool regular_due = retried_last_.erase(peer) != 0;
+  const auto again =
+      regular_due ? std::nullopt : sync_retries_.due(key, unix_now());
   tier::codec::Encoder e;
   e.u64(again ? *again : role_->store->cursor(key));
   if (node_.send_control(peer, kp::frame(kp::Kind::kSync, 0, e.bytes()))) {
     sync_pending_[peer] = now;
     if (again) {
-      retrying_.insert(peer);
+      retrying_[peer] = *again;
+      retried_last_.insert(peer);
     }
   }
 }

@@ -270,28 +270,42 @@ void run_total_limit() {
   tier::node::MailboxLimits lim;
   lim.max_bytes = 100;
   lim.max_total_bytes = 200;  // 100 open to anyone, 100 reserved
-  lim.max_clients = 5;        // 10 recipients at most: a 10-byte share each
   mb->set_limits(lim);
-  check(lim.guaranteed_bytes() == 10, "total: the reserved half split over every recipient");
+  check(lim.guaranteed_bytes(4) == 25 && lim.guaranteed_bytes(0) == 100,
+        "total: the reserved half split over the registered recipients");
   const auto a = pk(0xA1);
   const auto b = pk(0xB2);
   const auto c = pk(0xC3);
+  const auto d = pk(0xD4);
+  const auto e = pk(0xE5);
+  // Two registered recipients: a 50-byte share each of the reserve.
+  check(mb->put_record(c, blob({1}), 1) && mb->put_record(d, blob({2}), 2),
+        "total: two recipients registered");
   // Two mailboxes filled on purpose take the open half.
   check(mb->enqueue(a, std::vector<std::uint8_t>(60, 1)).has_value() &&
             mb->enqueue(b, std::vector<std::uint8_t>(40, 2)).has_value(),
         "total: two recipients fill the open half");
   check(!mb->enqueue(a, std::vector<std::uint8_t>(1, 1)).has_value(),
-        "total: past the open half a full mailbox takes no more");
-  // Everyone else still gets mail, up to their share.
-  check(mb->enqueue(c, std::vector<std::uint8_t>(6, 3)).has_value() &&
-            mb->enqueue(c, std::vector<std::uint8_t>(4, 3)).has_value(),
-        "total: another recipient still gets its share");
+        "total: past the open half an unregistered mailbox takes no more");
+  // A registered recipient still gets mail, up to its share.
+  check(mb->enqueue(c, std::vector<std::uint8_t>(30, 3)).has_value() &&
+            mb->enqueue(c, std::vector<std::uint8_t>(20, 3)).has_value(),
+        "total: a registered recipient still gets its share");
   check(!mb->enqueue(c, std::vector<std::uint8_t>(1, 3)).has_value(),
         "total: and no more than its share");
+  check(!mb->enqueue(e, std::vector<std::uint8_t>(1, 5)).has_value(),
+        "total: an unregistered one has no share");
+  // Never past the whole bound: d's share is 50, but only 50 bytes are left.
+  check(mb->enqueue(d, std::vector<std::uint8_t>(50, 4)).has_value() &&
+            mb->put_record(e, blob({3}), 3),
+        "total: the reserve taken; a third recipient registers");
+  check(!mb->enqueue(e, std::vector<std::uint8_t>(1, 5)).has_value(),
+        "total: the whole bound holds whatever the shares");
   // Once the open half has room again, anyone's mail goes there.
-  check(mb->ack(a, mb->pending(a).front().id), "total: the big message taken");
-  check(mb->enqueue(c, std::vector<std::uint8_t>(30, 3)).has_value(),
-        "total: with room in the open half, past the share again");
+  check(mb->ack(a, mb->pending(a).front().id) && mb->ack(d, mb->pending(d).front().id),
+        "total: two messages taken");
+  check(mb->enqueue(b, std::vector<std::uint8_t>(10, 2)).has_value(),
+        "total: with room in the open half, anyone's mail again");
 }
 
 }  // namespace
