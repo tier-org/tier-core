@@ -130,11 +130,23 @@ at genesis, no supply cap and no authority. TIER has 9 decimals, a fixed
 supply of 10^18 minimal units (10^9 TIER), all issued at genesis, and no
 authority. The minted amount does not drop when coins are burned
 (sent to the burn address, which no one can spend from). Creating an asset
-and registering a multisig cost nothing, so each registry validator takes in
-at most 30 of them a minute from the clients of any one node (a burst of 30
-at once), and 300 a minute in all; every other registry request (signed by a
-member or an authority) at most 120 a minute from the clients of any one node.
-One past that is dropped and goes in when the client submits it again later.
+and registering a multisig cost nothing, so each registry validator takes
+them in at a bounded rate:
+
+- creating an asset or registering a multisig: at most 30 a minute from the
+  clients of any one node (a burst of 30 at once), and at most 300 a minute
+  from all nodes together;
+- every other registry request (signed by a multisig member or an asset
+  authority: proposals, rotations, executor changes, mint, freeze and the
+  like): at most 120 a minute from the clients of any one node, with no limit
+  in all.
+
+A request past a limit is dropped and goes in when the client submits it
+again later. The limits are counted by each validator for its own queue.
+Transfers do not go through the registry and are not limited by it. Since
+creating and registering are free, many nodes sending them at once can use
+up the 300 a minute: new assets and multisigs are then delayed while it
+lasts; requests of existing ones are not.
 The assets module holds no coins: a transfer that pays it, or spends a coin
 it holds, is refused.
 
