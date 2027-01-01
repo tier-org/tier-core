@@ -173,8 +173,9 @@ std::uint64_t MailboxStore::total_bytes() {
     sqlite3_finalize(st);
     total_bytes_ = sum;
     total_bytes_at_ = now;
+    return sum;
   }
-  return *total_bytes_;
+  return total_bytes_.value_or(0);
 }
 
 std::optional<MailId> MailboxStore::enqueue(std::span<const std::uint8_t> recipient,

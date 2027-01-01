@@ -166,10 +166,12 @@ Store& Store::operator=(Store&& o) noexcept {
 std::uint64_t Store::charged_total(std::uint64_t now) {
   if (!charged_total_ || now < charged_total_at_ || now - charged_total_at_ >= 60) {
     Stmt st(db_, "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM records WHERE charged = 1;");
-    charged_total_ = st.row() ? st.col_u64(0) : 0;
+    const std::uint64_t sum = st.row() ? st.col_u64(0) : 0;
+    charged_total_ = sum;
     charged_total_at_ = now;
+    return sum;
   }
-  return *charged_total_;
+  return charged_total_.value_or(0);
 }
 
 Store::~Store() { sqlite3_close(db_); }
