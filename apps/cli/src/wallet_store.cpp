@@ -86,7 +86,10 @@ constexpr const char* kSchema =
     "  data    BLOB NOT NULL,"
     "  ts      INTEGER NOT NULL,"
     "  PRIMARY KEY(mda, kind, subject, key)"
-    ");";
+    ");"
+    // Items of a kind by subject, whatever their multisig (votes, chunks and
+    // withdrawals name only the subject).
+    "CREATE INDEX IF NOT EXISTS ms_items_by_kind ON ms_items(kind, subject, mda);";
 
 void bind_text(sqlite3_stmt* st, int idx, const std::string& s) {
   sqlite3_bind_text(st, idx, s.data(), static_cast<int>(s.size()), kTransient);
@@ -803,16 +806,27 @@ bool WalletStore::put_ms_item(const MultisigItem& item, bool replace) {
   return ok;
 }
 
-std::vector<std::string> WalletStore::ms_item_mdas(const std::string& kind) const {
-  std::vector<std::string> out;
+std::vector<MultisigItem> WalletStore::ms_items_by_subject(const std::string& kind,
+                                                           const std::string& subject) const {
+  std::vector<MultisigItem> out;
   sqlite3_stmt* st = nullptr;
-  if (sqlite3_prepare_v2(db_, "SELECT DISTINCT mda FROM ms_items WHERE kind=?1 ORDER BY mda", -1, &st,
-                         nullptr) != SQLITE_OK) {
+  if (sqlite3_prepare_v2(db_,
+                         "SELECT mda, kind, subject, key, data, ts FROM ms_items "
+                         "WHERE kind=?1 AND subject=?2 ORDER BY mda, key",
+                         -1, &st, nullptr) != SQLITE_OK) {
     return out;
   }
   bind_text(st, 1, kind);
+  bind_text(st, 2, subject);
   while (sqlite3_step(st) == SQLITE_ROW) {
-    out.push_back(column_text(st, 0));
+    MultisigItem it;
+    it.mda = column_text(st, 0);
+    it.kind = column_text(st, 1);
+    it.subject = column_text(st, 2);
+    it.key = column_text(st, 3);
+    it.data = column_blob(st, 4);
+    it.ts = sqlite3_column_int64(st, 5);
+    out.push_back(std::move(it));
   }
   sqlite3_finalize(st);
   return out;

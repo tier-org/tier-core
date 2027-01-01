@@ -74,6 +74,9 @@ class GatewayListener {
   // The client on `id` has authenticated: it is no longer subject to
   // kAuthTimeout.
   void trust(ConnId id);
+  // The client on `id` starts over (a new Hello): subject to kAuthTimeout
+  // again, counted from now.
+  void untrust(ConnId id);
   // Test-only: a shorter kAuthTimeout.
   void set_auth_timeout(std::chrono::milliseconds t) noexcept { auth_timeout_ = t; }
 

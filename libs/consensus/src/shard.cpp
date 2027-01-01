@@ -74,7 +74,17 @@ Shard::Shard(const tier::state::Module& module, ByteSpan config,
   // What the replica says is kept in the log before it is sent (C2): a
   // restart resumes from it instead of contradicting an earlier vote.
   if (log_ != nullptr) {
-    const std::vector<Byte> raw = log_->votes();
+    const std::optional<std::vector<Byte>> raw = log_->votes();
+    std::optional<PersistedVotes> restored;
+    if (raw) {
+      restored = decode_persisted_votes(ByteSpan(raw->data(), raw->size()));
+      if (!restored) {
+        // What this replica said before cannot be read back: going on could
+        // contradict it. Stop, like a failed write.
+        persist_ok_ = false;
+        halt_reason_ = "the durable vote record does not read back";
+      }
+    }
     replica_->set_persistence(
         [this](const PersistedVotes& v) {
           const std::vector<Byte> enc = encode_persisted_votes(v);
@@ -85,22 +95,26 @@ Shard::Shard(const tier::state::Module& module, ByteSpan config,
           }
           return true;
         },
-        raw.empty() ? std::nullopt : decode_persisted_votes(ByteSpan(raw.data(), raw.size())));
+        restored);
   }
   // Entries written before commit proofs were kept: claimed and checked
   // against this log (PbftReplica::set_legacy).
   if (log_ != nullptr && log_->legacy_head() != 0) {
-    replica_->set_legacy(
-        log_->legacy_head(), [this](std::uint64_t seq) -> std::optional<PbftReplica::LegacyEntry> {
-          const auto e = log_->entries_after(seq - 1, 1);
-          if (e.size() != 1 || e[0].seq != seq) {
-            return std::nullopt;
-          }
-          return PbftReplica::LegacyEntry{
-              tier::crypto::sha256(ByteSpan(e[0].request.data(), e[0].request.size())),
-              e[0].result_digest};
-        });
+    use_legacy_head();
   }
+}
+
+void Shard::use_legacy_head() {
+  replica_->set_legacy(
+      log_->legacy_head(), [this](std::uint64_t seq) -> std::optional<PbftReplica::LegacyEntry> {
+        const auto e = log_->entries_after(seq - 1, 1);
+        if (e.size() != 1 || e[0].seq != seq) {
+          return std::nullopt;
+        }
+        return PbftReplica::LegacyEntry{
+            tier::crypto::sha256(ByteSpan(e[0].request.data(), e[0].request.size())),
+            e[0].result_digest};
+      });
 }
 
 void Shard::record(CommittedResult cr) {
@@ -186,6 +200,13 @@ std::vector<Byte> Shard::serve_sync(ByteSpan request) const {
     if (req->want_proof && proof && req->after_seq == replica_->last_committed_seq() &&
         proof->seq == req->after_seq) {
       resp.head_proof = *proof;
+      return encode_sync_response(resp);
+    }
+    // No proof of it to be had: we wrote it before proofs were kept. Said so,
+    // the asker counts it as legacy too instead of waiting for a proof.
+    if (req->want_proof && req->after_seq != 0 && req->after_seq <= log_->legacy_head() &&
+        req->after_seq <= replica_->last_committed_seq()) {
+      resp.head_legacy = req->after_seq;
       return encode_sync_response(resp);
     }
     return {};  // nothing past their point; no reply worth sending
@@ -278,6 +299,22 @@ std::size_t Shard::apply_sync(Clock::time_point now, ByteSpan response) {
       if (!log_->set_commit_proof(ByteSpan(raw.data(), raw.size()))) {
         persist_ok_ = false;
       }
+    }
+  }
+  // Our head has no proof anywhere (a replica new after the upgrade caught up
+  // on entries an older release wrote): count it as legacy, as the server
+  // does. This replica then claims its head, and checks the others' claims,
+  // against its own certified entries, instead of sitting out every view
+  // change until the next commit. Safe whoever says so: a legacy claim is
+  // taken only where it matches the taker's own log. A proof learned later
+  // still takes precedence.
+  if (resp->entries.empty() && resp->head_legacy && log_ != nullptr && persist_ok_ &&
+      replica_->needs_commit_proof() && *resp->head_legacy == replica_->last_committed_seq()) {
+    if (!log_->raise_legacy_head(replica_->last_committed_seq())) {
+      persist_ok_ = false;
+      halt_reason_ = "durable log write failed";
+    } else {
+      use_legacy_head();
     }
   }
   return applied;

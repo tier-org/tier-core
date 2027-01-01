@@ -35,7 +35,8 @@ inline constexpr std::uint64_t kControlReserveBytes = 256ULL * 1024;
 //            still does not fit its budget (cap - control_reserve) after the
 //            droppable bulk tail is gone: a stale gossip snapshot is simply not
 //            queued (the next one carries fresh state), other bulk is refused
-//            to its sender, and - crucially - the
+//            to its sender (the endpoint closes a peer that has also acknowledged
+//            nothing for a while: it is not reading), and - crucially - the
 //            control reserve is left intact so a SWIM probe can still get out.
 //            Bulk backlog must never close a connection.
 //   close  - close the connection. Used only for CONTROL that still does not fit

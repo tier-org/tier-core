@@ -267,6 +267,10 @@ std::optional<std::uint32_t> ingest_multisig_commit(Wallet& w, const tier::crypt
 // one, does not verify, or is known already.
 bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel,
                         std::string* what = nullptr);
+// Store parcels fetched together (a sync): proposals first, as the rest is kept
+// only for a kept proposal, whatever order they came in. The number kept.
+std::size_t store_coordination_all(Wallet& w,
+                                   const std::vector<std::vector<std::uint8_t>>& parcels);
 
 // ---- Exchange files (tier wallet multisig export / import) ----
 //

@@ -433,13 +433,23 @@ std::uint64_t ShardLog::legacy_head() const {
   return since > 0 ? since - 1 : 0;
 }
 
+bool ShardLog::raise_legacy_head(std::uint64_t seq) {
+  if (seq <= legacy_head()) {
+    return true;
+  }
+  return set_meta(db_, "proof_since", std::to_string(seq + 1));
+}
+
 bool ShardLog::set_votes(ByteSpan votes) {
   return set_meta(db_, "votes", to_hex(votes));
 }
 
-std::vector<Byte> ShardLog::votes() const {
+std::optional<std::vector<Byte>> ShardLog::votes() const {
   const auto h = get_meta(db_, "votes");
-  return h ? from_hex(*h) : std::vector<Byte>{};
+  if (!h) {
+    return std::nullopt;
+  }
+  return from_hex(*h);
 }
 
 bool ShardLog::set_commit_proof(ByteSpan commit_proof) {

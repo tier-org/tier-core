@@ -1646,12 +1646,11 @@ bool sync_multisig(Acting& a, bool quiet = false) {
     return false;
   }
   const auto in = tier::client::ingest_multisig_records(a.wallet, a.ref.mda, *records);
-  std::size_t parcels = 0;
-  for (const auto& p : in.parcels) {
-    if (tier::client::store_coordination(a.wallet, p)) {
-      ++parcels;
-    }
-  }
+  // Parcels are kept only from the multisig's signers and for a kept proposal
+  // (store_coordination): the signer set first, fresh from the registry (a
+  // rotation brings new signers), then proposals, then the rest.
+  (void)registry_lookup(a.session.get(), a.ref.mda);
+  const std::size_t parcels = tier::client::store_coordination_all(a.wallet, in.parcels);
   if (!quiet) {
     std::printf("synced %s: %zu spendable coin(s) (%zu new, %zu spent), %zu new parcel(s)\n",
                 display_name(a.ref).c_str(), in.coins, in.added, in.gone, parcels);

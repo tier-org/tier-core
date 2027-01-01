@@ -31,6 +31,9 @@ constexpr auto kGenesisInterval = std::chrono::seconds(60);
 // A keeper takes records for recipients it ranks in the top kAcceptSpread
 // (wider than kReplicas: two nodes' views of the keeper set may differ for a
 // moment while a keeper joins or leaves).
+// Why accept() refuses a record for want of room (kept for the sync retry).
+constexpr const char* kStoreFull = "storage for this recipient is full";
+
 constexpr std::size_t kAcceptSpread = kp::kReplicas * 2;
 
 std::uint64_t unix_now() { return static_cast<std::uint64_t>(std::time(nullptr)); }
@@ -353,6 +356,7 @@ void KeeperService::on_message(const core::PeerId& from, std::span<const Byte> p
         return;
       }
       sync_pending_.erase(from);
+      const bool retry = retrying_.erase(from) != 0;
       const auto key = key_of_.find(from);
       const auto c = kp::decode_changes(f->body);
       if (key == key_of_.end() || !c) {
@@ -360,11 +364,22 @@ void KeeperService::on_message(const core::PeerId& from, std::span<const Byte> p
       }
       const std::uint64_t now = unix_now();
       for (const auto& ch : c->changes) {
+        const bool again = sync_retries_.pending(key->second, ch.seq);
+        if (retry && !again) {
+          continue;  // a retry takes only the records it asked for again
+        }
         if (!ch.deleted) {
-          (void)accept(ch.record, true);
+          if (accept(ch.record, true) == kStoreFull) {
+            sync_retries_.refused(key->second, ch.seq, now);
+          } else if (again) {
+            sync_retries_.done(key->second, ch.seq);
+          }
         } else if (ch.proof != kp::kNoProof) {
           apply_synced_delete(ch, c->proofs[ch.proof], now);
         }
+      }
+      if (retry) {
+        return;  // the cursor stays; the rest comes in the regular sync
       }
       role_->store->set_cursor(key->second, c->next);
       if (c->more) {
@@ -522,7 +537,7 @@ std::string KeeperService::accept(const kp::Record& r, bool from_keeper) {
     case kp::Store::PutResult::deleted:
       return "deleted or expired";
     case kp::Store::PutResult::full:
-      return "storage for this recipient is full";
+      return kStoreFull;
     case kp::Store::PutResult::error:
       break;
   }
@@ -742,7 +757,12 @@ void KeeperService::keep_genesis(const std::vector<Ed25519PublicKey>& set) {
 
 void KeeperService::tick_sync(Clock::time_point now, const std::vector<Ed25519PublicKey>& set) {
   for (auto it = sync_pending_.begin(); it != sync_pending_.end();) {
-    it = now - it->second > kSyncStale ? sync_pending_.erase(it) : std::next(it);
+    if (now - it->second > kSyncStale) {
+      retrying_.erase(it->first);
+      it = sync_pending_.erase(it);
+    } else {
+      ++it;
+    }
   }
   if (last_sync_ != Clock::time_point{} && now - last_sync_ < kSyncInterval) {
     return;
@@ -767,10 +787,17 @@ void KeeperService::tick_sync(Clock::time_point now, const std::vector<Ed25519Pu
     dial(peer, now);
     return;
   }
+  // Records refused as full that are due again come first, one page; the
+  // regular sync from the cursor on this peer's next turn.
+  const auto& key = key_of_[peer];
+  const auto again = sync_retries_.due(key, unix_now());
   tier::codec::Encoder e;
-  e.u64(role_->store->cursor(key_of_[peer]));
+  e.u64(again ? *again : role_->store->cursor(key));
   if (node_.send_control(peer, kp::frame(kp::Kind::kSync, 0, e.bytes()))) {
     sync_pending_[peer] = now;
+    if (again) {
+      retrying_.insert(peer);
+    }
   }
 }
 

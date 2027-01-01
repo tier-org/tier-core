@@ -69,8 +69,16 @@ constexpr std::size_t kMaxConnections = 4096;
 // it no Retry is sent, so a healthy mesh handshakes as before.
 constexpr std::size_t kRetryAbove = kMaxConnections / 4;
 // At most this many connections from one source (an IPv4 address, or an IPv6
-// /64 - one host's usual allocation), so one host cannot take the table.
+// /64 - one host's usual allocation), so one host cannot take the table. Only
+// connections whose source is proven count (a Retry token, or a completed
+// handshake): a spoofed Initial costs nothing and must not use up another
+// host's share. A source at its share is answered with a Retry, not refused,
+// so spoofed Initials in its name cannot lock it out either.
 constexpr std::size_t kMaxConnectionsPerSource = 256;
+// A peer whose send queue is full and that has acknowledged nothing for this
+// long is not reading: its connection is closed (it reconnects and starts
+// afresh) rather than kept as a hole traffic silently falls into.
+constexpr ngtcp2_duration kStallTimeout = 30 * NGTCP2_SECONDS;
 // How long a Retry token stays valid.
 constexpr ngtcp2_duration kRetryTokenTimeout = 10 * NGTCP2_SECONDS;
 
@@ -198,6 +206,10 @@ struct Endpoint::Impl {
     socklen_t remotelen = 0;
     bool server = false;
     bool handshake_done = false;
+    // Whether its source address is proven (server side: a valid Retry token,
+    // or the handshake completed) and so counted in validated_from.
+    bool validated = false;
+    std::array<std::uint8_t, 9> source{};  // source_key(remote)
     bool closing = false;
     // A witness reachability probe (Endpoint::probe): never surfaced as a peer.
     bool probe = false;
@@ -237,6 +249,7 @@ struct Endpoint::Impl {
     std::uint64_t appended = 0;        // absolute offset for the next chunk
     std::uint64_t write_cursor = 0;    // absolute offset handed to ngtcp2
     std::uint64_t total_acked = 0;     // absolute offset acknowledged
+    ngtcp2_tstamp acked_at = 0;        // when total_acked last moved (or the handshake)
     std::vector<Byte> in_buf;          // inbound reassembly buffer
 
     Connection() = default;
@@ -324,11 +337,14 @@ struct Endpoint::Impl {
   std::array<std::uint8_t, 32> retry_secret{};
   std::size_t retry_above = kRetryAbove;                    // set_admission_limits
   std::size_t per_source = kMaxConnectionsPerSource;        // (tests)
+  ngtcp2_duration stall_timeout = kStallTimeout;            // set_stall_timeout (tests)
   std::uint64_t retries_sent = 0;
   // Send a Retry for the Initial `hd` from `ra`.
   void send_retry(const ngtcp2_pkt_hd& hd, const sockaddr_storage& ra, socklen_t ral);
-  // Live connections from the same source as `ra` (see kMaxConnectionsPerSource).
-  [[nodiscard]] std::size_t connections_from(const sockaddr_storage& ra) const;
+  // Connections with a proven source address, by source_key
+  // (kMaxConnectionsPerSource).
+  std::map<std::array<std::uint8_t, 9>, std::size_t> validated_from;
+  void mark_validated(Connection& c);
 
   // Test-only NAT simulation (see Endpoint::set_simulated_restricted_nat). When
   // restricted_nat is set, inbound datagrams from a source not in sent_to are
@@ -820,6 +836,31 @@ Endpoint::Impl::Connection* Endpoint::Impl::find_by_cid(
   return find_by_id(it->second);  // nullptr if the conn is closing/reaped
 }
 
+namespace {
+
+// The source a connection is counted under (kMaxConnectionsPerSource): an IPv4
+// address (native or v4-mapped on the dual-stack socket), else the IPv6 /64.
+std::array<std::uint8_t, 9> source_key(const sockaddr_storage& a) {
+  std::array<std::uint8_t, 9> k{};
+  if (a.ss_family == AF_INET) {
+    const auto* v4 = reinterpret_cast<const sockaddr_in*>(&a);
+    k[0] = 4;
+    std::memcpy(k.data() + 1, &v4->sin_addr, 4);
+  } else if (a.ss_family == AF_INET6) {
+    const auto* v6 = reinterpret_cast<const sockaddr_in6*>(&a);
+    if (IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) {
+      k[0] = 4;
+      std::memcpy(k.data() + 1, v6->sin6_addr.s6_addr + 12, 4);
+    } else {
+      k[0] = 6;
+      std::memcpy(k.data() + 1, v6->sin6_addr.s6_addr, 8);
+    }
+  }
+  return k;
+}
+
+}  // namespace
+
 Endpoint::Impl::Connection* Endpoint::Impl::accept_server(
     const std::uint8_t* data, std::size_t len, const sockaddr_storage& ra,
     socklen_t ral) {
@@ -834,11 +875,15 @@ Endpoint::Impl::Connection* Endpoint::Impl::accept_server(
   // Refuse a new inbound connection once at the cap (A5): bound inbound fan-in
   // and total send-queue memory. Existing connections keep working; the peer may
   // retry later as others close.
-  if (conns.size() >= kMaxConnections || connections_from(ra) >= per_source) {
+  if (conns.size() >= kMaxConnections) {
     return nullptr;
   }
   // Address validation (N10). An Initial carrying our Retry token has proved
-  // its source; under load one without it gets a Retry and no state.
+  // its source; under load, or from a source at its share, one without it gets
+  // a Retry and no state. Only a proven source is refused for its share.
+  const auto src = source_key(ra);
+  const auto counted = validated_from.find(src);
+  const bool source_full = counted != validated_from.end() && counted->second >= per_source;
   std::optional<ngtcp2_cid> retried_odcid;
   if (hd.tokenlen > 0 && hd.token[0] == NGTCP2_CRYPTO_TOKEN_MAGIC_RETRY) {
     ngtcp2_cid odcid{};
@@ -848,8 +893,11 @@ Endpoint::Impl::Connection* Endpoint::Impl::accept_server(
             kRetryTokenTimeout, timestamp()) != 0) {
       return nullptr;  // forged, stale, or for another address
     }
+    if (source_full) {
+      return nullptr;  // a proven source past its share
+    }
     retried_odcid = odcid;
-  } else if (conns.size() >= retry_above) {
+  } else if (conns.size() >= retry_above || source_full) {
     send_retry(hd, ra, ral);
     return nullptr;
   }
@@ -860,6 +908,7 @@ Endpoint::Impl::Connection* Endpoint::Impl::accept_server(
   c->server = true;
   std::memcpy(&c->remote, &ra, ral);
   c->remotelen = ral;
+  c->source = src;
 
   ngtcp2_cid scid{};
   scid.datalen = kCidLen;
@@ -908,7 +957,17 @@ Endpoint::Impl::Connection* Endpoint::Impl::accept_server(
   register_cid(*c, vcid.dcid, vcid.dcidlen);
   Connection* const raw = c.get();
   conns.push_back(std::move(c));
+  if (retried_odcid) {
+    mark_validated(*raw);
+  }
   return raw;
+}
+
+void Endpoint::Impl::mark_validated(Connection& c) {
+  if (c.server && !c.validated) {
+    c.validated = true;
+    ++validated_from[c.source];
+  }
 }
 
 void Endpoint::Impl::send_retry(const ngtcp2_pkt_hd& hd, const sockaddr_storage& ra,
@@ -934,37 +993,6 @@ void Endpoint::Impl::send_retry(const ngtcp2_pkt_hd& hd, const sockaddr_storage&
              reinterpret_cast<const sockaddr*>(&ra), ral);
     ++retries_sent;
   }
-}
-
-std::size_t Endpoint::Impl::connections_from(const sockaddr_storage& ra) const {
-  // The source key: an IPv4 address (native or v4-mapped on the dual-stack
-  // socket), else the IPv6 /64.
-  const auto key = [](const sockaddr_storage& a) -> std::array<std::uint8_t, 9> {
-    std::array<std::uint8_t, 9> k{};
-    if (a.ss_family == AF_INET) {
-      const auto* v4 = reinterpret_cast<const sockaddr_in*>(&a);
-      k[0] = 4;
-      std::memcpy(k.data() + 1, &v4->sin_addr, 4);
-    } else if (a.ss_family == AF_INET6) {
-      const auto* v6 = reinterpret_cast<const sockaddr_in6*>(&a);
-      if (IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) {
-        k[0] = 4;
-        std::memcpy(k.data() + 1, v6->sin6_addr.s6_addr + 12, 4);
-      } else {
-        k[0] = 6;
-        std::memcpy(k.data() + 1, v6->sin6_addr.s6_addr, 8);
-      }
-    }
-    return k;
-  };
-  const auto want = key(ra);
-  std::size_t n = 0;
-  for (const auto& c : conns) {
-    if (c->server && !c->closing && key(c->remote) == want) {
-      ++n;
-    }
-  }
-  return n;
 }
 
 void Endpoint::Impl::route_packet(const std::uint8_t* data, std::size_t len,
@@ -1133,6 +1161,12 @@ void Endpoint::Impl::reap_closed() {
         outcome(ch.tag, ch.base + ch.data.size() <= c->total_acked);
       }
       c->out.clear();
+      if (c->validated) {
+        const auto it = validated_from.find(c->source);
+        if (it != validated_from.end() && --it->second == 0) {
+          validated_from.erase(it);
+        }
+      }
     }
   }
   std::erase_if(conns, [](const std::unique_ptr<Connection>& c) {
@@ -1145,6 +1179,8 @@ void Endpoint::Impl::note_handshake(Connection& c) {
     return;
   }
   c.handshake_done = true;
+  c.acked_at = timestamp();
+  mark_validated(c);  // a completed handshake proves the source address
   c.peer_id = extract_peer_id(c.ssl);
   if (c.peer_id == self_pubkey) {
     // A connection to ourselves (a seed can dial its own public address before
@@ -1198,6 +1234,7 @@ int Endpoint::Impl::acked_stream_data_offset_cb(ngtcp2_conn*, std::int64_t,
   const std::uint64_t acked_to = offset + datalen;
   if (acked_to > c->total_acked) {
     c->total_acked = acked_to;
+    c->acked_at = timestamp();
   }
   return 0;
 }
@@ -1276,7 +1313,13 @@ void Endpoint::Impl::send(ConnId id, std::span<const Byte> payload, std::uint64_
   if (decision.decision == sendq::Decision::reject) {
     // Bulk that does not fit its budget (cap - reserve) even after shedding the
     // droppable tail: drop this snapshot but keep the connection and the control
-    // reserve intact. The next gossip round carries fresh state.
+    // reserve intact. The next gossip round carries fresh state. But a peer
+    // that has acknowledged nothing for kStallTimeout while its queue is full
+    // is not reading: close it, as a control overrun would, so it reconnects
+    // instead of swallowing every message sent its way.
+    if (c->handshake_done && timestamp() - c->acked_at >= stall_timeout) {
+      c->closing = true;
+    }
     outcome(tag, false);
     return;
   }
@@ -1427,6 +1470,10 @@ void Endpoint::broadcast(std::span<const tier::crypto::Byte> payload) {
 
 void Endpoint::set_simulated_restricted_nat(bool on) {
   impl_->restricted_nat = on;
+}
+
+void Endpoint::set_stall_timeout(std::chrono::milliseconds timeout) {
+  impl_->stall_timeout = static_cast<ngtcp2_duration>(timeout.count()) * NGTCP2_MILLISECONDS;
 }
 
 void Endpoint::set_admission_limits(std::size_t retry_above, std::size_t per_source) {

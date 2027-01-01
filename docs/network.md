@@ -50,7 +50,13 @@ by a current member, and each member has a share of its own, so a stolen
 member key cannot crowd out the others. Storage is free for now, within
 bounds: 256 MiB of messages and, apart, of proposals per recipient, 32 MiB per
 multisig member, and 4 GiB of such records per keeper in all (a recipient id
-costs nothing to make). Records holding coins (a certified transfer paying the
+costs nothing to make). When that is full, a recipient holding less than an
+equal share of it still gets its records in: the oldest records of the
+recipient holding the most make room, so records stuffed in on purpose do not
+shut a keeper for everyone else. A record another keeper offers in a sync
+that does not fit at the moment is asked for again later (up to 5 times, the
+first a minute later), so a keeper that was full once does not miss it for
+good. Records holding coins (a certified transfer paying the
 recipient) are kept until the coins are spent and count against none of
 these.
 
@@ -125,9 +131,12 @@ supply of 10^18 minimal units (10^9 TIER), all issued at genesis, and no
 authority. The minted amount does not drop when coins are burned
 (sent to the burn address, which no one can spend from). Creating an asset
 and registering a multisig cost nothing, so each registry validator takes in
-at most 30 of them a minute in all (a burst of 30 at once); one past that is
-dropped and goes in when the client submits it again later. A mint to the
-assets module itself is never delivered.
+at most 30 of them a minute from the clients of any one node (a burst of 30
+at once), and 300 a minute in all; every other registry request (signed by a
+member or an authority) at most 120 a minute from the clients of any one node.
+One past that is dropped and goes in when the client submits it again later.
+The assets module holds no coins: a transfer that pays it, or spends a coin
+it holds, is refused.
 
 Each witness answers from its own stores; a spend it has not received yet is
 missing there until it does, and a keeper holds only the records of the
@@ -231,7 +240,10 @@ client that reads gets all of it, in order.
 
 The mailbox has limits, set in the `[mailbox]` table of `/etc/tier/tierd.toml`.
 Defaults: 64 MiB and 10000 messages queued per recipient (`max_bytes`,
-`max_messages`), 4 GiB queued for all recipients together, a queued message
+`max_messages`), 4 GiB queued for all recipients together (`max_total_bytes`;
+half of it is open to any recipient, the other half is split into an equal
+share each recipient the node can keep always has, so mailboxes filled on
+purpose do not stop mail to the rest), a queued message
 is kept 30 days (`ttl_days`), and the node
 keeps records of at most 10000 clients, and as many delegations
 (`max_clients`). One local user keeps at most a tenth of them (1000 by

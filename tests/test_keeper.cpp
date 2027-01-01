@@ -452,6 +452,29 @@ void test_store_global_cap() {
   s.expire(2000);
   check(s.put(rec(kp::RecordType::message, 9, 9, 5000), {}, now + 2000) == PR::stored,
         "cap: room comes back once records go");
+
+  // One recipient filling the store on purpose does not shut it for the rest:
+  // a recipient under its equal share pushes out the largest holder's oldest.
+  auto fresh = kp::Store::open("");
+  check(fresh.has_value(), "cap: a second store opens");
+  if (!fresh) {
+    return;
+  }
+  kp::Store& f = *fresh;
+  f.set_max_charged_bytes(3 * one);
+  for (Byte tag = 1; tag <= 3; ++tag) {
+    check(f.put(rec(kp::RecordType::message, 1, tag, 2000), {}, now) == PR::stored,
+          "cap: one recipient fills the store");
+  }
+  check(f.put(rec(kp::RecordType::message, 5, 50, 2000), {}, now) == PR::stored,
+        "cap: another recipient's message still goes in");
+  check(!f.has(kp::record_id(rec(kp::RecordType::message, 1, 1, 2000))) &&
+            f.has(kp::record_id(rec(kp::RecordType::message, 1, 3, 2000))),
+        "cap: the largest holder's oldest record made the room");
+  check(f.put(rec(kp::RecordType::message, 1, 4, 2000), {}, now) == PR::full,
+        "cap: the large holder, past its share, gets no more");
+  check(f.put(rec(kp::RecordType::message, 5, 51, 2000), {}, now) == PR::full,
+        "cap: nor does the other past its own share");
 }
 
 void test_store_upgrade() {
@@ -480,6 +503,11 @@ void test_store_upgrade() {
       check(s->usage(filled(0), kp::RecordType::proposal) == 2,
             "an old record stays charged");
       const auto m = rec(kp::RecordType::message, 1, 1, 2000);
+      // The old record is counted toward the store-wide bound from the start.
+      s->set_max_charged_bytes(m.data.size() + 1);
+      check(s->put(m, {}, 1000) == kp::Store::PutResult::full,
+            "an old store's charged bytes are counted when it opens");
+      s->set_max_charged_bytes(kp::Store::kMaxChargedBytes);
       check(s->put(m, {}, 1000) == kp::Store::PutResult::stored, "old store takes a record");
       const std::vector<Byte> proof{2, 1};
       check(s->ack(filled(1), {kp::record_id(m)}, 1000, ByteSpan(proof.data(), proof.size())) == 1,
@@ -493,6 +521,16 @@ void test_store_upgrade() {
   {
     auto again = kp::Store::open(path);
     check(again.has_value(), "an upgraded store opens again");
+    if (again) {
+      // The acked record went from the tally too: exactly the old 2 bytes.
+      const auto m2 = rec(kp::RecordType::message, 1, 2, 2000);
+      again->set_max_charged_bytes(m2.data.size() + 1);
+      check(again->put(m2, {}, 1000) == kp::Store::PutResult::full,
+            "tally: the old record still counts after a reopen");
+      again->set_max_charged_bytes(m2.data.size() + 2);
+      check(again->put(m2, {}, 1000) == kp::Store::PutResult::stored,
+            "tally: a deleted record no longer counts");
+    }
   }
   (void)std::remove(path.c_str());
   (void)std::remove((path + "-wal").c_str());
@@ -501,8 +539,47 @@ void test_store_upgrade() {
 
 }  // namespace
 
+// Synced records refused as full are asked for again later, a bounded number
+// of times, and no more once taken.
+void test_sync_retries() {
+  kp::SyncRetries r;
+  Ed25519PublicKey a{};
+  Ed25519PublicKey b{};
+  b[0] = 1;
+  const std::uint64_t t = 1000;
+  check(!r.due(a, t).has_value(), "retries: none at first");
+  r.refused(a, 7, t);
+  r.refused(a, 9, t);
+  check(r.pending(a, 7) && !r.pending(b, 7) && !r.due(a, t).has_value(),
+        "retries: refused ones wait, per peer");
+  check(r.due(a, t + kp::SyncRetries::kDelay) == std::optional<std::uint64_t>(6),
+        "retries: due after the delay, asked from just before the first");
+  r.done(a, 7);
+  check(!r.pending(a, 7) &&
+            r.due(a, t + kp::SyncRetries::kDelay) == std::optional<std::uint64_t>(8),
+        "retries: a taken one is not asked for again");
+  // Refused again each time it is due: later each time, then dropped.
+  std::uint64_t now = t;
+  unsigned tries = 1;
+  while (r.pending(a, 9) && tries < 100) {
+    now += kp::SyncRetries::kDelay * tries;
+    check(r.due(a, now).has_value(), "retries: due again");
+    r.refused(a, 9, now);
+    ++tries;
+  }
+  check(!r.pending(a, 9) && tries == kp::SyncRetries::kMaxTries + 1,
+        "retries: given up after kMaxTries refusals");
+  for (std::uint64_t seq = 1; seq <= kp::SyncRetries::kMaxPerPeer + 10; ++seq) {
+    r.refused(b, seq, t);
+  }
+  check(r.pending(b, kp::SyncRetries::kMaxPerPeer) &&
+            !r.pending(b, kp::SyncRetries::kMaxPerPeer + 1),
+        "retries: at most kMaxPerPeer per peer");
+}
+
 int main() {
   test_records();
+  test_sync_retries();
   test_responsible();
   test_access();
   test_bare_commit_and_frames();

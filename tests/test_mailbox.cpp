@@ -269,17 +269,29 @@ void run_total_limit() {
   }
   tier::node::MailboxLimits lim;
   lim.max_bytes = 100;
-  lim.max_total_bytes = 25;
+  lim.max_total_bytes = 200;  // 100 open to anyone, 100 reserved
+  lim.max_clients = 5;        // 10 recipients at most: a 10-byte share each
   mb->set_limits(lim);
+  check(lim.guaranteed_bytes() == 10, "total: the reserved half split over every recipient");
   const auto a = pk(0xA1);
   const auto b = pk(0xB2);
   const auto c = pk(0xC3);
-  check(mb->enqueue(a, std::vector<std::uint8_t>(10, 1)).has_value() &&
-            mb->enqueue(b, std::vector<std::uint8_t>(10, 2)).has_value(),
-        "total: two recipients, 20 of 25 bytes");
-  check(!mb->enqueue(c, std::vector<std::uint8_t>(10, 3)).has_value(),
-        "total: a third recipient's message past the node's total is refused");
-  check(mb->enqueue(c, std::vector<std::uint8_t>(5, 3)).has_value(), "total: one that fits goes in");
+  // Two mailboxes filled on purpose take the open half.
+  check(mb->enqueue(a, std::vector<std::uint8_t>(60, 1)).has_value() &&
+            mb->enqueue(b, std::vector<std::uint8_t>(40, 2)).has_value(),
+        "total: two recipients fill the open half");
+  check(!mb->enqueue(a, std::vector<std::uint8_t>(1, 1)).has_value(),
+        "total: past the open half a full mailbox takes no more");
+  // Everyone else still gets mail, up to their share.
+  check(mb->enqueue(c, std::vector<std::uint8_t>(6, 3)).has_value() &&
+            mb->enqueue(c, std::vector<std::uint8_t>(4, 3)).has_value(),
+        "total: another recipient still gets its share");
+  check(!mb->enqueue(c, std::vector<std::uint8_t>(1, 3)).has_value(),
+        "total: and no more than its share");
+  // Once the open half has room again, anyone's mail goes there.
+  check(mb->ack(a, mb->pending(a).front().id), "total: the big message taken");
+  check(mb->enqueue(c, std::vector<std::uint8_t>(30, 3)).has_value(),
+        "total: with room in the open half, past the share again");
 }
 
 }  // namespace

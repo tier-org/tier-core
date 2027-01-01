@@ -182,6 +182,7 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
           }
           s.pubkey = msg.pubkey;
           s.authed = false;
+          listener_.untrust(id);  // authenticates again within kAuthTimeout, or goes
           s.subscribed = false;
           s.more = false;
           s.cursor = 0;

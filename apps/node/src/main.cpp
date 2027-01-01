@@ -1696,6 +1696,7 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
         limits.ttl_seconds = *mc.ttl_days * 86400;
       }
       limits.max_clients = mc.max_clients.value_or(limits.max_clients);
+      limits.max_total_bytes = mc.max_total_bytes.value_or(limits.max_total_bytes);
     }
     gateway->set_mailbox_limits(limits);
     // Clients learn our device id after AuthOk and delegate to it.
@@ -1782,12 +1783,13 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
     {
       const tier::node::MailboxLimits& l = gateway->mailbox_limits();
       std::printf("client gateway: %s (mailbox %s: per recipient %llu bytes, "
-                  "%llu messages, kept %llu days; %llu clients)\n",
+                  "%llu messages, kept %llu days; %llu clients; %llu bytes in all)\n",
                   client_sock.c_str(), mailbox_path.c_str(),
                   static_cast<unsigned long long>(l.max_bytes),
                   static_cast<unsigned long long>(l.max_messages),
                   static_cast<unsigned long long>(l.ttl_seconds / 86400),
-                  static_cast<unsigned long long>(l.max_clients));
+                  static_cast<unsigned long long>(l.max_clients),
+                  static_cast<unsigned long long>(l.max_total_bytes));
     }
   } catch (const std::exception& e) {
     std::printf("client gateway disabled (%s)\n", e.what());

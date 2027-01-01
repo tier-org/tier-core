@@ -154,6 +154,9 @@ class Endpoint {
   // at most `per_source` from one IPv4 address or IPv6 /64. Production values
   // are fixed in endpoint.cpp; never change them on a live node.
   void set_admission_limits(std::size_t retry_above, std::size_t per_source);
+  // Test-only: how long a peer with a full send queue may acknowledge nothing
+  // before its connection is closed (30 s in production).
+  void set_stall_timeout(std::chrono::milliseconds timeout);
   // Retry packets this endpoint has sent.
   [[nodiscard]] std::uint64_t retries_sent() const;
 

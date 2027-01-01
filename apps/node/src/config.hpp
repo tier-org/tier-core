@@ -102,6 +102,7 @@ struct MailboxConfig {
   std::optional<std::uint64_t> max_messages;
   std::optional<std::uint64_t> ttl_days;
   std::optional<std::uint64_t> max_clients;
+  std::optional<std::uint64_t> max_total_bytes;
 };
 
 struct Config {
@@ -463,6 +464,8 @@ inline std::optional<Config> parse_config(std::string_view text,
         max = kInt64Max / 86400;
       } else if (key == "max_clients") {
         field = &cfg.mailbox->max_clients;
+      } else if (key == "max_total_bytes") {
+        field = &cfg.mailbox->max_total_bytes;
       } else {
         return fail("unknown key '" + std::string(key) + "' in [mailbox]");
       }

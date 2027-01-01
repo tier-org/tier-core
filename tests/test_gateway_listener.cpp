@@ -329,6 +329,16 @@ void run_auth_timeout() {
   ::setsockopt(silent, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   std::array<Byte, 8> rb{};
   check(::recv(silent, rb.data(), rb.size(), 0) == 0, "auth timeout: its peer sees the close");
+  // Starting over (a new Hello) puts it back on the clock.
+  if (!ids.empty()) {
+    gw.untrust(ids[0]);
+  }
+  ::usleep(300 * 1000);
+  for (int k = 0; k < 5; ++k) {
+    gw.poll(on_msg, on_close);
+  }
+  check(closed.size() == 2 && gw.connection_count() == 0,
+        "auth timeout: one that starts over and does not authenticate again is closed");
   ::close(silent);
   ::close(authed);
   std::filesystem::remove(path);

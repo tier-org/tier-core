@@ -146,17 +146,19 @@ int main() {
         "max_bytes = 1048576   # 1 MiB\n"
         "max_messages = 50\n"
         "ttl_days = 7\n"
-        "max_clients = 3\n");
+        "max_clients = 3\n"
+        "max_total_bytes = 1073741824\n");
     check(cfg.mailbox.has_value(), "mailbox table present");
     check(cfg.mailbox && cfg.mailbox->max_bytes == 1048576u &&
               cfg.mailbox->max_messages == 50u && cfg.mailbox->ttl_days == 7u &&
-              cfg.mailbox->max_clients == 3u,
+              cfg.mailbox->max_clients == 3u && cfg.mailbox->max_total_bytes == 1073741824u,
           "mailbox limits parsed");
   }
   {
     const auto cfg = parse_ok("[mailbox]\nttl_days = 90\n");
     check(cfg.mailbox && cfg.mailbox->ttl_days == 90u && !cfg.mailbox->max_bytes &&
-              !cfg.mailbox->max_messages && !cfg.mailbox->max_clients,
+              !cfg.mailbox->max_messages && !cfg.mailbox->max_clients &&
+              !cfg.mailbox->max_total_bytes,
           "an unset mailbox key stays unset");
     check(!parse_ok("network = \"testnet\"\n").mailbox.has_value(),
           "mailbox absent stays unset");

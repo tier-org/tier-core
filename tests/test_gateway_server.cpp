@@ -9,6 +9,8 @@
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
+#include <thread>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -764,6 +766,34 @@ void run_unregistered_queue(const std::string& sock, const std::string& mbox) {
   }
 }
 
+// Whether the server closed `fd` (EOF; nothing pending is read past).
+bool closed_by_server(int fd) {
+  Byte b = 0;
+  return ::recv(fd, &b, 1, MSG_DONTWAIT) == 0;
+}
+
+// A new Hello on an authenticated connection starts over, under the auth
+// timeout again: a client that never answers the new challenge is dropped.
+void run_rehello(const std::string& sock, const std::string& mbox) {
+  tier::node::GatewayServer gw(sock, mbox);
+  gw.set_auth_timeout(std::chrono::milliseconds(200));
+  const auto alice = tier::crypto::NodeIdentity::generate();
+  const int fd = dial(sock);
+  check(fd >= 0 && handshake(gw, fd, alice), "rehello: authenticated");
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  for (int i = 0; i < 20; ++i) gw.poll();
+  check(!closed_by_server(fd), "rehello: an authenticated client outlives the auth timeout");
+  Pubkey pk{};
+  std::copy(alice.public_key().begin(), alice.public_key().end(), pk.begin());
+  send_msg(fd, Hello{pk});
+  const auto ch = recv_msg(gw, fd);
+  check(ch && std::holds_alternative<Challenge>(*ch), "rehello: a new challenge");
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  for (int i = 0; i < 20; ++i) gw.poll();
+  check(closed_by_server(fd), "rehello: unanswered, the connection is dropped after the timeout");
+  ::close(fd);
+}
+
 void cleanup(const std::string& sock, const std::string& mbox) {
   std::filesystem::remove(sock);
   std::filesystem::remove(mbox);
@@ -795,6 +825,8 @@ int main() {
   run_user_quota(sock, mbox);
   cleanup(sock, mbox);
   run_unregistered_queue(sock, mbox);
+  cleanup(sock, mbox);
+  run_rehello(sock, mbox);
   cleanup(sock, mbox);
   if (g_failures == 0) {
     std::puts("gateway_server: all checks passed");

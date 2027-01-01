@@ -144,17 +144,31 @@ class ShardService {
   std::unique_ptr<tier::modules::system::SystemAuthority> authority_;
   Clock::time_point last_sync_{};
   std::uint16_t next_sync_peer_ = 0;
-  // Requests that create state for free (a multisig registration, an asset
-  // creation: keys cost nothing, so anyone can make any number of them) are
-  // taken into this replica's queue at most kFreeOpsPerMinute a minute, a
-  // burst of that many at once; past it they are dropped (the client
-  // resubmits). Bounds how fast free requests can grow the registry. Other
-  // requests need a member's or an authority's signature and are not counted.
+  // Requests are taken into this replica's queue at a bounded rate per origin
+  // (the node that relayed them, where the client is attached; this node for
+  // its own), a burst of a minute's worth at once; past it they are dropped
+  // and the client resubmits. So no one node's clients crowd out the rest.
+  //  - Requests that create state for free (a multisig registration, an asset
+  //    creation: keys cost nothing, so anyone can make any number of them):
+  //    kFreeOpsPerMinute per origin, and kFreeOpsGlobalPerMinute from all
+  //    origins together, bounding how fast the registry can grow.
+  //  - Every other request (signed by a member or an authority, of a multisig
+  //    or asset that exists): kSignedOpsPerMinute per origin, bounding how
+  //    fast one node's clients can grow the log.
+  // Counted only when queued: an invalid request costs nothing.
   static constexpr double kFreeOpsPerMinute = 30;
-  double free_tokens_ = kFreeOpsPerMinute;
-  Clock::time_point free_refill_at_{};
-  // Submit `request` into the shard, counting it against the free-op bound.
-  void admit(Clock::time_point now, tier::codec::ByteSpan request);
+  static constexpr double kFreeOpsGlobalPerMinute = 300;
+  static constexpr double kSignedOpsPerMinute = 120;
+  struct Bucket {
+    double tokens = 0;
+    Clock::time_point at{};
+  };
+  std::map<PeerId, Bucket> free_by_origin_;
+  std::map<PeerId, Bucket> signed_by_origin_;
+  Bucket free_global_{kFreeOpsGlobalPerMinute, {}};
+  Clock::time_point buckets_pruned_{};
+  // Submit `request` from `origin` into the shard, within the bounds above.
+  void admit(Clock::time_point now, const PeerId& origin, tier::codec::ByteSpan request);
 };
 
 }  // namespace tier::node

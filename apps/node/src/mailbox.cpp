@@ -200,8 +200,13 @@ std::optional<MailId> MailboxStore::enqueue(std::span<const std::uint8_t> recipi
       bytes > limits_.max_bytes - sealed.size()) {
     return std::nullopt;
   }
-  if (total_bytes() + sealed.size() > limits_.max_total_bytes) {
-    return std::nullopt;  // the node's mailbox as a whole is full
+  // The open half (max_total_bytes less the reserve) takes anyone's mail; past
+  // it a recipient still gets its guaranteed share (MailboxLimits).
+  const std::uint64_t open = limits_.max_total_bytes - limits_.max_total_bytes / 2;
+  const bool fits_open = total_bytes() + sealed.size() <= open;
+  const bool fits_share = bytes + sealed.size() <= limits_.guaranteed_bytes();
+  if (!fits_open && !fits_share) {
+    return std::nullopt;  // the open part is full and so is this recipient's share
   }
 
   MailId id{};
@@ -240,7 +245,11 @@ std::size_t MailboxStore::purge_expired(std::int64_t now) {
                          static_cast<sqlite3_int64>(limits_.ttl_seconds));
   sqlite3_step(st);
   sqlite3_finalize(st);
-  return static_cast<std::size_t>(sqlite3_changes(db_));
+  const auto n = static_cast<std::size_t>(sqlite3_changes(db_));
+  if (n > 0) {
+    total_bytes_.reset();  // counted again on the next enqueue
+  }
+  return n;
 }
 
 std::vector<std::array<std::uint8_t, 32>> MailboxStore::idle_clients(std::int64_t now) const {
@@ -326,7 +335,21 @@ std::vector<MailItem> MailboxStore::pending(
 
 bool MailboxStore::ack(std::span<const std::uint8_t> recipient,
                        const MailId& id) {
+  // Its size first, so the node's total (total_bytes) frees it now, not at
+  // the next recount.
   sqlite3_stmt* st = nullptr;
+  std::uint64_t size = 0;
+  if (sqlite3_prepare_v2(db_,
+                         "SELECT COALESCE(SUM(LENGTH(sealed)), 0) FROM mailbox "
+                         "WHERE recipient=?1 AND msg_id=?2",
+                         -1, &st, nullptr) == SQLITE_OK) {
+    bind_blob(st, 1, recipient);
+    bind_blob(st, 2, id);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+      size = static_cast<std::uint64_t>(sqlite3_column_int64(st, 0));
+    }
+    sqlite3_finalize(st);
+  }
   if (sqlite3_prepare_v2(
           db_, "DELETE FROM mailbox WHERE recipient=?1 AND msg_id=?2", -1, &st,
           nullptr) != SQLITE_OK) {
@@ -336,7 +359,11 @@ bool MailboxStore::ack(std::span<const std::uint8_t> recipient,
   bind_blob(st, 2, id);
   sqlite3_step(st);
   sqlite3_finalize(st);
-  return sqlite3_changes(db_) > 0;
+  const bool removed = sqlite3_changes(db_) > 0;
+  if (removed && total_bytes_) {
+    *total_bytes_ -= std::min(*total_bytes_, size);
+  }
+  return removed;
 }
 
 std::size_t MailboxStore::count(std::span<const std::uint8_t> recipient) const {
@@ -415,7 +442,11 @@ std::size_t MailboxStore::drop(std::span<const std::uint8_t> recipient) {
   bind_blob(st, 1, recipient);
   const bool ok = sqlite3_step(st) == SQLITE_DONE;
   sqlite3_finalize(st);
-  return ok ? static_cast<std::size_t>(sqlite3_changes(db_)) : 0;
+  const std::size_t n = ok ? static_cast<std::size_t>(sqlite3_changes(db_)) : 0;
+  if (n > 0) {
+    total_bytes_.reset();
+  }
+  return n;
 }
 
 std::size_t MailboxStore::drop_unregistered() {
@@ -426,7 +457,11 @@ std::size_t MailboxStore::drop_unregistered() {
                    nullptr, nullptr, nullptr) != SQLITE_OK) {
     return 0;
   }
-  return static_cast<std::size_t>(sqlite3_changes(db_));
+  const auto n = static_cast<std::size_t>(sqlite3_changes(db_));
+  if (n > 0) {
+    total_bytes_.reset();
+  }
+  return n;
 }
 
 std::vector<std::array<std::uint8_t, 32>> MailboxStore::record_pubkeys() const {

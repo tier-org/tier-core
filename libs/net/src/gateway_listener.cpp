@@ -146,6 +146,14 @@ void GatewayListener::trust(ConnId id) {
   }
 }
 
+void GatewayListener::untrust(ConnId id) {
+  const auto it = conns_.find(id);
+  if (it != conns_.end()) {
+    it->second.trusted = false;
+    it->second.accepted_at = std::chrono::steady_clock::now();
+  }
+}
+
 void GatewayListener::close(ConnId id) {
   const auto it = conns_.find(id);
   if (it != conns_.end()) {

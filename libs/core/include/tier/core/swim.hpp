@@ -53,6 +53,12 @@ struct SwimConfig {
 // everywhere once gossiped).
 class FailureDetector {
  public:
+  // Any peer may ask us to ping any target: at most this many such pings
+  // outstanding per requester (an honest one has a few probes in flight) and
+  // in all, each outstanding for one probe period, so a flood of ping_req
+  // neither grows relaying_ nor turns us into a pinger of arbitrary nodes.
+  static constexpr std::size_t kMaxRelaysPerRequester = 16;
+  static constexpr std::size_t kMaxRelays = 1024;
   using Clock = std::chrono::steady_clock;
 
   // Deliver a SWIM control message to a peer identified by its stable id. The

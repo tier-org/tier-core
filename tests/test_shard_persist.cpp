@@ -318,6 +318,30 @@ void test_failed_write_stops() {
   cleanup(path);
 }
 
+// A vote record that does not read back stops the shard at start: going on
+// could contradict what this replica said before the restart.
+void test_damaged_votes_stop() {
+  const Solo s;
+  const ToyCounter mod;
+  const std::string path = temp_db("badvotes");
+  {
+    auto log = open_log(s, path, kToyType, nullptr);
+    check(log.has_value(), "open log");
+    const std::vector<Byte> junk{0xFF, 0x01};
+    check(log && log->set_votes(ByteSpan(junk.data(), junk.size())), "a damaged vote record written");
+  }
+  auto log = open_log(s, path, kToyType, nullptr);
+  check(log.has_value(), "reopen log");
+  cns::PbftConfig cfg;
+  cns::Shard shard(
+      mod, ByteSpan{}, s.committee, /*self_index=*/0, s.id.signer(), cfg,
+      [](std::uint16_t, const std::vector<Byte>&) {}, &*log);
+  check(!shard.persist_ok() &&
+            std::string(shard.halt_reason()) == "the durable vote record does not read back",
+        "a damaged vote record stops the shard, with the reason");
+  cleanup(path);
+}
+
 }  // namespace
 
 int main() {
@@ -326,6 +350,7 @@ int main() {
   test_old_format_refused();
   test_commit_atomic();
   test_failed_write_stops();
+  test_damaged_votes_stop();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d shard persist test(s) failed\n", g_failures);
     return 1;

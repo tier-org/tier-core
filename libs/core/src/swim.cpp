@@ -270,7 +270,10 @@ bool FailureDetector::handle(Clock::time_point now, const PeerId& from,
     }
     case ControlType::ping_req: {
       const auto pr = decode_ping_req(msg);
-      if (pr) {
+      if (pr && pr->target != self_ && pr->target != from && relaying_.size() < kMaxRelays &&
+          static_cast<std::size_t>(std::count_if(relaying_.begin(), relaying_.end(), [&](const auto& kv) {
+            return kv.second.requester == from;
+          })) < kMaxRelaysPerRequester) {
         const std::uint64_t relay_seq = next_seq_++;
         relaying_[relay_seq] = Relay{from, pr->seq, now, pr->target};
         send_(pr->target, encode_ping(relay_seq));

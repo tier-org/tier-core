@@ -1219,25 +1219,26 @@ std::vector<ms::Approval> approvals_of(const tier::crypto::Digest256& network_id
 
 namespace {
 
-// Whether `key_hex` signs for any multisig this wallet knows (known_signers of
-// each kept registry answer and each added multisig); true when it knows none.
-bool signer_known_anywhere(const tier::cli::WalletStore& store, const std::string& key_hex) {
-  std::set<std::string> mdas;
-  for (auto& mda : store.ms_item_mdas("R")) {
-    mdas.insert(std::move(mda));
+// The multisigs (64 hex) of the proposals kept with `subject`: what a chunk,
+// vote or withdrawal (which name only the subject) belongs to.
+std::set<std::string> proposal_mdas(const tier::cli::WalletStore& store,
+                                    const tier::crypto::Digest256& subject) {
+  std::set<std::string> out;
+  for (const auto& it : store.ms_items_by_subject("P", hex_of(subject))) {
+    out.insert(it.mda);
   }
-  for (const auto& m : store.multisigs()) {
-    mdas.insert(m.mda);
-  }
-  bool any = false;
-  for (const auto& mda : mdas) {
-    const auto signers = known_signers(store, mda);
-    any = any || !signers.empty();
-    if (signers.count(key_hex) != 0) {
+  return out;
+}
+
+// Whether `key_hex` signs for the multisig of a kept proposal with `subject`.
+bool signs_for_proposal(const tier::cli::WalletStore& store,
+                        const tier::crypto::Digest256& subject, const std::string& key_hex) {
+  for (const auto& mda : proposal_mdas(store, subject)) {
+    if (known_signers(store, mda).count(key_hex) != 0) {
       return true;
     }
   }
-  return !any;
+  return false;
 }
 
 // 64 hex into a key; false if it is not that.
@@ -1268,28 +1269,17 @@ bool key_of_hex(const std::string& h, tier::crypto::Ed25519PublicKey& out) {
   return true;
 }
 
-// Whether a vote is signed by a signer of the multisig of the proposal it
-// names, under any signer set this wallet knows for it (a registry answer it
-// kept, or the one it was added with). True when it knows neither the proposal
-// nor a signer set: a vote may arrive before the proposal and is then kept.
+// Whether a vote is signed by a signer of the multisig of a kept proposal it
+// names, under a signer set this wallet knows for it (a registry answer it
+// kept, or the one it was added with).
 bool vote_signed_by_signer(const tier::crypto::Digest256& network_id,
                            const tier::cli::WalletStore& store, const ms::Vote& v) {
-  // Proposals are kept under their multisig; votes name only the subject.
-  std::vector<std::string> mdas;
-  for (auto& mda : store.ms_item_mdas("P")) {
-    if (!store.ms_items(mda, "P", hex_of(v.subject)).empty()) {
-      mdas.push_back(std::move(mda));
-    }
-  }
-  bool judged = false;
+  const auto mdas = proposal_mdas(store, v.subject);
   for (const auto& mda : mdas) {
     for (const auto& it : store.ms_items(mda, "R")) {
       const auto cv = ms::decode_config_view(tier::crypto::ByteSpan(it.data.data(), it.data.size()));
-      if (cv && *cv && hex_of((*cv)->mda) == mda) {
-        judged = true;
-        if (ms::vote_valid(network_id, v, (*cv)->signers)) {
-          return true;
-        }
+      if (cv && *cv && hex_of((*cv)->mda) == mda && ms::vote_valid(network_id, v, (*cv)->signers)) {
+        return true;
       }
     }
     if (const auto m = store.multisig_by_mda(mda)) {
@@ -1299,18 +1289,28 @@ bool vote_signed_by_signer(const tier::crypto::Digest256& network_id,
       for (const auto& k : m->members) {
         parsed = parsed && key_of_hex(k, c.members.emplace_back());
       }
-      if (parsed) {  // a malformed local record is not judged by
-        judged = true;
-        if (ms::vote_valid(network_id, v, c)) {
-          return true;
-        }
+      if (parsed && ms::vote_valid(network_id, v, c)) {  // a malformed record judges nothing
+        return true;
       }
     }
   }
-  return !judged;
+  return false;
 }
 
 }  // namespace
+
+std::size_t store_coordination_all(Wallet& w,
+                                   const std::vector<std::vector<std::uint8_t>>& parcels) {
+  std::size_t kept = 0;
+  for (const bool proposals : {true, false}) {
+    for (const auto& p : parcels) {
+      if ((!p.empty() && p[0] == ms::kTagProposal) == proposals && store_coordination(w, p)) {
+        ++kept;
+      }
+    }
+  }
+  return kept;
+}
 
 bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std::string* what) {
   if (parcel.empty()) {
@@ -1318,8 +1318,11 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
   }
   // Parcels are kept only when signed by one of the multisig's signers as this
   // wallet knows them (anyone can send one; a stranger's would only grow the
-  // store and every lookup of the proposal). For a multisig it knows nothing
-  // of yet, they are kept as before.
+  // store and every lookup of the proposal): a proposal only for a multisig
+  // whose signers it knows, the rest only for a proposal it keeps. One refused
+  // here is not lost: members leave their parcels with the multisig's keepers,
+  // and every sync (sync_multisig) takes them all again, the signer set first
+  // refreshed from the registry, proposals before the rest.
   const auto now = static_cast<std::int64_t>(std::time(nullptr));
   tier::cli::MultisigItem item;
   item.data = parcel;
@@ -1342,9 +1345,8 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
         return false;
       }
       item.mda = hex_of(p->mda);
-      if (const auto signers = known_signers(w.store, item.mda);
-          !signers.empty() && signers.count(hex_of(p->creator)) == 0) {
-        return false;  // not proposed by a signer of this multisig
+      if (known_signers(w.store, item.mda).count(hex_of(p->creator)) == 0) {
+        return false;  // not proposed by a signer of this multisig (or one unknown here)
       }
       item.kind = "P";
       item.subject = hex_of(ms::proposal_subject(*p));
@@ -1357,7 +1359,7 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
       if (!c) {
         return false;
       }
-      if (!signer_known_anywhere(w.store, hex_of(c->creator))) {
+      if (!signs_for_proposal(w.store, c->subject, hex_of(c->creator))) {
         return false;
       }
       item.kind = "C";
@@ -1392,7 +1394,7 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
       if (!x) {
         return false;
       }
-      if (!signer_known_anywhere(w.store, hex_of(x->creator))) {
+      if (!signs_for_proposal(w.store, x->subject, hex_of(x->creator))) {
         return false;
       }
       item.kind = "W";

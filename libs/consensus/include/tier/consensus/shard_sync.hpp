@@ -54,6 +54,10 @@ struct SyncResponse {
   // committed seq in a view change. With no entries: the proof of the asker's
   // own head (SyncRequest::want_proof).
   std::optional<CommitProof> head_proof;
+  // With no entries, instead of a proof: the asker's head seq, which the
+  // server wrote before commit proofs were kept (within its legacy head), so
+  // there is no proof of it to be had. The asker may count it as legacy too.
+  std::optional<std::uint64_t> head_legacy;
 };
 
 // [format:1][type:1=kRequest][committee_number:8][committee_hash:32]
@@ -68,7 +72,9 @@ struct SyncResponse {
 //   [count:2] then count x Entry, where Entry is
 //   [seq:8][request:bytes_u32][result_digest:32][certificate:bytes_u32]
 //   then, only with a proof, [has_proof:1=1][commit_proof:bytes_u32] (a
-//   response without it is the pre-proof format, accepted both ways)
+//   response without it is the pre-proof format, accepted both ways), or,
+//   only with no entries, [2][legacy_seq:8] (head_legacy; an older node
+//   refuses such a response, which carries nothing else)
 // Rejects count > kSyncMaxEntries, an over-long request/certificate, a
 // non-contiguous or non-ascending seq run, a malformed certificate, a proof
 // for another seq than the last entry's (with entries), a proof flag of 0,

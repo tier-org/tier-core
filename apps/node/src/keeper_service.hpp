@@ -151,6 +151,10 @@ class KeeperService {
   Clock::time_point last_genesis_{};
   std::size_t sync_turn_ = 0;
   std::map<core::PeerId, Clock::time_point> sync_pending_;
+  // Synced records refused as full, asked for again (kp::SyncRetries), and
+  // the peers whose pending sync is such a retry.
+  tier::keeper::SyncRetries sync_retries_;
+  std::set<core::PeerId> retrying_;
 };
 
 }  // namespace tier::node

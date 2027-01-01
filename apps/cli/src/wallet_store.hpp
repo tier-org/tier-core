@@ -180,8 +180,9 @@ class WalletStore {
   [[nodiscard]] std::vector<MultisigItem> ms_items(const std::string& mda,
                                                    const std::string& kind,
                                                    const std::string& subject = "") const;
-  // The multisigs (64 hex) with at least one item of `kind`.
-  [[nodiscard]] std::vector<std::string> ms_item_mdas(const std::string& kind) const;
+  // The items of `kind` with `subject`, whatever their multisig.
+  [[nodiscard]] std::vector<MultisigItem> ms_items_by_subject(const std::string& kind,
+                                                              const std::string& subject) const;
 
  private:
   explicit WalletStore(sqlite3* db) : db_(db) {}

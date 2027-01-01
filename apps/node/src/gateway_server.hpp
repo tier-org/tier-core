@@ -95,6 +95,8 @@ class GatewayServer {
   // the first poll(): the first poll drops what is older than ttl_seconds.
   void set_mailbox_limits(const MailboxLimits& limits) { mailbox_.set_limits(limits); }
   [[nodiscard]] const MailboxLimits& mailbox_limits() const { return mailbox_.limits(); }
+  // Test-only: a shorter net::GatewayListener::kAuthTimeout.
+  void set_auth_timeout(std::chrono::milliseconds t) noexcept { listener_.set_auth_timeout(t); }
 
   // Egress entry: a sealed blob arrived from the network for a client of this
   // node. Queue it and deliver now if that client is attached and subscribed.

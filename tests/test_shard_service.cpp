@@ -350,6 +350,47 @@ void test_free_ops_bounded() {
   const auto c = ms::read_config(net.svcs[0]->state(), m.mda);
   check(c && c->executor == std::optional<std::uint16_t>(0),
         "free ops: a signed request is not counted");
+  // The bound is per origin: once this origin's share is spent, another
+  // node's client still registers.
+  Net fresh(4, m);
+  for (int i = 0; i < 30; ++i) {
+    fresh.submit_all(regs[static_cast<std::size_t>(i)]);
+  }
+  const Digest256 salt = filled(0x7E);
+  const auto late = ms::encode_register(salt, m.cfg);
+  fresh.submit_all(late);
+  check(!ms::read_config(fresh.svcs[0]->state(), ms::address_of(salt, m.cfg)).has_value(),
+        "free ops: this origin's share is spent");
+  const PeerId other_origin = peer_of(NodeIdentity::generate().public_key());
+  std::vector<Byte> frame;
+  frame.push_back(static_cast<Byte>(tier::core::ControlType::shard_message));
+  frame.push_back(static_cast<Byte>(ShardService::Kind::kSubmit));
+  frame.insert(frame.end(), late.begin(), late.end());
+  for (std::size_t i = 0; i < fresh.n; ++i) {
+    fresh.svcs[i]->handle(fresh.now, other_origin, ByteSpan(frame.data(), frame.size()));
+  }
+  fresh.pump();
+  check(ms::read_config(fresh.svcs[0]->state(), ms::address_of(salt, m.cfg)).has_value(),
+        "free ops: another origin has a share of its own");
+}
+
+// Signed requests (here a member's claim and release, over and over) are held
+// to kSignedOpsPerMinute per origin: one node's clients cannot grow the log
+// without bound.
+void test_signed_ops_bounded() {
+  const Members m;
+  Net net(4, m);
+  const std::uint64_t rounds = 80;  // 160 requests, all valid in turn
+  for (std::uint64_t k = 0; k < rounds; ++k) {
+    // Each one moves the lease on by one.
+    net.submit_all(m.claim(0, 2 * k));
+    net.submit_all(ms::encode_release(m.mda, 0, (2 * k) + 1,
+                                      sign(m.ids[0], ms::release_digest(m.mda, 0, (2 * k) + 1))));
+  }
+  const std::uint64_t first = net.svcs[0]->last_committed_seq();
+  std::printf("signed ops: %llu of %llu committed in the first minute\n",
+              static_cast<unsigned long long>(first), static_cast<unsigned long long>(rounds * 2));
+  check(first <= 120 && first >= 100, "signed ops: about 120 a minute from one origin");
 }
 
 int main() {
@@ -358,6 +399,7 @@ int main() {
   test_catchup_via_tick();
   test_query();
   test_free_ops_bounded();
+  test_signed_ops_bounded();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d shard service test(s) failed\n", g_failures);
     return 1;

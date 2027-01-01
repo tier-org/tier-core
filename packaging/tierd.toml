@@ -77,6 +77,10 @@ preset = "client"
 #max_messages = 10000    # messages queued per recipient
 #ttl_days = 30           # a queued message older than this is dropped
 #max_clients = 10000     # client records kept, and as many delegations
+#max_total_bytes = 4294967296  # bytes queued for all recipients (4 GiB); half
+                               # of it is split into a share every recipient
+                               # always has, so a few full mailboxes cannot
+                               # shut the mailbox for the rest
 
 # Witness status endpoint (foundation nodes only). The witness probes every
 # backbone node and serves the result as JSON at http://<listen>:<port>/status.

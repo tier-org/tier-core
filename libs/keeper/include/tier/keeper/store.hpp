@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -33,8 +34,11 @@ class Store {
   static constexpr std::uint64_t kMaxSignerBytes = std::uint64_t{32} << 20;
   // All charged records together, whatever their recipients: recipient ids
   // cost nothing to make (a message record is not authenticated), so the
-  // per-recipient quota alone does not bound the disk. Past it a charged put
-  // is refused as full until records expire or go.
+  // per-recipient quota alone does not bound the disk. Past it, a recipient
+  // holding less than an equal share (this over the recipients with charged
+  // records) makes room by pushing out the oldest charged records of the
+  // recipient holding the most; one at or past its share is refused. Records
+  // stuffed in on purpose then cannot shut the store for everyone else.
   static constexpr std::uint64_t kMaxChargedBytes = std::uint64_t{4} << 30;
   static constexpr std::uint64_t kTombstoneTtl = kMaxTtl + std::uint64_t{24} * 3600;
 
@@ -115,14 +119,45 @@ class Store {
   // A tombstone for `id` (a record, or a spent coin) with `proof`.
   void record_tomb(const Digest256& id, const Digest256& recipient, std::uint64_t now,
                    ByteSpan proof);
-  // Charged bytes held, summed at most once a minute and counted up on every
-  // charged put in between (what goes meanwhile is found at the next sum, so
-  // it only ever over-counts).
-  std::uint64_t charged_total(std::uint64_t now);
+  // A meta counter (0 if missing).
+  [[nodiscard]] std::uint64_t meta_value(const char* key) const;
+  // Charged bytes held (kept exact by triggers, kChargedSchema).
+  [[nodiscard]] std::uint64_t charged_total() const;
+  // Free `need` bytes of charged records for `recipient` (see
+  // kMaxChargedBytes); false if it holds its equal share already.
+  bool make_room(const Digest256& recipient, std::uint64_t need);
   sqlite3* db_ = nullptr;
   std::uint64_t max_charged_ = kMaxChargedBytes;
-  std::optional<std::uint64_t> charged_total_;
-  std::uint64_t charged_total_at_ = 0;
+};
+
+// Records another keeper offered in a sync that this one refused as full (its
+// recipient's quota, or the store's): the sync cursor moves on, so that one
+// full moment does not hold up everything after it, and each such record is
+// asked for again later, when room may have come (acks, expiry). Bounded: at
+// most kMaxPerPeer per peer, each tried kMaxTries times, kDelay apart and
+// longer each time; past that it is left to the other keeper replicas.
+class SyncRetries {
+ public:
+  static constexpr std::size_t kMaxPerPeer = 64;
+  static constexpr std::uint64_t kDelay = 60;  // seconds
+  static constexpr unsigned kMaxTries = 5;
+
+  // Refused as full at unix time `now`: (again) due later, or dropped.
+  void refused(const Ed25519PublicKey& peer, std::uint64_t seq, std::uint64_t now);
+  // Taken, or refused for another reason: not asked for again.
+  void done(const Ed25519PublicKey& peer, std::uint64_t seq);
+  // The sync cursor to ask `peer` from for the first record due, if any.
+  [[nodiscard]] std::optional<std::uint64_t> due(const Ed25519PublicKey& peer,
+                                                 std::uint64_t now) const;
+  // Whether `seq` from `peer` is waiting to be asked for again.
+  [[nodiscard]] bool pending(const Ed25519PublicKey& peer, std::uint64_t seq) const;
+
+ private:
+  struct Entry {
+    unsigned tries = 0;
+    std::uint64_t next = 0;  // due at this unix time
+  };
+  std::map<Ed25519PublicKey, std::map<std::uint64_t, Entry>> by_peer_;
 };
 
 }  // namespace tier::keeper

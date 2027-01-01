@@ -582,10 +582,40 @@ void run_multisig(const fs::path& dir) {
                 w4->store.put_ms_item(tier::cli::MultisigItem{tier::client::to_hex(other_mda), "R", "", "",
                                                               *answer, 1}),
             "a registry answer about another multisig kept");
-      check(tier::client::store_coordination(*w4, chunk_by(outsider, other_pays, subject)),
-            "a chunk by a signer known only from a registry answer is kept");
-      check(!tier::client::store_coordination(*w4, chunk_by(stranger, other_pays, subject)),
+      // Its proposal and chunk go in; a signer of it is no signer of another
+      // multisig's proposal, and a stranger signs for neither.
+      ms::Proposal op = p;
+      op.mda = other_mda;
+      op.creator = outsider.public_key();
+      op.sig = sign_ms(c.version.network_id, outsider, ms::proposal_digest(op));
+      const auto op_subject = ms::proposal_subject(op);
+      check(tier::client::store_coordination(*w4, ms::encode_proposal(op)) &&
+                tier::client::store_coordination(*w4, chunk_by(outsider, other_pays, op_subject)),
+            "a proposal and chunk by a signer known only from a registry answer are kept");
+      check(!tier::client::store_coordination(*w4, chunk_by(outsider, other_pays, subject)),
+            "a signer of one multisig sends no chunk for another's proposal");
+      check(!tier::client::store_coordination(*w4, chunk_by(stranger, other_pays, op_subject)),
             "a stranger's chunk is still not kept");
+      tier::crypto::Digest256 unknown_subject = op_subject;
+      unknown_subject[0] ^= 1;
+      check(!tier::client::store_coordination(*w4, chunk_by(outsider, other_pays, unknown_subject)) &&
+                !tier::client::store_coordination(
+                    *w4, ms::encode_vote(ms::Vote{unknown_subject, 0, true,
+                                                  sign_ms(c.version.network_id, outsider, unknown_subject)})),
+            "nothing is kept for a proposal not kept here (it comes again with the next sync)");
+      // Fetched together in any order (a sync): the chunk before its proposal
+      // is kept too, as proposals go in first.
+      ms::Proposal op2 = op;
+      op2.epoch = op.epoch + 1;
+      op2.sig = sign_ms(c.version.network_id, outsider, ms::proposal_digest(op2));
+      const auto op2_chunk = chunk_by(outsider, other_pays, ms::proposal_subject(op2));
+      check(tier::client::store_coordination_all(*w4, {op2_chunk, ms::encode_proposal(op2)}) == 2,
+            "a sync keeps a chunk that came before its proposal");
+      ms::Proposal random_msig = op;
+      random_msig.mda[1] ^= 1;
+      random_msig.sig = sign_ms(c.version.network_id, outsider, ms::proposal_digest(random_msig));
+      check(!tier::client::store_coordination(*w4, ms::encode_proposal(random_msig)),
+            "a proposal for a multisig unknown here is not kept");
     }
     std::size_t to_multisig = 0;
     for (const auto& o : anchor->transfer.body.outputs) {
@@ -1099,6 +1129,12 @@ void run_assets(const fs::path& dir) {
   check(decoded && decoded->payload == op && decoded->inner == p.inner &&
             ms::proposal_subject(*decoded) == ms::approve_digest(p.mda, 1, p.inner),
         "asset proposal: round trip, subject over inner");
+  check(!tier::client::store_coordination(*aw, good),
+        "asset proposal: not kept for a multisig whose signers are unknown here");
+  check(aw->store.add_multisig(tier::cli::WalletMultisig{"assets-msig", std::string(64, '0'), 1,
+                                                         {tier::client::to_hex(alice.public_key())},
+                                                         tier::client::to_hex(p.mda)}),
+        "asset proposal: the multisig added");
   check(tier::client::store_coordination(*aw, good), "asset proposal: kept");
   ms::Proposal forged = p;
   forged.inner = assets::op_digest(tier::crypto::ByteSpan(sp.data(), sp.size()));

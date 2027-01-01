@@ -1,6 +1,9 @@
 #include <cstdint>
 #include <cstdio>
+#include <chrono>
 #include <span>
+#include <thread>
+#include <memory>
 #include <vector>
 
 #include "tier/crypto/identity.hpp"
@@ -151,6 +154,86 @@ int main() {
     }
     check(cli2.completed_handshakes() == 0 && srv_handshakes == 1,
           "per source: a second connection from the same address past its share is refused");
+  }
+  // Handshakes that never complete (as spoofed Initials in a host's name) do
+  // not use up its share: the host still connects, and is asked for a Retry -
+  // not refused - once its proven connections reach the share.
+  {
+    const auto sid = tier::crypto::NodeIdentity::generate();
+    tier::net::Endpoint srv(sid, "127.0.0.1", 0);
+    srv.set_admission_limits(1000, 1);
+    int srv_handshakes = 0;
+    srv.on_handshake([&](tier::net::ConnId, bool, const tier::net::PeerId&) { ++srv_handshakes; });
+    std::vector<std::unique_ptr<tier::net::Endpoint>> silent;
+    for (int k = 0; k < 3; ++k) {
+      silent.push_back(std::make_unique<tier::net::Endpoint>(tier::crypto::NodeIdentity::generate(),
+                                                             "127.0.0.1", 0));
+      silent.back()->connect("127.0.0.1", srv.local_port());
+      silent.back()->poll(0);  // its Initial goes out; it never answers again
+    }
+    for (int i = 0; i < 20; ++i) {
+      srv.poll(5);
+    }
+    tier::net::Endpoint cli(tier::crypto::NodeIdentity::generate(), "127.0.0.1", 0);
+    cli.connect("127.0.0.1", srv.local_port());
+    for (int i = 0; i < 4000 && (cli.completed_handshakes() == 0 || srv_handshakes == 0); ++i) {
+      cli.poll(5);
+      srv.poll(5);
+    }
+    check(cli.completed_handshakes() == 1 && srv_handshakes == 1,
+          "per source: half-open handshakes from the address do not use up its share");
+    const auto retries_before = srv.retries_sent();
+    tier::net::Endpoint cli2(tier::crypto::NodeIdentity::generate(), "127.0.0.1", 0);
+    cli2.connect("127.0.0.1", srv.local_port());
+    for (int i = 0; i < 400; ++i) {
+      cli.poll(5);
+      cli2.poll(5);
+      srv.poll(5);
+    }
+    check(srv.retries_sent() > retries_before && cli2.completed_handshakes() == 0,
+          "per source: past its share a source is asked to prove itself, then refused");
+  }
+
+  // A peer that stops reading: once its queue is full and it has acknowledged
+  // nothing for the stall timeout, the connection is closed (its queued frames
+  // reported undelivered), not kept as a hole that swallows every message.
+  {
+    tier::net::Endpoint srv(tier::crypto::NodeIdentity::generate(), "127.0.0.1", 0);
+    tier::net::Endpoint cli(tier::crypto::NodeIdentity::generate(), "127.0.0.1", 0);
+    cli.set_stall_timeout(std::chrono::milliseconds(300));
+    tier::net::ConnId conn = 0;
+    cli.on_handshake([&](tier::net::ConnId id, bool, const tier::net::PeerId&) { conn = id; });
+    int srv_handshakes = 0;
+    srv.on_handshake([&](tier::net::ConnId, bool, const tier::net::PeerId&) { ++srv_handshakes; });
+    cli.connect("127.0.0.1", srv.local_port());
+    for (int i = 0; i < 4000 && (conn == 0 || srv_handshakes == 0); ++i) {
+      cli.poll(5);
+      srv.poll(5);
+    }
+    check(conn != 0, "stall: connected");
+    // From here the server never reads again.
+    std::vector<std::uint8_t> frame(60000, 0);
+    frame[0] = 7;  // app_sealed: kept once queued, held to the bulk budget
+    std::uint64_t tag = 1;
+    bool rejected = false;
+    for (int i = 0; i < 200 && !rejected; ++i) {
+      cli.send(conn, frame, tag++);
+      cli.poll(0);
+      for (const auto& o : cli.take_send_outcomes()) {
+        rejected = rejected || !o.delivered;
+      }
+    }
+    check(rejected, "stall: the queue fills and a frame is refused");
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    cli.send(conn, frame, tag++);
+    bool first_reported = false;
+    for (int i = 0; i < 100 && !first_reported; ++i) {
+      cli.poll(5);
+      for (const auto& o : cli.take_send_outcomes()) {
+        first_reported = first_reported || (o.tag == 1 && !o.delivered);
+      }
+    }
+    check(first_reported, "stall: a peer reading nothing is closed, its queued frames undelivered");
   }
 
   if (g_failures == 0) {

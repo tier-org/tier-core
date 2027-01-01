@@ -45,6 +45,31 @@ constexpr const char* kSchema =
     "CREATE TABLE IF NOT EXISTS proofs(hash BLOB PRIMARY KEY, blob BLOB NOT NULL);"
     "CREATE TABLE IF NOT EXISTS cursors(peer BLOB PRIMARY KEY, seq INTEGER NOT NULL);";
 
+// Charged bytes per recipient, and in all (meta charged_bytes) with the number
+// of recipients holding any (meta charged_recipients), kept by triggers on
+// every insert and delete of a charged record: the global bound and the fair
+// share (make_room) read them without scanning the records. Made after the
+// columns a store from before them gets (Store::open).
+constexpr const char* kChargedSchema =
+    "CREATE TABLE IF NOT EXISTS charged(recipient BLOB PRIMARY KEY, bytes INTEGER NOT NULL);"
+    "CREATE INDEX IF NOT EXISTS charged_by_bytes ON charged(bytes);"
+    "CREATE TRIGGER IF NOT EXISTS charged_add AFTER INSERT ON records WHEN NEW.charged = 1 "
+    "BEGIN"
+    "  INSERT OR IGNORE INTO charged(recipient, bytes) VALUES(NEW.recipient, 0);"
+    "  UPDATE charged SET bytes = bytes + LENGTH(NEW.data) WHERE recipient = NEW.recipient;"
+    "  UPDATE meta SET v = v + LENGTH(NEW.data) WHERE k = 'charged_bytes';"
+    "END;"
+    "CREATE TRIGGER IF NOT EXISTS charged_sub AFTER DELETE ON records WHEN OLD.charged = 1 "
+    "BEGIN"
+    "  UPDATE charged SET bytes = bytes - LENGTH(OLD.data) WHERE recipient = OLD.recipient;"
+    "  DELETE FROM charged WHERE recipient = OLD.recipient AND bytes <= 0;"
+    "  UPDATE meta SET v = v - LENGTH(OLD.data) WHERE k = 'charged_bytes';"
+    "END;"
+    "CREATE TRIGGER IF NOT EXISTS charged_in AFTER INSERT ON charged "
+    "BEGIN UPDATE meta SET v = v + 1 WHERE k = 'charged_recipients'; END;"
+    "CREATE TRIGGER IF NOT EXISTS charged_out AFTER DELETE ON charged "
+    "BEGIN UPDATE meta SET v = v - 1 WHERE k = 'charged_recipients'; END;";
+
 // A prepared statement, finalized on scope exit.
 class Stmt {
  public:
@@ -68,6 +93,7 @@ class Stmt {
     }
     sqlite3_bind_blob(st_, i, b.data(), static_cast<int>(b.size()), kTransient);
   }
+  void text(int i, const char* t) { sqlite3_bind_text(st_, i, t, -1, kTransient); }
   void i64(int i, std::uint64_t v) {
     sqlite3_bind_int64(st_, i, static_cast<sqlite3_int64>(v));
   }
@@ -136,7 +162,26 @@ std::optional<Store> Store::open(const std::string& path) {
   exec(db, "ALTER TABLE records ADD COLUMN charged INTEGER NOT NULL DEFAULT 1;");
   exec(db, "ALTER TABLE records ADD COLUMN quota BLOB NOT NULL DEFAULT x'';");
   if (sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS tombs_by_proof ON tombs(proof);", nullptr,
-                   nullptr, nullptr) != SQLITE_OK) {
+                   nullptr, nullptr) != SQLITE_OK ||
+      sqlite3_exec(db, kChargedSchema, nullptr, nullptr, nullptr) != SQLITE_OK) {
+    sqlite3_close(db);
+    return std::nullopt;
+  }
+  // A store made before the charged tallies: count what it holds, once.
+  exec(db, "BEGIN IMMEDIATE;");
+  exec(db, "INSERT OR IGNORE INTO meta(k, v) VALUES('charged_bytes', "
+           "(SELECT COALESCE(SUM(LENGTH(data)), 0) FROM records WHERE charged = 1));");
+  bool ok = true;
+  if (sqlite3_changes(db) == 1) {
+    ok = sqlite3_exec(db,
+                      "INSERT OR REPLACE INTO meta(k, v) VALUES('charged_recipients', 0);"
+                      "DELETE FROM charged;"
+                      "INSERT INTO charged(recipient, bytes) SELECT recipient, SUM(LENGTH(data)) "
+                      "FROM records WHERE charged = 1 GROUP BY recipient;",
+                      nullptr, nullptr, nullptr) == SQLITE_OK;
+  }
+  if (sqlite3_exec(db, ok ? "COMMIT;" : "ROLLBACK;", nullptr, nullptr, nullptr) != SQLITE_OK ||
+      !ok) {
     sqlite3_close(db);
     return std::nullopt;
   }
@@ -145,9 +190,7 @@ std::optional<Store> Store::open(const std::string& path) {
 
 Store::Store(Store&& o) noexcept
     : db_(o.db_),
-      max_charged_(o.max_charged_),
-      charged_total_(o.charged_total_),
-      charged_total_at_(o.charged_total_at_) {
+      max_charged_(o.max_charged_) {
   o.db_ = nullptr;
 }
 
@@ -157,21 +200,64 @@ Store& Store::operator=(Store&& o) noexcept {
     db_ = o.db_;
     o.db_ = nullptr;
     max_charged_ = o.max_charged_;
-    charged_total_ = o.charged_total_;
-    charged_total_at_ = o.charged_total_at_;
   }
   return *this;
 }
 
-std::uint64_t Store::charged_total(std::uint64_t now) {
-  if (!charged_total_ || now < charged_total_at_ || now - charged_total_at_ >= 60) {
-    Stmt st(db_, "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM records WHERE charged = 1;");
-    const std::uint64_t sum = st.row() ? st.col_u64(0) : 0;
-    charged_total_ = sum;
-    charged_total_at_ = now;
-    return sum;
+std::uint64_t Store::meta_value(const char* key) const {
+  Stmt st(db_, "SELECT v FROM meta WHERE k = ?1;");
+  st.text(1, key);
+  return st.row() ? st.col_u64(0) : 0;
+}
+
+std::uint64_t Store::charged_total() const { return meta_value("charged_bytes"); }
+
+bool Store::make_room(const Digest256& recipient, std::uint64_t need) {
+  std::uint64_t total = charged_total();
+  std::uint64_t recipients = meta_value("charged_recipients");
+  std::uint64_t mine = 0;
+  {
+    Stmt st(db_, "SELECT bytes FROM charged WHERE recipient = ?1;");
+    st.blob(1, span(recipient));
+    mine = st.row() ? st.col_u64(0) : 0;
   }
-  return charged_total_.value_or(0);
+  Digest256 top{};
+  std::uint64_t top_bytes = 0;
+  {
+    Stmt st(db_, "SELECT recipient, bytes FROM charged ORDER BY bytes DESC LIMIT 1;");
+    if (st.row()) {
+      top = st.col_digest(0);
+      top_bytes = st.col_u64(1);
+    }
+  }
+  if (mine == 0 || recipients == 0) {
+    ++recipients;  // this one would be a recipient too
+  }
+  const std::uint64_t share = max_charged_ / recipients;
+  if (mine + need > share || top == recipient || top_bytes <= share) {
+    return total + need <= max_charged_;
+  }
+  // The oldest of the largest holder's charged records, until this fits (each
+  // at most kMaxRecordData, so a few). Pushed out, not deleted: no tombstone,
+  // the recipient's keepers may still hold it.
+  while (total + need > max_charged_ && top_bytes > share) {
+    Stmt st(db_, "SELECT id, LENGTH(data) FROM records WHERE recipient = ?1 AND charged = 1 "
+                 "ORDER BY seq LIMIT 1;");
+    st.blob(1, span(top));
+    if (!st.row()) {
+      break;
+    }
+    const Digest256 id = st.col_digest(0);
+    const std::uint64_t bytes = st.col_u64(1);
+    Stmt del(db_, "DELETE FROM records WHERE id = ?1;");
+    del.blob(1, span(id));
+    if (!del.done()) {
+      break;
+    }
+    total -= std::min(total, bytes);
+    top_bytes -= std::min(top_bytes, bytes);
+  }
+  return total + need <= max_charged_;
 }
 
 Store::~Store() { sqlite3_close(db_); }
@@ -219,7 +305,8 @@ Store::PutResult Store::put(const Record& r, const std::vector<Digest256>& coins
   if (charged && usage(r.recipient, r.type, quota_key) + r.data.size() > limit) {
     return PutResult::full;
   }
-  if (charged && charged_total(now) + r.data.size() > max_charged_) {
+  if (charged && charged_total() + r.data.size() > max_charged_ &&
+      !make_room(r.recipient, r.data.size())) {
     return PutResult::full;  // the store as a whole (kMaxChargedBytes)
   }
   exec(db_, "BEGIN IMMEDIATE;");
@@ -250,9 +337,6 @@ Store::PutResult Store::put(const Record& r, const std::vector<Digest256>& coins
     }
   }
   exec(db_, ok ? "COMMIT;" : "ROLLBACK;");
-  if (ok && charged && charged_total_) {
-    *charged_total_ += r.data.size();
-  }
   return ok ? PutResult::stored : PutResult::error;
 }
 
@@ -561,6 +645,58 @@ std::uint64_t Store::usage(const Digest256& recipient, RecordType type,
 std::size_t Store::size() const {
   Stmt st(db_, "SELECT COUNT(*) FROM records;");
   return st.row() ? static_cast<std::size_t>(st.col_u64(0)) : 0;
+}
+
+void SyncRetries::refused(const Ed25519PublicKey& peer, std::uint64_t seq, std::uint64_t now) {
+  if (seq == 0) {
+    return;  // sequence numbers start at 1
+  }
+  auto& mine = by_peer_[peer];
+  const auto it = mine.find(seq);
+  if (it == mine.end()) {
+    if (mine.size() < kMaxPerPeer) {
+      mine[seq] = Entry{1, now + kDelay};
+    }
+    return;
+  }
+  if (++it->second.tries > kMaxTries) {
+    mine.erase(it);
+    if (mine.empty()) {
+      by_peer_.erase(peer);
+    }
+    return;
+  }
+  it->second.next = now + kDelay * it->second.tries;
+}
+
+void SyncRetries::done(const Ed25519PublicKey& peer, std::uint64_t seq) {
+  const auto it = by_peer_.find(peer);
+  if (it == by_peer_.end()) {
+    return;
+  }
+  it->second.erase(seq);
+  if (it->second.empty()) {
+    by_peer_.erase(it);
+  }
+}
+
+std::optional<std::uint64_t> SyncRetries::due(const Ed25519PublicKey& peer,
+                                              std::uint64_t now) const {
+  const auto it = by_peer_.find(peer);
+  if (it == by_peer_.end()) {
+    return std::nullopt;
+  }
+  for (const auto& [seq, e] : it->second) {
+    if (e.next <= now) {
+      return seq - 1;  // the changes after it start with `seq`
+    }
+  }
+  return std::nullopt;
+}
+
+bool SyncRetries::pending(const Ed25519PublicKey& peer, std::uint64_t seq) const {
+  const auto it = by_peer_.find(peer);
+  return it != by_peer_.end() && it->second.count(seq) != 0;
 }
 
 }  // namespace tier::keeper

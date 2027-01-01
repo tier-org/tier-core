@@ -405,6 +405,79 @@ void test_legacy_logs_change_view() {
   std::filesystem::remove_all(dir);
 }
 
+// A replica new after the upgrade (its log empty) catches up on entries an
+// older release wrote: no commit proof exists for them anywhere. It must still
+// take part in a view change (claim its head, check the others'), or with the
+// leader of view 0 down the other two cannot change view without it.
+void test_new_replica_after_upgrade() {
+  const auto dir = std::filesystem::temp_directory_path() / "tier_shard_legacy_new";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  std::vector<std::string> paths;
+  for (int i = 0; i < 4; ++i) {
+    paths.push_back((dir / ("log" + std::to_string(i) + ".db")).string());
+  }
+  Net net(4, paths);
+  const std::vector<std::uint64_t> deltas = {5, 7, 3};
+  for (std::uint64_t d : deltas) {
+    net.client_broadcast(be64_bytes(d));
+  }
+  net.close_all();
+  for (const auto& path : paths) {
+    sqlite3* db = nullptr;
+    check(sqlite3_open(path.c_str(), &db) == SQLITE_OK &&
+              sqlite3_exec(db, "DELETE FROM meta WHERE key IN ('commit_proof','proof_since')",
+                           nullptr, nullptr, nullptr) == SQLITE_OK,
+          "new replica: the proofs are removed as by an older release");
+    sqlite3_close(db);
+  }
+  // Replica 3 joins with an empty log.
+  for (const char* suffix : {"", "-wal", "-shm"}) {
+    std::filesystem::remove(paths[3] + suffix);
+  }
+  net.open_all();
+  // Catch-up as ShardService runs it: the entries, then (no proof came) the
+  // proof alone is asked for; the server has none, its entry being legacy.
+  const auto sync_once = [&] {
+    const std::vector<Byte> req = net.shards[3]->sync_request(100);
+    const std::vector<Byte> resp = net.shards[1]->serve_sync(ByteSpan(req.data(), req.size()));
+    if (!resp.empty()) {
+      (void)net.shards[3]->apply_sync(net.now, ByteSpan(resp.data(), resp.size()));
+    }
+  };
+  {
+    // The legacy mark only stands in for a proof with no entries: after
+    // entries it is refused.
+    const std::vector<Byte> req = net.shards[3]->sync_request(100);
+    std::vector<Byte> resp = net.shards[1]->serve_sync(ByteSpan(req.data(), req.size()));
+    const bool had = cns::decode_sync_response(ByteSpan(resp.data(), resp.size())).has_value();
+    resp.push_back(2);
+    resp.insert(resp.end(), 8, 0);
+    resp.back() = static_cast<Byte>(deltas.size());
+    check(had && !cns::decode_sync_response(ByteSpan(resp.data(), resp.size())).has_value(),
+          "new replica: a legacy mark after entries is refused");
+  }
+  sync_once();
+  check(net.shards[3]->last_committed_seq() == deltas.size() &&
+            net.shards[3]->replica().needs_commit_proof(),
+        "new replica: caught up, with no proof of its head");
+  sync_once();
+  check(!net.shards[3]->replica().needs_commit_proof() && net.logs[3].legacy_head() == deltas.size(),
+        "new replica: what it caught up on counts as legacy, so it can claim its head");
+  net.down = 0;  // the leader of view 0
+  net.client_broadcast(be64_bytes(2));
+  for (int round = 0; round < 20 && net.shards[1]->last_committed_seq() == deltas.size();
+       ++round) {
+    net.now += std::chrono::milliseconds(1500);
+    net.tick_all();
+  }
+  check(net.shards[1]->last_committed_seq() == deltas.size() + 1 &&
+            net.shards[3]->last_committed_seq() == deltas.size() + 1,
+        "new replica: the view changed with it and the request committed");
+  net.close_all();
+  std::filesystem::remove_all(dir);
+}
+
 // C2: what a replica said survives its restart. Leader 0 proposes X at
 // (view 0, seq 1) and replica 1 prepares it; both restart. A second proposal
 // for that slot in view 0 (a faulty leader's Y) gets no Prepare from replica 1,
@@ -570,11 +643,21 @@ void test_sync_format_compat() {
   flag0.push_back(0);
   check(!cns::decode_sync_response(ByteSpan(flag0.data(), flag0.size())).has_value(),
         "a written proof flag of 0 is refused");
+  cns::SyncResponse legacy = resp;
+  legacy.head_legacy = 9;
+  const std::vector<Byte> lb = cns::encode_sync_response(legacy);
+  const auto ld = cns::decode_sync_response(ByteSpan(lb.data(), lb.size()));
+  check(lb.size() == empty.size() + 1 + 8 && ld && ld->head_legacy == std::optional<std::uint64_t>(9) &&
+            !ld->head_proof,
+        "a legacy head answer round-trips");
+  check(!cns::decode_sync_response(ByteSpan(lb.data(), lb.size() - 1)).has_value(),
+        "a truncated legacy head answer is refused");
 }
 
 int main() {
   test_sync_format_compat();
   test_legacy_logs_change_view();
+  test_new_replica_after_upgrade();
   test_votes_survive_restart();
   test_sync_largest_entry_fits();
   test_catchup();

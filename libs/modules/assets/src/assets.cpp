@@ -1101,6 +1101,24 @@ const char* check_assets(const StateView& s, const tier::ledger::Transfer& trans
                          const std::vector<tier::ledger::SpentInput>& inputs) {
   try {
     const auto seizing = seize_asset(transfer);
+    // The assets module holds no coins: one paid to it (before this rule, or
+    // by any transfer now) would be spendable only through its ModuleAuth -
+    // that is, by anyone's seizure of their own asset, whatever coin it names.
+    // So it is never paid and never spent (such a coin is burned). Checked at
+    // the vote, not at commit: certificates already issued stay valid.
+    const auto held_by_module = [](const Output& o) {
+      return o.owner.kind == tier::codec::kOwnerKindModule && o.owner.id == assets_id();
+    };
+    for (const auto& in : inputs) {
+      if (held_by_module(in.coin)) {
+        return "a coin held by the assets module cannot be spent";
+      }
+    }
+    for (const auto& out : transfer.body.outputs) {
+      if (held_by_module(out)) {
+        return "the assets module cannot be paid";
+      }
+    }
     for (const auto& in : inputs) {
       const auto inst = read_asset(s, in.coin.asset_id);
       if (!inst) {

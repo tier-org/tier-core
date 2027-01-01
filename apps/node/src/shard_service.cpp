@@ -166,7 +166,7 @@ void ShardService::handle(Clock::time_point now, const PeerId& from,
     case Kind::kSubmit:
       // A client-submitted registry request (multisig or asset). The
       // module validates it inside apply(); an invalid one is a clean reject.
-      admit(now, payload);
+      admit(now, from, payload);
       return;
     case Kind::kQuery: {
       // Anyone may read the state: it is public (signer sets, executors).
@@ -201,29 +201,51 @@ std::optional<std::vector<Byte>> ShardService::answer_payload(
 }
 
 void ShardService::submit(Clock::time_point now, ByteSpan request) {
-  admit(now, request);
+  admit(now, PeerId{}, request);  // this node's own
 }
 
-void ShardService::admit(Clock::time_point now, ByteSpan request) {
+namespace {
+
+// Refill `b` (a minute's worth at most) and say whether it holds one token.
+template <typename Bucket, typename TimePoint>
+bool refill(Bucket& b, TimePoint now, double per_minute) {
+  if (b.at == TimePoint{}) {
+    b.tokens = per_minute;  // a new origin starts full
+  } else if (now > b.at) {
+    const double minutes = std::chrono::duration<double>(now - b.at).count() / 60.0;
+    b.tokens = std::min(per_minute, b.tokens + (minutes * per_minute));
+  }
+  b.at = now;
+  return b.tokens >= 1.0;
+}
+
+}  // namespace
+
+void ShardService::admit(Clock::time_point now, const PeerId& origin, ByteSpan request) {
+  // A bucket idle for a minute is full again, as good as none: dropped, so
+  // the maps hold only origins heard from lately.
+  if (now - buckets_pruned_ >= std::chrono::minutes(1)) {
+    for (auto* m : {&free_by_origin_, &signed_by_origin_}) {
+      std::erase_if(*m, [&](const auto& kv) { return now - kv.second.at >= std::chrono::minutes(1); });
+    }
+    buckets_pruned_ = now;
+  }
   const bool free_op =
       !request.empty() && (request[0] == tier::modules::multisig::kOpRegister ||
                            request[0] == tier::modules::assets::kOpCreate);
   if (!free_op) {
-    (void)shard_->submit(now, request);
+    Bucket& mine = signed_by_origin_[origin];
+    if (refill(mine, now, kSignedOpsPerMinute) && shard_->submit(now, request)) {
+      mine.tokens -= 1.0;
+    }
     return;
   }
-  if (free_refill_at_ != Clock::time_point{} && now > free_refill_at_) {
-    const double minutes = std::chrono::duration<double>(now - free_refill_at_).count() / 60.0;
-    free_tokens_ = std::min(kFreeOpsPerMinute, free_tokens_ + minutes * kFreeOpsPerMinute);
-  }
-  free_refill_at_ = now;
-  if (free_tokens_ < 1.0) {
-    return;  // past the bound: dropped, the client resubmits
-  }
-  // Counted only when queued: one that does not apply (a duplicate, a bad
-  // signature) costs nothing, so invalid requests cannot use up the bound.
-  if (shard_->submit(now, request)) {
-    free_tokens_ -= 1.0;
+  Bucket& mine = free_by_origin_[origin];
+  const bool origin_ok = refill(mine, now, kFreeOpsPerMinute);
+  const bool global_ok = refill(free_global_, now, kFreeOpsGlobalPerMinute);
+  if (origin_ok && global_ok && shard_->submit(now, request)) {
+    mine.tokens -= 1.0;
+    free_global_.tokens -= 1.0;
   }
 }
 

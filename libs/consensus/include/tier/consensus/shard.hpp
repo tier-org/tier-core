@@ -146,6 +146,8 @@ class Shard {
   std::deque<CommittedResult> committed_;
   CommitHook on_commit_;
   void record(CommittedResult cr);
+  // Hand the log's legacy head (and a lookup of its entries) to the replica.
+  void use_legacy_head();
   bool persist_ok_ = true;
   const char* halt_reason_ = "";
   std::unique_ptr<PbftReplica> replica_;  // constructed last; its hooks capture this

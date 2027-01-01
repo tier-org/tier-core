@@ -93,10 +93,15 @@ class ShardLog final : public tier::state::StateView {
   // an older release; 0 if none). Those entries are committed (the log holds
   // nothing else) but have no proof: PbftReplica::set_legacy.
   [[nodiscard]] std::uint64_t legacy_head() const;
+  // Count the entries up to `seq` as legacy (raise legacy_head to it; never
+  // lowers it): a replica that took them by catch-up with no commit proof
+  // anywhere for them (see Shard::apply_sync).
+  [[nodiscard]] bool raise_legacy_head(std::uint64_t seq);
   // The replica's record of what it said (encoded PersistedVotes), kept
-  // before it says it; empty when none.
+  // before it says it; nullopt when none was ever kept, an empty vector when
+  // what is kept does not read back (a damaged record).
   [[nodiscard]] bool set_votes(ByteSpan votes);
-  [[nodiscard]] std::vector<Byte> votes() const;
+  [[nodiscard]] std::optional<std::vector<Byte>> votes() const;
   // Keep `commit_proof` beside the head entry (one learned after its commit).
   [[nodiscard]] bool set_commit_proof(ByteSpan commit_proof);
   // The encoded commit proof of the head entry, as commit() last kept it

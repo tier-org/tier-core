@@ -381,6 +381,31 @@ int main() {
           "ack sender: the target's ack is relayed to the requester");
   }
 
+  {
+    // A flood of ping_req from one peer: it gets a bounded number of pings
+    // sent for it at once, and another requester is still served.
+    Harness h;
+    const PeerId req = mk(0x06);
+    for (int i = 0; i < 500; ++i) {
+      h.fd.handle(h.at(0), req,
+                  tier::core::encode_ping_req(static_cast<std::uint64_t>(i + 1),
+                                              mk(static_cast<std::uint8_t>(0x20 + (i % 200)))));
+    }
+    std::size_t pings = 0;
+    for (const auto& msg : h.outbox) {
+      pings += tier::core::peek_control_type(msg.second) == ControlType::ping ? 1U : 0U;
+    }
+    check(pings == FailureDetector::kMaxRelaysPerRequester,
+          "ping_req flood: pings sent for one requester are bounded");
+    h.outbox.clear();
+    h.fd.handle(h.at(0), mk(0x07), tier::core::encode_ping_req(9, mk(0x08)));
+    check(h.outbox.size() == 1 && is_to(h.outbox[0], mk(0x08), ControlType::ping),
+          "ping_req flood: another requester is still served");
+    h.outbox.clear();
+    h.fd.handle(h.at(0), mk(0x07), tier::core::encode_ping_req(10, h.self));
+    check(h.outbox.empty(), "ping_req: never asked to ping ourselves");
+  }
+
   if (g_failures == 0) {
     std::puts("ok");
     return 0;

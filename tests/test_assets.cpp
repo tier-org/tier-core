@@ -594,6 +594,35 @@ void test_freeze_pause_seize() {
   }
   // A seizure without the registry's authorization.
   check(!w.validate(genesis_spend(w.alice, 0, to_bob, true)).ok, "seize: no auth refused");
+  // A coin held by the assets module itself (paid to it before the rule): the
+  // holder of any seizable asset must not take it with a seizure of their own
+  // asset, whatever the coin's asset. And nothing is paid to the module now.
+  {
+    const Owner module_owner{tier::codec::kOwnerKindModule, assets::assets_id()};
+    w.genesis.set(5, out(module_owner, a2, 100));
+    tier::ledger::Transfer t;
+    InputRef in;
+    in.source = InputSource::genesis;
+    in.genesis_index = 5;
+    in.coin_id = tier::codec::compute_coin_id(net(), 5);
+    t.body.network_id = net();
+    t.body.committee_hash = filled(0xC0);
+    t.body.inputs = {in};
+    t.body.outputs = {out(owner_of(w.freezer), a2, 100)};
+    t.witnesses = {tier::codec::Signature{}};
+    const Digest256 tx = tier::codec::transfer_tx_hash(t.body);
+    assets::AuthProof proof;
+    proof.sig = sign(w.freezer, assets::seize_digest(a1, tx));
+    t.module_auths = {
+        tier::ledger::ModuleAuth{assets::assets_id(), assets::encode_seize_auth(a1, key_of(w.freezer), proof)}};
+    const auto r = w.validate(t);
+    check(!r.ok && std::string(r.reason) == "a coin held by the assets module cannot be spent",
+          "module coin: a seizure of another asset cannot take it");
+    w.genesis.set(6, out(owner_of(w.bob), a2, 3));
+    const auto paid = w.validate(genesis_spend(w.bob, 6, {out(module_owner, a2, 3)}));
+    check(!paid.ok && std::string(paid.reason) == "the assets module cannot be paid",
+          "module coin: a transfer cannot pay the assets module");
+  }
 
   // Thaw.
   check(w.submit(by_key(assets::freeze_signed(assets::kOpThaw, a1, w.nonce(a1), owner_of(w.alice)),

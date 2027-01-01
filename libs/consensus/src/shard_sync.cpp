@@ -17,6 +17,10 @@ using tier::codec::ByteSpan;
 using tier::codec::Decoder;
 using tier::codec::Encoder;
 
+// The trailing flag of a response: 1 a commit proof follows, this the seq of
+// the asker's head that the server holds as legacy (SyncResponse::head_legacy).
+constexpr std::uint8_t kHeadLegacyFlag = 2;
+
 }  // namespace
 
 std::vector<Byte> encode_sync_request(const SyncRequest& r) {
@@ -82,6 +86,9 @@ std::vector<Byte> encode_sync_response(const SyncResponse& r) {
     e.boolean(true);
     const std::vector<Byte> proof = encode_commit_proof(*r.head_proof);
     e.bytes_u32(ByteSpan(proof.data(), proof.size()));
+  } else if (r.head_legacy && r.entries.empty()) {
+    e.u8(kHeadLegacyFlag);
+    e.u64(*r.head_legacy);
   }
   return e.take();
 }
@@ -123,7 +130,16 @@ std::optional<SyncResponse> decode_sync_response(ByteSpan input) {
       r.entries.push_back(std::move(entry));
     }
     if (d.remaining() > 0) {
-      if (!d.boolean()) {
+      const std::uint8_t flag = d.u8();
+      if (flag == kHeadLegacyFlag) {
+        if (!r.entries.empty()) {
+          return std::nullopt;  // only in place of the proof of the asker's head
+        }
+        r.head_legacy = d.u64();
+        d.expect_end();
+        return r;
+      }
+      if (flag != 1) {
         return std::nullopt;  // the flag is written only with a proof
       }
       const std::vector<Byte> raw = d.bytes_u32(kMaxCommitProofBytes);
