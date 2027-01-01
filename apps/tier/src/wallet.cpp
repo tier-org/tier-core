@@ -1299,6 +1299,24 @@ bool vote_signed_by_signer(const tier::crypto::Digest256& network_id,
 
 }  // namespace
 
+namespace {
+
+// Parcels kept aside for proposals not here yet (ms_items kind "H"), at most
+// this many: the oldest go first. They are acknowledged like any other, so
+// they cannot fill the mailbox or the keepers; one pushed out here still
+// comes again with the next sync from the multisig's keepers.
+constexpr std::size_t kMaxHeldParcels = 256;
+
+// Whether `key_hex` signs for one of the multisigs this wallet has.
+bool signer_of_a_multisig(const tier::cli::WalletStore& store, const std::string& key_hex) {
+  const auto all = store.multisigs();
+  return std::any_of(all.begin(), all.end(), [&](const tier::cli::WalletMultisig& m) {
+    return known_signers(store, m.mda).count(key_hex) != 0;
+  });
+}
+
+}  // namespace
+
 std::size_t store_coordination_all(Wallet& w,
                                    const std::vector<std::vector<std::uint8_t>>& parcels) {
   std::size_t kept = 0;
@@ -1317,18 +1335,6 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
   if (parcel.empty()) {
     return false;
   }
-  // Verified, refused only for what this wallet does not know yet.
-  const auto hold = [&](const std::string& mda) {
-    if (held != nullptr) {
-      held->later = true;
-      held->mda = mda;
-    }
-    return false;
-  };
-  const auto hold_for = [&](const tier::crypto::Digest256& subject) {
-    const auto mdas = proposal_mdas(w.store, subject);
-    return hold(mdas.empty() ? std::string() : *mdas.begin());
-  };
   // Parcels are kept only when signed by one of the multisig's signers as this
   // wallet knows them (anyone can send one; a stranger's would only grow the
   // store and every lookup of the proposal): a proposal only for a multisig
@@ -1344,6 +1350,40 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
     if (what != nullptr) {
       *what = s;
     }
+  };
+  // Verified, refused only for what this wallet does not know yet.
+  const auto hold = [&](const std::string& mda) {
+    if (held != nullptr) {
+      held->later = true;
+      held->mda = mda;
+    }
+    return false;
+  };
+  // For a proposal kept here, but not signed for it by a signer known here:
+  // held (the caller refreshes the signer set and tries again). For a
+  // proposal not here yet: kept aside (kMaxHeldParcels), taken in when the
+  // proposal comes. A chunk's or withdrawal's `creator` must sign for one of
+  // this wallet's multisigs; a vote names only a member index, so any is kept
+  // aside, within the bound.
+  const auto hold_for = [&](const tier::crypto::Digest256& subject,
+                            const std::string* creator) {
+    const auto mdas = proposal_mdas(w.store, subject);
+    if (!mdas.empty()) {
+      return hold(*mdas.begin());
+    }
+    if (creator != nullptr && !signer_of_a_multisig(w.store, *creator)) {
+      return false;
+    }
+    const tier::cli::MultisigItem aside{
+        "", "H", hex_of(subject),
+        hex_of(tier::crypto::sha256(tier::crypto::ByteSpan(parcel.data(), parcel.size()))),
+        parcel, now};
+    if (!w.store.put_ms_item_bounded(aside, kMaxHeldParcels)) {
+      return false;  // kept aside already
+    }
+    set_what("a parcel for proposal " + aside.subject.substr(0, 8) +
+             ", kept until the proposal comes");
+    return true;
   };
   switch (parcel[0]) {
     case ms::kTagProposal: {
@@ -1373,7 +1413,8 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
         return false;
       }
       if (!signs_for_proposal(w.store, c->subject, hex_of(c->creator))) {
-        return hold_for(c->subject);
+        const std::string creator = hex_of(c->creator);
+        return hold_for(c->subject, &creator);
       }
       item.kind = "C";
       item.subject = hex_of(c->subject);
@@ -1391,7 +1432,7 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
         return false;
       }
       if (!vote_signed_by_signer(w.genesis.committee.network_id, w.store, *v)) {
-        return hold_for(v->subject);
+        return hold_for(v->subject, nullptr);
       }
       item.kind = "V";
       item.subject = hex_of(v->subject);
@@ -1408,7 +1449,8 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
         return false;
       }
       if (!signs_for_proposal(w.store, x->subject, hex_of(x->creator))) {
-        return hold_for(x->subject);
+        const std::string creator = hex_of(x->creator);
+        return hold_for(x->subject, &creator);
       }
       item.kind = "W";
       item.subject = hex_of(x->subject);
@@ -1435,7 +1477,17 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
     default:
       return false;
   }
-  return w.store.put_ms_item(item);
+  if (!w.store.put_ms_item(item)) {
+    return false;
+  }
+  if (item.kind == "P") {
+    // What came for it before it did.
+    for (const auto& aside : w.store.ms_items("", "H", item.subject)) {
+      w.store.drop_ms_item(aside);
+      (void)store_coordination(w, aside.data);
+    }
+  }
+  return true;
 }
 
 namespace {

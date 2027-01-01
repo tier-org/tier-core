@@ -265,14 +265,14 @@ std::optional<std::uint32_t> ingest_multisig_commit(Wallet& w, const tier::crypt
 // Store a coordination parcel (proposal, chunk, vote, withdrawal, or a
 // payout's anchor commit) for the multisig it belongs to; false if it is not
 // one, does not verify, or is known already.
-// A parcel that verifies but is not kept yet: its signer is not a signer of
-// the multisig as this wallet knows it (a rotation not seen here yet), or it
-// is for a proposal not kept here yet (the proposal still on its way). The
-// caller does not let it go (no ack), and for a known `mda` refreshes the
-// signer set from the registry and tries again.
+// A parcel that verifies but is not kept: its signer is not a signer of the
+// multisig `mda` as this wallet knows it (a rotation not seen here yet). The
+// caller may refresh that signer set from the registry and try again. (One
+// for a proposal not here yet is kept aside instead and taken in when the
+// proposal comes: store_coordination returns true for it.)
 struct HeldParcel {
   bool later = false;
-  std::string mda;  // 64 hex, when known
+  std::string mda;  // 64 hex
 };
 bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel,
                         std::string* what = nullptr, HeldParcel* held = nullptr);

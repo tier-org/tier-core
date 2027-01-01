@@ -1064,7 +1064,7 @@ int cmd_wallet_consolidate(const Keyring& ring, const std::vector<std::string>& 
 }
 
 // A multisig coordination parcel taken in (take_coordination).
-enum class Took : std::uint8_t { kept, held, no };
+enum class Took : std::uint8_t { kept, no };
 Took take_coordination(Session* session, tier::client::Wallet& wallet,
                        const std::vector<std::uint8_t>& parcel, std::string& what,
                        std::set<std::string>& refreshed);
@@ -1109,12 +1109,8 @@ int cmd_wallet_receive(const Keyring& ring,
   // while we were offline). false: not a wallet frame (left for others).
   // Multisigs whose signer set was refreshed in this run (take_coordination).
   std::set<std::string> refreshed;
-  // A parcel held back (its proposal not here yet) is not acknowledged: it
-  // comes again, from the mailbox or the keepers, once the proposal is in.
-  bool held = false;
-  const auto take = [&sess, &wallet, &refreshed, &held](const Session::Incoming& in) {
+  const auto take = [&sess, &wallet, &refreshed](const Session::Incoming& in) {
     const char* const kept = in.kept_id ? " (kept by keepers)" : "";
-    held = false;
     if (in.frame.type == tier::app::AppType::payment) {
       const auto coins = tier::client::ingest_parcel(wallet, in.frame.payload);
       for (const auto& c : coins) {
@@ -1125,14 +1121,10 @@ int cmd_wallet_receive(const Keyring& ring,
       std::string what;
       const Took took = take_coordination(&sess, wallet, in.frame.payload, what, refreshed);
       const bool coordination = took == Took::kept;
-      held = took == Took::held && coins.empty();
       if (coordination) {
         std::printf("multisig: %s from %s%s\n", what.c_str(), addr(in.sender).c_str(), kept);
       }
-      if (held) {
-        std::printf("held a parcel from %s for later (its proposal is not here yet)\n",
-                    addr(in.sender).c_str());
-      } else if (coins.empty() && !coordination) {
+      if (coins.empty() && !coordination) {
         std::printf("ignored a parcel from %s (invalid, known, or not for us)\n",
                     addr(in.sender).c_str());
       } else {
@@ -1166,7 +1158,7 @@ int cmd_wallet_receive(const Keyring& ring,
       }
       std::vector<tier::crypto::Digest256> done;
       for (const auto& in : sess.open_kept(*records, &done)) {
-        if (take(in) && !held && in.kept_id) {
+        if (take(in) && in.kept_id) {
           done.push_back(*in.kept_id);
         }
       }
@@ -1191,9 +1183,7 @@ int cmd_wallet_receive(const Keyring& ring,
                   addr(in->sender).c_str());
       std::fflush(stdout);
     }
-    if (!held) {
-      (void)sess.ack(in->mail_id);
-    }
+    (void)sess.ack(in->mail_id);
   }
   return 0;
 }
@@ -1370,9 +1360,8 @@ std::optional<std::optional<ms::ConfigView>> registry_lookup(Session* session,
 // Store a coordination parcel. One from a signer this wallet does not know
 // for a multisig it knows gets that multisig's signer set refreshed from the
 // registry (once per `refreshed`: a rotation not seen yet) and a second try;
-// still refused then, it is not from a signer and is let go. One for a
-// proposal not here yet is held: the caller leaves it unacknowledged, and it
-// comes again (mailbox, keepers) until the proposal is in or it expires.
+// still refused then, it is not from a signer and is let go. (One for a
+// proposal not here yet is kept aside by store_coordination.)
 Took take_coordination(Session* session, tier::client::Wallet& wallet,
                        const std::vector<std::uint8_t>& parcel, std::string& what,
                        std::set<std::string>& refreshed) {
@@ -1380,11 +1369,8 @@ Took take_coordination(Session* session, tier::client::Wallet& wallet,
   if (tier::client::store_coordination(wallet, parcel, &what, &held)) {
     return Took::kept;
   }
-  if (!held.later) {
+  if (!held.later || held.mda.empty()) {
     return Took::no;
-  }
-  if (held.mda.empty()) {
-    return Took::held;
   }
   // Only for a multisig this wallet has (added, or a registry answer kept):
   // a parcel does not bring in a multisig it is no part of.
@@ -1395,11 +1381,7 @@ Took take_coordination(Session* session, tier::client::Wallet& wallet,
     return Took::no;
   }
   (void)registry_lookup(session, *mda);
-  tier::client::HeldParcel again;
-  if (tier::client::store_coordination(wallet, parcel, &what, &again)) {
-    return Took::kept;
-  }
-  return again.later && again.mda.empty() ? Took::held : Took::no;
+  return tier::client::store_coordination(wallet, parcel, &what) ? Took::kept : Took::no;
 }
 
 // The last registry answer about `mda` this wallet saw (registry_lookup keeps
@@ -3371,8 +3353,7 @@ int cmd_multisig_executor(const Keyring& ring, const std::vector<std::string>& a
 std::size_t take_parcels(Acting& a) {
   std::size_t n = 0;
   std::set<std::string> refreshed;
-  // true: taken (or not for us), so let it go; false: held back or not a
-  // parcel, left where it is (it comes again once its proposal is in).
+  // true: a parcel, taken or not, so let it go; false: not a parcel.
   const auto take = [&](const Session::Incoming& in) {
     if (in.frame.type != tier::app::AppType::payment) {
       return false;
@@ -3388,7 +3369,7 @@ std::size_t take_parcels(Acting& a) {
       ++n;
       (void)a.session->send_receipt(in);
     }
-    return took != Took::held || coins;
+    return true;
   };
   std::string err;
   std::vector<tier::crypto::Digest256> done;

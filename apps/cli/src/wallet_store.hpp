@@ -180,6 +180,11 @@ class WalletStore {
   [[nodiscard]] std::vector<MultisigItem> ms_items(const std::string& mda,
                                                    const std::string& kind,
                                                    const std::string& subject = "") const;
+  // Keep `item` and, past `max` items of its kind, drop the oldest of them
+  // (a bounded holding place). true if it was new.
+  bool put_ms_item_bounded(const MultisigItem& item, std::size_t max);
+  // Remove one item.
+  void drop_ms_item(const MultisigItem& item);
   // The items of `kind` with `subject`, whatever their multisig.
   [[nodiscard]] std::vector<MultisigItem> ms_items_by_subject(const std::string& kind,
                                                               const std::string& subject) const;

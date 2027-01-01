@@ -806,6 +806,39 @@ bool WalletStore::put_ms_item(const MultisigItem& item, bool replace) {
   return ok;
 }
 
+bool WalletStore::put_ms_item_bounded(const MultisigItem& item, std::size_t max) {
+  if (!put_ms_item(item)) {
+    return false;
+  }
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "DELETE FROM ms_items WHERE rowid IN (SELECT rowid FROM ms_items "
+                         "WHERE kind=?1 ORDER BY ts DESC, rowid DESC LIMIT -1 OFFSET ?2)",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return true;
+  }
+  bind_text(st, 1, item.kind);
+  sqlite3_bind_int64(st, 2, static_cast<sqlite3_int64>(max));
+  (void)sqlite3_step(st);
+  sqlite3_finalize(st);
+  return true;
+}
+
+void WalletStore::drop_ms_item(const MultisigItem& item) {
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_,
+                         "DELETE FROM ms_items WHERE mda=?1 AND kind=?2 AND subject=?3 AND key=?4",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return;
+  }
+  bind_text(st, 1, item.mda);
+  bind_text(st, 2, item.kind);
+  bind_text(st, 3, item.subject);
+  bind_text(st, 4, item.key);
+  (void)sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
 std::vector<MultisigItem> WalletStore::ms_items_by_subject(const std::string& kind,
                                                            const std::string& subject) const {
   std::vector<MultisigItem> out;

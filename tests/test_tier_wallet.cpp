@@ -598,24 +598,47 @@ void run_multisig(const fs::path& dir) {
             "a stranger's chunk is still not kept");
       tier::crypto::Digest256 unknown_subject = op_subject;
       unknown_subject[0] ^= 1;
-      check(!tier::client::store_coordination(*w4, chunk_by(outsider, other_pays, unknown_subject)) &&
-                !tier::client::store_coordination(
-                    *w4, ms::encode_vote(ms::Vote{unknown_subject, 0, true,
-                                                  sign_ms(c.version.network_id, outsider, unknown_subject)})),
-            "nothing is kept for a proposal not kept here (it comes again with the next sync)");
+      check(!tier::client::store_coordination(*w4, chunk_by(outsider, other_pays, unknown_subject)),
+            "a chunk for a proposal not here, by no signer of this wallet's multisigs, is not kept");
+      const auto vote_u = ms::encode_vote(
+          ms::Vote{unknown_subject, 0, true, sign_ms(c.version.network_id, outsider, unknown_subject)});
+      check(tier::client::store_coordination(*w4, vote_u) &&
+                !tier::client::store_coordination(*w4, vote_u) &&
+                w4->store.ms_items("", "H", tier::client::to_hex(unknown_subject)).size() == 1,
+            "a vote for a proposal not here is kept aside in the wallet (once), so it is let go");
       {
-        // Held, not dropped: the caller leaves it unacknowledged until the
-        // proposal is in.
-        tier::client::HeldParcel held;
-        check(!tier::client::store_coordination(
-                  *w4, chunk_by(outsider, other_pays, unknown_subject), nullptr, &held) &&
-                  held.later && held.mda.empty(),
-              "a chunk for a proposal not here yet is held for later");
         tier::client::HeldParcel junk;
         check(!tier::client::store_coordination(*w4, {ms::kTagChunk, 1, 2}, nullptr, &junk) &&
                   !junk.later,
-              "a malformed parcel is not held");
+              "a malformed parcel is not kept aside");
       }
+      // A chunk by a signer of this wallet's multisig, before its proposal: kept
+      // aside, and taken in when the proposal comes.
+      ms::Proposal p3 = p;
+      p3.epoch = p.epoch + 7;
+      p3.sig = sign_ms(c.version.network_id, m2, ms::proposal_digest(p3));
+      const auto p3_subject = ms::proposal_subject(p3);
+      const std::string p3_hex = tier::client::to_hex(p3_subject);
+      check(tier::client::store_coordination(*w4, chunk_by(m2, pays, p3_subject)) &&
+                w4->store.ms_items("", "H", p3_hex).size() == 1 &&
+                w4->store.ms_items_by_subject("C", p3_hex).empty(),
+            "a signer's chunk before its proposal is kept aside");
+      check(tier::client::store_coordination(*w4, ms::encode_proposal(p3)) &&
+                w4->store.ms_items("", "H", p3_hex).empty() &&
+                w4->store.ms_items_by_subject("C", p3_hex).size() == 1,
+            "when the proposal comes, what was kept aside for it is taken in");
+      // Votes for made-up proposals: the place kept aside stays bounded.
+      for (int i = 0; i < 300; ++i) {
+        tier::crypto::Digest256 junk_subject{};
+        junk_subject[0] = static_cast<std::uint8_t>(i & 0xFF);
+        junk_subject[1] = static_cast<std::uint8_t>(i >> 8);
+        junk_subject[2] = 0xEE;
+        (void)tier::client::store_coordination(
+            *w4, ms::encode_vote(ms::Vote{junk_subject, 0, true,
+                                          sign_ms(c.version.network_id, outsider, junk_subject)}));
+      }
+      check(w4->store.ms_items("", "H").size() == 256,
+            "votes for made-up proposals fill at most 256 places kept aside");
       // Fetched together in any order (a sync): the chunk before its proposal
       // is kept too, as proposals go in first.
       ms::Proposal op2 = op;
