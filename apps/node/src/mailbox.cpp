@@ -135,7 +135,8 @@ std::optional<MailboxStore> MailboxStore::open(const std::string& path) {
 }
 
 MailboxStore::MailboxStore(MailboxStore&& o) noexcept
-    : db_(o.db_), limits_(o.limits_) {
+    : db_(o.db_), limits_(o.limits_), total_bytes_(o.total_bytes_),
+      total_bytes_at_(o.total_bytes_at_) {
   o.db_ = nullptr;
 }
 
@@ -146,6 +147,8 @@ MailboxStore& MailboxStore::operator=(MailboxStore&& o) noexcept {
     }
     db_ = o.db_;
     limits_ = o.limits_;
+    total_bytes_ = o.total_bytes_;
+    total_bytes_at_ = o.total_bytes_at_;
     o.db_ = nullptr;
   }
   return *this;
@@ -155,6 +158,23 @@ MailboxStore::~MailboxStore() {
   if (db_ != nullptr) {
     sqlite3_close(db_);
   }
+}
+
+std::uint64_t MailboxStore::total_bytes() {
+  const std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
+  if (!total_bytes_ || now < total_bytes_at_ || now - total_bytes_at_ >= 60) {
+    sqlite3_stmt* st = nullptr;
+    std::uint64_t sum = 0;
+    if (sqlite3_prepare_v2(db_, "SELECT COALESCE(SUM(LENGTH(sealed)), 0) FROM mailbox", -1, &st,
+                           nullptr) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+      sum = static_cast<std::uint64_t>(sqlite3_column_int64(st, 0));
+    }
+    sqlite3_finalize(st);
+    total_bytes_ = sum;
+    total_bytes_at_ = now;
+  }
+  return *total_bytes_;
 }
 
 std::optional<MailId> MailboxStore::enqueue(std::span<const std::uint8_t> recipient,
@@ -179,6 +199,9 @@ std::optional<MailId> MailboxStore::enqueue(std::span<const std::uint8_t> recipi
       bytes > limits_.max_bytes - sealed.size()) {
     return std::nullopt;
   }
+  if (total_bytes() + sealed.size() > limits_.max_total_bytes) {
+    return std::nullopt;  // the node's mailbox as a whole is full
+  }
 
   MailId id{};
   tier::crypto::random_bytes(id);
@@ -197,6 +220,9 @@ std::optional<MailId> MailboxStore::enqueue(std::span<const std::uint8_t> recipi
   sqlite3_finalize(st);
   if (!ok) {
     return std::nullopt;
+  }
+  if (total_bytes_) {
+    *total_bytes_ += sealed.size();
   }
   return id;
 }

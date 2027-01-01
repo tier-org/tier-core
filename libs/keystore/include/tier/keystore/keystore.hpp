@@ -30,6 +30,9 @@ using tier::crypto::Ed25519Seed;
 // PBKDF2 work factor for a human passphrase. Matches the stronger end of
 // Ethereum's pbkdf2 keystore default; deliberately slow to resist brute force.
 inline constexpr std::uint32_t kDefaultIterations = 262144;
+// The most a keystore file may ask for (as the backup archive's bound): a
+// file with more is refused, not left to spin the CPU for hours.
+inline constexpr std::uint32_t kMaxIterations = 100000000;
 
 // Public, cleartext metadata of a keystore entry - what a client records in its
 // local index (DB) without ever unlocking the secret.

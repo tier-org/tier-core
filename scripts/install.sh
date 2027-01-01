@@ -15,7 +15,7 @@
 #
 # Options:
 #   --preset=<name>   Node config preset: client (default) or validator.
-#                     Copies /usr/share/doc/tierd/tierd.<name>.toml to
+#                     Copies /usr/share/tier/tierd.<name>.toml to
 #                     /etc/tier/tierd.toml when that file is missing or still
 #                     the package's unedited default; an edited config is never
 #                     overwritten (the script stops and says what to change).
@@ -169,11 +169,18 @@ fi
 # ---------------------------------------------------------------------------
 # The package creates /etc/tier/tierd.toml (preset "client") on a first install,
 # so the file exists after apt. It is replaced only when it is still unedited:
-# the same settings as the packaged template (comments aside), or, for a config
-# from a release that shipped it as a conffile, the md5 dpkg recorded. An operator's edits are never
-# overwritten.
+# byte for byte what the package or this script last wrote (recorded in
+# CONFIG_RECORD, so a later template with other settings does not make it look
+# edited), the same settings as the packaged template (comments aside), or, for
+# a config from a release that shipped it as a conffile, the md5 dpkg recorded.
+# An operator's edits are never overwritten.
 CONFIG_DST="/etc/tier/tierd.toml"
-CONFIG_SRC="/usr/share/doc/${PACKAGE}/tierd.${PRESET}.toml"
+CONFIG_RECORD="/etc/tier/.tierd.toml.installed"
+# Presets sit beside the template; releases before 0.9 put them in the doc dir.
+CONFIG_SRC="/usr/share/tier/tierd.${PRESET}.toml"
+if [ ! -f "$CONFIG_SRC" ] && [ -f "/usr/share/doc/${PACKAGE}/tierd.${PRESET}.toml" ]; then
+    CONFIG_SRC="/usr/share/doc/${PACKAGE}/tierd.${PRESET}.toml"
+fi
 CONFIG_TEMPLATE="/usr/share/tier/tierd.toml"
 CONFIG_CHANGED=0
 
@@ -193,6 +200,9 @@ config_settings() {
 config_unedited() {
     local shipped current
     current="$(md5sum "$CONFIG_DST" | awk '{ print $1 }')"
+    if [ -f "$CONFIG_RECORD" ] && [ "$(cat "$CONFIG_RECORD")" = "$current" ]; then
+        return 0
+    fi
     if [ -f "$CONFIG_TEMPLATE" ] &&
        [ "$(config_settings "$CONFIG_TEMPLATE")" = "$(config_settings "$CONFIG_DST")" ]; then
         return 0
@@ -213,6 +223,7 @@ if [ -f "$CONFIG_DST" ] && [ "$(config_preset "$CONFIG_DST")" = "$PRESET" ]; the
 elif [ ! -f "$CONFIG_DST" ] || config_unedited; then
     mkdir -p "$(dirname "$CONFIG_DST")"
     cp "$CONFIG_SRC" "$CONFIG_DST"
+    md5sum "$CONFIG_DST" | awk '{ print $1 }' > "$CONFIG_RECORD"
     CONFIG_CHANGED=1
     echo "    wrote $CONFIG_DST (from preset '${PRESET}')"
 else

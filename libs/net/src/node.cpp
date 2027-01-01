@@ -158,6 +158,11 @@ constexpr std::size_t kVerifiedCacheSize = 8192;
 // (Node::pushback_due). The first pushback always goes out; a sender that
 // missed it gets the record again from the periodic full sync.
 constexpr auto kPushbackInterval = std::chrono::seconds(1);
+// And at most this many pushbacks a second in all: each one goes to every
+// neighbor, so a peer replaying stale records for many ids (valid old
+// signatures cost it nothing) must not turn one message into a broadcast per
+// id. What is not pushed back now converges by the periodic full sync.
+constexpr std::size_t kMaxPushbacksPerSecond = 32;
 
 // Split a dialable "ip:port" (IPv6 bracketed as "[::1]:443") into host and
 // port. Returns std::nullopt on anything malformed - these strings arrive over
@@ -840,14 +845,19 @@ bool Node::verify_cached(const tier::core::PeerInfo& p) {
 
 bool Node::pushback_due(const tier::core::PeerId& id,
                         std::chrono::steady_clock::time_point now) {
-  const auto [it, inserted] = pushed_back_at_.try_emplace(id, now);
-  if (inserted) {
-    return true;
+  if (now - pushback_window_start_ >= std::chrono::seconds(1)) {
+    pushback_window_start_ = now;
+    pushbacks_in_window_ = 0;
   }
-  if (now - it->second < kPushbackInterval) {
+  if (pushbacks_in_window_ >= kMaxPushbacksPerSecond) {
     return false;
   }
-  it->second = now;
+  const auto it = pushed_back_at_.find(id);
+  if (it != pushed_back_at_.end() && now - it->second < kPushbackInterval) {
+    return false;
+  }
+  pushed_back_at_[id] = now;
+  ++pushbacks_in_window_;
   return true;
 }
 

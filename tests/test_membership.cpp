@@ -94,6 +94,40 @@ int main() {
     check(cc && cc->liveness == Liveness::suspect, "liveness updated");
   }
 
+  // N8: a signed update is taken whole. Its signature covers the addresses,
+  // so a new signed record without them must not pick up the old ones (the
+  // result would not verify, or would pair a new signature with addresses the
+  // owner no longer asserts).
+  {
+    tier::core::PeerInfo a;
+    a.id.fill(0xDD);
+    a.addresses = {"10.0.0.9:7777"};
+    a.version = "0.8.11";
+    a.signature = {1, 2, 3};
+    a.incarnation = 1;
+    check(m.apply(a), "signed record inserted");
+    tier::core::PeerInfo b;
+    b.id.fill(0xDD);
+    b.signature = {4, 5, 6};
+    b.incarnation = 2;
+    check(m.apply(b), "a newer signed record applies");
+    const auto dd = m.find(b.id);
+    check(dd && dd->addresses.empty() && dd->version.empty() && dd->signature == b.signature,
+          "a signed update is taken whole: no old addresses under the new signature");
+    // An unsigned report at the same incarnation moves only the liveness: the
+    // record stays as signed.
+    tier::core::PeerInfo sus;
+    sus.id.fill(0xDD);
+    sus.incarnation = 2;
+    sus.liveness = Liveness::suspect;
+    sus.addresses = {"6.6.6.6:1"};
+    check(m.apply(sus), "a same-incarnation liveness report applies");
+    const auto d2 = m.find(b.id);
+    check(d2 && d2->liveness == Liveness::suspect && d2->addresses.empty() &&
+              d2->signature == b.signature,
+          "an unsigned report changes only the liveness");
+  }
+
   // --- A3: bounded table and eviction policy ---
   {
     using tier::core::Role;

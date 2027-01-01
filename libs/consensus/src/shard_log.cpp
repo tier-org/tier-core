@@ -53,6 +53,33 @@ std::string to_hex(ByteSpan bytes) {
   return out;
 }
 
+// Lower-case hex as to_hex writes it; empty for anything else.
+std::vector<Byte> from_hex(const std::string& h) {
+  std::vector<Byte> out;
+  if (h.size() % 2 != 0) {
+    return out;
+  }
+  const auto nib = [](char c) -> int {
+    if (c >= '0' && c <= '9') {
+      return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+      return c - 'a' + 10;
+    }
+    return -1;
+  };
+  out.reserve(h.size() / 2);
+  for (std::size_t i = 0; i + 1 < h.size(); i += 2) {
+    const int hi = nib(h[i]);
+    const int lo = nib(h[i + 1]);
+    if (hi < 0 || lo < 0) {
+      return {};
+    }
+    out.push_back(static_cast<Byte>((hi << 4) | lo));
+  }
+  return out;
+}
+
 void bind_text(sqlite3_stmt* st, int idx, const std::string& s) {
   sqlite3_bind_text(st, idx, s.data(), static_cast<int>(s.size()), kTransient);
 }
@@ -172,6 +199,22 @@ std::optional<ShardLog> ShardLog::open(const std::string& path,
                               error)) {
     sqlite3_close(db);
     return std::nullopt;  // error already set by bind_or_check_identity
+  }
+  // The first seq committed by a release that keeps commit proofs: set once,
+  // when such a release first opens the log. Entries before it were written
+  // without proofs (see legacy_head).
+  if (!get_meta(db, "proof_since")) {
+    std::uint64_t last = 0;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT MAX(seq) FROM log", -1, &st, nullptr) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW && sqlite3_column_type(st, 0) != SQLITE_NULL) {
+      last = static_cast<std::uint64_t>(sqlite3_column_int64(st, 0));
+    }
+    sqlite3_finalize(st);
+    if (!set_meta(db, "proof_since", std::to_string(last + 1))) {
+      sqlite3_close(db);
+      return fail("cannot write the shard log's proof marker");
+    }
   }
   return ShardLog(db);
 }
@@ -380,35 +423,32 @@ bool ShardLog::commit(const Entry& entry, const tier::state::WriteSet& writes,
   });
 }
 
+std::uint64_t ShardLog::legacy_head() const {
+  const auto v = get_meta(db_, "proof_since");
+  if (!v || v->empty() || v->size() > 20 ||
+      v->find_first_not_of("0123456789") != std::string::npos) {
+    return 0;
+  }
+  const std::uint64_t since = std::stoull(*v);
+  return since > 0 ? since - 1 : 0;
+}
+
+bool ShardLog::set_votes(ByteSpan votes) {
+  return set_meta(db_, "votes", to_hex(votes));
+}
+
+std::vector<Byte> ShardLog::votes() const {
+  const auto h = get_meta(db_, "votes");
+  return h ? from_hex(*h) : std::vector<Byte>{};
+}
+
 bool ShardLog::set_commit_proof(ByteSpan commit_proof) {
   return set_meta(db_, "commit_proof", to_hex(commit_proof));
 }
 
 std::vector<Byte> ShardLog::commit_proof() const {
-  std::vector<Byte> out;
   const auto h = get_meta(db_, "commit_proof");
-  if (!h || h->size() % 2 != 0) {
-    return out;
-  }
-  const auto nib = [](char c) -> int {
-    if (c >= '0' && c <= '9') {
-      return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-      return c - 'a' + 10;
-    }
-    return -1;
-  };
-  out.reserve(h->size() / 2);
-  for (std::size_t i = 0; i + 1 < h->size(); i += 2) {
-    const int hi = nib((*h)[i]);
-    const int lo = nib((*h)[i + 1]);
-    if (hi < 0 || lo < 0) {
-      return {};
-    }
-    out.push_back(static_cast<Byte>((hi << 4) | lo));
-  }
-  return out;
+  return h ? from_hex(*h) : std::vector<Byte>{};
 }
 
 std::vector<ShardLog::Entry> ShardLog::entries_after(std::uint64_t after,

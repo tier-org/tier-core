@@ -149,6 +149,14 @@ class Endpoint {
   // degraded network. Off in production; never set on a live node.
   void set_link_loss(double prob, std::uint64_t seed);
 
+  // Test-only: the inbound admission bounds - above `retry_above` live
+  // connections a new handshake must pass a QUIC Retry (prove its address);
+  // at most `per_source` from one IPv4 address or IPv6 /64. Production values
+  // are fixed in endpoint.cpp; never change them on a live node.
+  void set_admission_limits(std::size_t retry_above, std::size_t per_source);
+  // Retry packets this endpoint has sent.
+  [[nodiscard]] std::uint64_t retries_sent() const;
+
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

@@ -380,6 +380,62 @@ int main() {
     }
     check(bb_sent >= 1, "pushback: a stale copy is answered with ours");
     check(bb_sent <= 3, "pushback: 50 stale copies do not trigger 50 pushbacks");
+
+    // N9: stale copies of many different records (each validly signed, so
+    // free to replay) are not each answered with a broadcast: at most
+    // kMaxPushbacksPerSecond (32) a second in all.
+    std::vector<tier::crypto::NodeIdentity> many;
+    std::vector<tier::core::PeerInfo> fresh;
+    std::vector<tier::core::PeerInfo> stale;
+    for (int i = 0; i < 100; ++i) {
+      many.push_back(tier::crypto::NodeIdentity::generate());
+    }
+    const auto make_of = [&](const tier::crypto::NodeIdentity& who, std::uint64_t inc) {
+      tier::core::PeerInfo r;
+      r.id = tier::crypto::sha256(who.public_key());
+      const auto& k = who.public_key();
+      std::copy(k.begin(), k.end(), r.public_key.begin());
+      r.roles = tier::core::role_bit(Role::validator);
+      r.version = std::string(tier::core::version());
+      r.incarnation = inc;
+      r.liveness = Liveness::alive;
+      r.signature = who.signer().sign(tier::core::membership_signing_payload("review", r));
+      return r;
+    };
+    std::set<tier::core::PeerId> many_ids;
+    for (const auto& who : many) {
+      fresh.push_back(make_of(who, 5));
+      stale.push_back(make_of(who, 4));
+      many_ids.insert(fresh.back().id);
+    }
+    relay.send(conn, tier::core::encode_membership_message(fresh));
+    for (int i = 0; i < 200; ++i) {
+      relay.poll(2);
+      node.poll(2);
+    }
+    std::size_t pushed = 0;
+    relay.on_message([&](tier::net::ConnId, const tier::net::PeerId&,
+                         std::span<const tier::crypto::Byte> payload) {
+      const auto peers = tier::core::decode_membership_message(payload);
+      if (!peers) {
+        return;
+      }
+      for (const auto& p : *peers) {
+        if (many_ids.count(p.id) != 0 && p.incarnation == 5) {
+          ++pushed;
+        }
+      }
+    });
+    relay.send(conn, tier::core::encode_membership_message(stale));
+    for (int i = 0; i < 100; ++i) {
+      relay.poll(2);
+      node.poll(2);
+    }
+    std::printf("pushback: %zu of 100 stale records answered\n", pushed);
+    // 32 pushbacks, plus what the periodic gossip carries meanwhile (one
+    // record in the runs seen); without the bound all 100 are pushed back.
+    check(pushed >= 1 && pushed <= 40,
+          "pushback: stale copies of 100 records are answered at most 32 times a second");
   }
 
   // Self-record authority across restart (A1 regression). A neighbor relays a

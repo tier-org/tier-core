@@ -410,6 +410,33 @@ void test_store() {
 
 // A store made before tombstones kept proofs opens, keeps its old tombstone
 // (not synced: it has no proof) and takes new ones with proofs.
+// K1: recipient ids cost nothing, so the store as a whole bounds charged
+// bytes: past it a charged put to a fresh recipient is full, uncharged ones
+// (utxo) still go in, and room comes back once records go.
+void test_store_global_cap() {
+  auto opened = kp::Store::open("");
+  check(opened.has_value(), "cap: in-memory store opens");
+  if (!opened) {
+    return;
+  }
+  kp::Store& s = *opened;
+  using PR = kp::Store::PutResult;
+  const std::uint64_t now = 1000;
+  const std::size_t one = rec(kp::RecordType::message, 1, 1, 2000).data.size();
+  s.set_max_charged_bytes(3 * one);
+  for (Byte who = 1; who <= 3; ++who) {
+    check(s.put(rec(kp::RecordType::message, who, who, 2000), {}, now) == PR::stored,
+          "cap: a message to each of three recipients");
+  }
+  check(s.put(rec(kp::RecordType::message, 9, 9, 2000), {}, now) == PR::full,
+        "cap: a fourth recipient's message is refused: the store is full");
+  check(s.put(rec(kp::RecordType::utxo, 9, 10), {filled(0xB1)}, now) == PR::stored,
+        "cap: an uncharged record still goes in");
+  s.expire(2000);
+  check(s.put(rec(kp::RecordType::message, 9, 9, 5000), {}, now + 2000) == PR::stored,
+        "cap: room comes back once records go");
+}
+
 void test_store_upgrade() {
   const std::string path = "/tmp/tier-keeper-upgrade-" + std::to_string(getpid()) + ".db";
   (void)std::remove(path.c_str());
@@ -463,6 +490,7 @@ int main() {
   test_access();
   test_bare_commit_and_frames();
   test_store();
+  test_store_global_cap();
   test_store_upgrade();
   if (g_failures == 0) {
     std::puts("keeper: all checks passed");

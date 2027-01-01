@@ -47,7 +47,12 @@ signed ack, or the certified transfer that spent the coins - so one keeper
 cannot delete a record held by the others. A multisig's coordination records
 (proposals, their payment lists, votes, withdrawals) are taken only when signed
 by a current member, and each member has a share of its own, so a stolen
-member key cannot crowd out the others. Storage is free for now.
+member key cannot crowd out the others. Storage is free for now, within
+bounds: 256 MiB of messages and, apart, of proposals per recipient, 32 MiB per
+multisig member, and 4 GiB of such records per keeper in all (a recipient id
+costs nothing to make). Records holding coins (a certified transfer paying the
+recipient) are kept until the coins are spent and count against none of
+these.
 
 A client's message goes to the recipient's keepers when the sender's node
 cannot hand it to the recipient's home node within 20 seconds: the home node is
@@ -118,7 +123,11 @@ strings in minimal units; a display amount is the value divided by
 at genesis, no supply cap and no authority. TIER has 9 decimals, a fixed
 supply of 10^18 minimal units (10^9 TIER), all issued at genesis, and no
 authority. The minted amount does not drop when coins are burned
-(sent to the burn address, which no one can spend from).
+(sent to the burn address, which no one can spend from). Creating an asset
+and registering a multisig cost nothing, so each registry validator takes in
+at most 30 of them a minute in all (a burst of 30 at once); one past that is
+dropped and goes in when the client submits it again later. A mint to the
+assets module itself is never delivered.
 
 Each witness answers from its own stores; a spend it has not received yet is
 missing there until it does, and a keeper holds only the records of the
@@ -215,13 +224,15 @@ behavior.
 `tier` clients attach to the node's client socket, normally
 `/run/tierd/client.sock`. Any local user may connect; a client proves that it
 holds its key. The node keeps at most 64 client connections, at most 8 from one
-local user, and closes a connection that stops reading once 16 MiB wait for
+local user, closes a connection that has not authenticated within 10 seconds,
+and closes a connection that stops reading once 16 MiB wait for
 it. Queued mail stays in the mailbox and comes again on the next connection; a
 client that reads gets all of it, in order.
 
 The mailbox has limits, set in the `[mailbox]` table of `/etc/tier/tierd.toml`.
 Defaults: 64 MiB and 10000 messages queued per recipient (`max_bytes`,
-`max_messages`), a queued message is kept 30 days (`ttl_days`), and the node
+`max_messages`), 4 GiB queued for all recipients together, a queued message
+is kept 30 days (`ttl_days`), and the node
 keeps records of at most 10000 clients, and as many delegations
 (`max_clients`). One local user keeps at most a tenth of them (1000 by
 default), so no user's keys can fill the node. A client that has not

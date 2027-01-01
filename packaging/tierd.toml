@@ -24,7 +24,7 @@
 # ignored (a warning is logged) - so pick one.
 #
 # This node ships as a plain client. On a backbone/validator node change this to
-# "validator". Ready-made examples live in /usr/share/doc/tierd/ (tierd.client.toml,
+# "validator". Ready-made examples live in /usr/share/tier/ (tierd.client.toml,
 # tierd.validator.toml).
 preset = "client"
 

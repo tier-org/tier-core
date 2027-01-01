@@ -25,14 +25,16 @@ install(FILES "${CMAKE_SOURCE_DIR}/packaging/tierd.env"
 install(FILES "${CMAKE_SOURCE_DIR}/packaging/tierd.toml"
         DESTINATION "share/tier")
 
-# Ready-made example configs (client, validator), both preset-based. These go to
-# the package doc dir - NOT /etc, so they are plain reference files overwritten
-# on upgrade (not conffiles) and never read by the daemon. Operators copy what
-# they need into /etc/tier/tierd.toml. "ganesha" is intentionally not shipped as
-# an example (experimental, operated by us).
+# Ready-made example configs (client, validator), both preset-based. These go
+# beside the template - NOT /etc, so they are plain reference files overwritten
+# on upgrade (not conffiles) and never read by the daemon - and not the doc dir,
+# which minimized installs (cloud and container images) leave out, while
+# scripts/install.sh copies a preset from here. Operators copy what they need
+# into /etc/tier/tierd.toml. "ganesha" is intentionally not shipped as an
+# example (experimental, operated by us).
 install(FILES "${CMAKE_SOURCE_DIR}/packaging/tierd.client.toml"
               "${CMAKE_SOURCE_DIR}/packaging/tierd.validator.toml"
-        DESTINATION "share/doc/tierd")
+        DESTINATION "share/tier")
 
 # Per-network genesis (committee 0, foundation multisig, emission), resolved by
 # tierd and `tier wallet` as /usr/share/tier/genesis/<network>.json (see

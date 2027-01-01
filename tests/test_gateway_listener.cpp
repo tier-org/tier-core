@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -292,8 +293,50 @@ void run_read_budget() {
   std::filesystem::remove(path);
 }
 
+// A connection that does not authenticate within the auth timeout is closed
+// (it would hold a slot forever); one the daemon trusted stays.
+void run_auth_timeout() {
+  const std::string path =
+      (std::filesystem::temp_directory_path() / "tier_gw_auth.sock").string();
+  std::filesystem::remove(path);
+  GatewayListener gw(path);
+  gw.set_auth_timeout(std::chrono::milliseconds(200));
+  std::vector<GatewayListener::ConnId> ids;
+  std::vector<GatewayListener::ConnId> closed;
+  const auto on_msg = [&](GatewayListener::ConnId id, std::span<const Byte>) { ids.push_back(id); };
+  const auto on_close = [&](GatewayListener::ConnId id) { closed.push_back(id); };
+  const int silent = dial(path);
+  const int authed = dial(path);
+  for (int k = 0; k < 5; ++k) {
+    gw.poll(on_msg, on_close);
+  }
+  write_all(authed, framed({1}));
+  for (int k = 0; k < 20 && ids.empty(); ++k) {
+    gw.poll(on_msg, on_close);
+  }
+  check(ids.size() == 1 && gw.connection_count() == 2, "auth timeout: both connections held");
+  if (!ids.empty()) {
+    gw.trust(ids[0]);
+  }
+  ::usleep(300 * 1000);
+  for (int k = 0; k < 5; ++k) {
+    gw.poll(on_msg, on_close);
+  }
+  check(closed.size() == 1 && gw.connection_count() == 1 && (ids.empty() || closed[0] != ids[0]),
+        "auth timeout: the silent connection is closed, the trusted one stays");
+  timeval tv{};
+  tv.tv_sec = 1;
+  ::setsockopt(silent, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  std::array<Byte, 8> rb{};
+  check(::recv(silent, rb.data(), rb.size(), 0) == 0, "auth timeout: its peer sees the close");
+  ::close(silent);
+  ::close(authed);
+  std::filesystem::remove(path);
+}
+
 int main() {
   run();
+  run_auth_timeout();
   run_limits();
   run_read_budget();
   if (g_failures == 0) {

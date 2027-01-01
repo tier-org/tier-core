@@ -9,6 +9,7 @@
 #include "tier/consensus/shard_sync.hpp"
 #include "tier/core/control.hpp"  // ControlType::shard_message
 #include "tier/crypto/hash.hpp"
+#include "tier/modules/assets/assets.hpp"
 
 namespace tier::node {
 namespace {
@@ -165,7 +166,7 @@ void ShardService::handle(Clock::time_point now, const PeerId& from,
     case Kind::kSubmit:
       // A client-submitted registry request (multisig or asset). The
       // module validates it inside apply(); an invalid one is a clean reject.
-      shard_->submit(now, payload);
+      admit(now, payload);
       return;
     case Kind::kQuery: {
       // Anyone may read the state: it is public (signer sets, executors).
@@ -200,7 +201,30 @@ std::optional<std::vector<Byte>> ShardService::answer_payload(
 }
 
 void ShardService::submit(Clock::time_point now, ByteSpan request) {
-  shard_->submit(now, request);
+  admit(now, request);
+}
+
+void ShardService::admit(Clock::time_point now, ByteSpan request) {
+  const bool free_op =
+      !request.empty() && (request[0] == tier::modules::multisig::kOpRegister ||
+                           request[0] == tier::modules::assets::kOpCreate);
+  if (!free_op) {
+    (void)shard_->submit(now, request);
+    return;
+  }
+  if (free_refill_at_ != Clock::time_point{} && now > free_refill_at_) {
+    const double minutes = std::chrono::duration<double>(now - free_refill_at_).count() / 60.0;
+    free_tokens_ = std::min(kFreeOpsPerMinute, free_tokens_ + minutes * kFreeOpsPerMinute);
+  }
+  free_refill_at_ = now;
+  if (free_tokens_ < 1.0) {
+    return;  // past the bound: dropped, the client resubmits
+  }
+  // Counted only when queued: one that does not apply (a duplicate, a bad
+  // signature) costs nothing, so invalid requests cannot use up the bound.
+  if (shard_->submit(now, request)) {
+    free_tokens_ -= 1.0;
+  }
 }
 
 void ShardService::tick(Clock::time_point now) {

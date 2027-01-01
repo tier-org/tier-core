@@ -16,7 +16,7 @@ fi
 
 # postinst created the node config, so purge removes it (dpkg does not).
 if [ "$1" = "purge" ]; then
-    rm -f /etc/tier/tierd.toml
+    rm -f /etc/tier/tierd.toml /etc/tier/.tierd.toml.installed
     rmdir /etc/tier 2>/dev/null || true
 fi
 

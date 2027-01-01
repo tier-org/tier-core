@@ -198,6 +198,7 @@ void GatewayServer::handle(ConnId id, std::span<const Byte> frame) {
             return;
           }
           s.authed = true;
+          listener_.trust(id);
           online_[s.pubkey].insert(id);
           reply(id, gateway::AuthOk{});
           if (node_id_) {

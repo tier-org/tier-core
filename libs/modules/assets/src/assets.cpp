@@ -1051,6 +1051,15 @@ bool verify_spend(const Digest256& network_id, const StateView& s,
       if (!r || r->outputs.size() != body.outputs.size()) {
         return false;
       }
+      // Never to this module itself: such a coin has no spend path but a
+      // seizure, so it would be value nobody owns. Refused here, at the claim
+      // (validators' votes), and not in the mint request, whose rule replays
+      // with the shard log.
+      for (const Output& o : r->outputs) {
+        if (o.owner.kind == tier::codec::kOwnerKindModule && o.owner.id == assets_id()) {
+          return false;
+        }
+      }
       for (std::size_t k = 0; k < body.outputs.size(); ++k) {
         const Output& want = r->outputs[k];
         const Output& got = body.outputs[k];

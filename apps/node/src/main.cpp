@@ -1818,8 +1818,9 @@ int run_node(const tier::crypto::NodeIdentity& identity, std::uint16_t port,
       shard_service->tick(std::chrono::steady_clock::now());
       if (!shard_service->persist_ok()) {
         std::fprintf(stderr,
-                     "shard: durable log write failed - stopping to avoid an "
-                     "unrecoverable committed state\n");
+                     "shard: %s - stopping to avoid an unrecoverable committed "
+                     "state\n",
+                     shard_service->halt_reason());
         return 3;
       }
     }

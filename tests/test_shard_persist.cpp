@@ -280,6 +280,44 @@ void test_commit_atomic() {
   cleanup(path);
 }
 
+// A commit the log cannot write (C8): the shard stops (persist_ok false, with
+// the reason), its state stays at what the log holds, and nothing is
+// reported as committed for it.
+void test_failed_write_stops() {
+  const Solo s;
+  const ToyCounter mod;
+  const std::string path = temp_db("failwrite");
+  auto log = open_log(s, path, kToyType, nullptr);
+  check(log.has_value(), "open log");
+  cns::PbftConfig cfg;
+  const auto now = cns::Shard::Clock::now();
+  cns::Shard shard(
+      mod, ByteSpan{}, s.committee, /*self_index=*/0, s.id.signer(), cfg,
+      [](std::uint16_t, const std::vector<Byte>&) {}, &*log);
+  std::size_t reported = 0;
+  shard.on_commit([&](const cns::CommittedResult&) { ++reported; });
+  const auto one = be64_bytes(5);
+  shard.submit(now, ByteSpan(one.data(), one.size()));
+  check(shard.persist_ok() && counter(shard.state()) == 5 && reported == 1, "first commit kept");
+  // Another connection makes every further log insert fail.
+  sqlite3* db = nullptr;
+  check(sqlite3_open(path.c_str(), &db) == SQLITE_OK &&
+            sqlite3_exec(db,
+                         "CREATE TRIGGER no_insert BEFORE INSERT ON log "
+                         "BEGIN SELECT RAISE(ABORT, 'disk'); END;",
+                         nullptr, nullptr, nullptr) == SQLITE_OK,
+        "a trigger makes log writes fail");
+  sqlite3_close(db);
+  const auto two = be64_bytes(7);
+  shard.submit(now, ByteSpan(two.data(), two.size()));
+  check(!shard.persist_ok() && std::string(shard.halt_reason()) == "durable log write failed",
+        "a failed write stops the shard, with the reason");
+  check(counter(shard.state()) == 5 && log->last_seq() == 1,
+        "the state stays at what the log holds");
+  check(reported == 1, "nothing is reported committed for the failed write");
+  cleanup(path);
+}
+
 }  // namespace
 
 int main() {
@@ -287,6 +325,7 @@ int main() {
   test_identity_mismatch();
   test_old_format_refused();
   test_commit_atomic();
+  test_failed_write_stops();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d shard persist test(s) failed\n", g_failures);
     return 1;

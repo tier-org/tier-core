@@ -41,6 +41,9 @@ if [ "$1" = "configure" ]; then
         # only, never replaced (it is not a conffile; see cmake/Packaging.cmake).
         if [ ! -e /etc/tier/tierd.toml ] && [ -f /usr/share/tier/tierd.toml ]; then
             install -D -m 0644 /usr/share/tier/tierd.toml /etc/tier/tierd.toml
+            # What was written, so scripts/install.sh knows the config is
+            # still unedited even after the template changes in a later release.
+            md5sum /etc/tier/tierd.toml | cut -d' ' -f1 > /etc/tier/.tierd.toml.installed
         fi
         # Enable for boot, but do not start now: the operator reviews the node
         # config (/etc/tier/tierd.toml - roles, network, seeds) first, then starts.

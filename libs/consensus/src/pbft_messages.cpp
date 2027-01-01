@@ -461,6 +461,37 @@ std::optional<CommitProof> decode_commit_proof(ByteSpan in) {
   }
 }
 
+std::vector<Byte> encode_persisted_votes(const PersistedVotes& v) {
+  Encoder e;
+  e.u64(v.view);
+  e.u64(v.vote_view);
+  e.u64(v.vote_seq);
+  e.boolean(v.prepared.has_value());
+  if (v.prepared) {
+    write_prepared_proof(e, *v.prepared);
+    e.bytes_u32(ByteSpan(v.prepared_request.data(), v.prepared_request.size()));
+  }
+  return e.take();
+}
+
+std::optional<PersistedVotes> decode_persisted_votes(ByteSpan in) {
+  try {
+    Decoder d(in);
+    PersistedVotes v;
+    v.view = d.u64();
+    v.vote_view = d.u64();
+    v.vote_seq = d.u64();
+    if (d.boolean()) {
+      v.prepared = read_prepared_proof(d);
+      v.prepared_request = d.bytes_u32(kMaxRequestBytes);
+    }
+    d.expect_end();
+    return v;
+  } catch (const tier::codec::CodecError&) {
+    return std::nullopt;
+  }
+}
+
 std::vector<Byte> encode_carried_request(const CarriedRequest& m) {
   Encoder e;
   e.u8(kPbftFormat);

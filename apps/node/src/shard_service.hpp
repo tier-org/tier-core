@@ -93,6 +93,7 @@ class ShardService {
     return *authority_;
   }
   [[nodiscard]] bool persist_ok() const { return shard_->persist_ok(); }
+  [[nodiscard]] const char* halt_reason() const { return shard_->halt_reason(); }
   [[nodiscard]] std::uint64_t last_committed_seq() const {
     return shard_->last_committed_seq();
   }
@@ -143,6 +144,17 @@ class ShardService {
   std::unique_ptr<tier::modules::system::SystemAuthority> authority_;
   Clock::time_point last_sync_{};
   std::uint16_t next_sync_peer_ = 0;
+  // Requests that create state for free (a multisig registration, an asset
+  // creation: keys cost nothing, so anyone can make any number of them) are
+  // taken into this replica's queue at most kFreeOpsPerMinute a minute, a
+  // burst of that many at once; past it they are dropped (the client
+  // resubmits). Bounds how fast free requests can grow the registry. Other
+  // requests need a member's or an authority's signature and are not counted.
+  static constexpr double kFreeOpsPerMinute = 30;
+  double free_tokens_ = kFreeOpsPerMinute;
+  Clock::time_point free_refill_at_{};
+  // Submit `request` into the shard, counting it against the free-op bound.
+  void admit(Clock::time_point now, tier::codec::ByteSpan request);
 };
 
 }  // namespace tier::node

@@ -63,6 +63,16 @@ constexpr std::size_t kMaxUdpPayload = 1452;
 // neighbor count (ring degree plus attached clients), so it only trips on an
 // abusive fan-in, not a healthy mesh.
 constexpr std::size_t kMaxConnections = 4096;
+// Past this many connections a new inbound handshake must first prove its
+// source address (a QUIC Retry round trip, stateless on our side): spoofed
+// Initials, which cost an attacker nothing, then cannot fill the table. Below
+// it no Retry is sent, so a healthy mesh handshakes as before.
+constexpr std::size_t kRetryAbove = kMaxConnections / 4;
+// At most this many connections from one source (an IPv4 address, or an IPv6
+// /64 - one host's usual allocation), so one host cannot take the table.
+constexpr std::size_t kMaxConnectionsPerSource = 256;
+// How long a Retry token stays valid.
+constexpr ngtcp2_duration kRetryTokenTimeout = 10 * NGTCP2_SECONDS;
 
 // Cap on bytes queued but not yet acknowledged on one connection's send stream.
 // A peer that keeps the connection open but stops extending its flow-control
@@ -217,9 +227,8 @@ struct Endpoint::Impl {
     struct OutChunk {
       std::uint64_t base = 0;
       std::vector<Byte> data;
-      // A SWIM control message (ping/ack/probe), not bulk membership gossip.
-      // The send-queue bound never drops these under a gossip backlog, so a
-      // liveness probe is not starved by a flood of membership snapshots.
+      // Not membership gossip: once queued, the send-queue bound never drops
+      // it to make room (only a stale gossip snapshot is dropped that way).
       bool control = false;
       // Non-zero: the sender asked for this frame's fate (Endpoint::send).
       std::uint64_t tag = 0;
@@ -311,6 +320,15 @@ struct Endpoint::Impl {
   int timer_fd = -1;
   sockaddr_storage local_addr{};
   socklen_t local_addrlen = 0;
+  // Key for the Retry tokens this endpoint issues (random per run).
+  std::array<std::uint8_t, 32> retry_secret{};
+  std::size_t retry_above = kRetryAbove;                    // set_admission_limits
+  std::size_t per_source = kMaxConnectionsPerSource;        // (tests)
+  std::uint64_t retries_sent = 0;
+  // Send a Retry for the Initial `hd` from `ra`.
+  void send_retry(const ngtcp2_pkt_hd& hd, const sockaddr_storage& ra, socklen_t ral);
+  // Live connections from the same source as `ra` (see kMaxConnectionsPerSource).
+  [[nodiscard]] std::size_t connections_from(const sockaddr_storage& ra) const;
 
   // Test-only NAT simulation (see Endpoint::set_simulated_restricted_nat). When
   // restricted_nat is set, inbound datagrams from a source not in sent_to are
@@ -608,6 +626,9 @@ Endpoint::Impl::Impl(const tier::crypto::NodeIdentity& identity,
       throw std::runtime_error("ngtcp2_crypto_ossl_init failed");
     }
   });
+  if (RAND_bytes(retry_secret.data(), static_cast<int>(retry_secret.size())) != 1) {
+    throw std::runtime_error("cannot make the retry token key");
+  }
 
   // One AF_INET6 dual-stack socket: with IPV6_V6ONLY off it serves native IPv6
   // and IPv4 (as v4-mapped addresses) at once.
@@ -813,7 +834,23 @@ Endpoint::Impl::Connection* Endpoint::Impl::accept_server(
   // Refuse a new inbound connection once at the cap (A5): bound inbound fan-in
   // and total send-queue memory. Existing connections keep working; the peer may
   // retry later as others close.
-  if (conns.size() >= kMaxConnections) {
+  if (conns.size() >= kMaxConnections || connections_from(ra) >= per_source) {
+    return nullptr;
+  }
+  // Address validation (N10). An Initial carrying our Retry token has proved
+  // its source; under load one without it gets a Retry and no state.
+  std::optional<ngtcp2_cid> retried_odcid;
+  if (hd.tokenlen > 0 && hd.token[0] == NGTCP2_CRYPTO_TOKEN_MAGIC_RETRY) {
+    ngtcp2_cid odcid{};
+    if (ngtcp2_crypto_verify_retry_token(
+            &odcid, hd.token, hd.tokenlen, retry_secret.data(), retry_secret.size(),
+            hd.version, reinterpret_cast<const ngtcp2_sockaddr*>(&ra), ral, &hd.dcid,
+            kRetryTokenTimeout, timestamp()) != 0) {
+      return nullptr;  // forged, stale, or for another address
+    }
+    retried_odcid = odcid;
+  } else if (conns.size() >= retry_above) {
+    send_retry(hd, ra, ral);
     return nullptr;
   }
 
@@ -838,7 +875,18 @@ Endpoint::Impl::Connection* Endpoint::Impl::accept_server(
   ngtcp2_transport_params params;
   ngtcp2_transport_params_default(&params);
   set_stream_limits(params);
-  ngtcp2_cid_init(&params.original_dcid, vcid.dcid, vcid.dcidlen);
+  if (retried_odcid) {
+    // After a Retry: the client's first DCID came back in the token, and the
+    // DCID it uses now is the SCID our Retry chose.
+    params.original_dcid = *retried_odcid;
+    params.retry_scid = hd.dcid;
+    params.retry_scid_present = 1;
+    settings.token = hd.token;
+    settings.tokenlen = hd.tokenlen;
+    settings.token_type = NGTCP2_TOKEN_TYPE_RETRY;
+  } else {
+    ngtcp2_cid_init(&params.original_dcid, vcid.dcid, vcid.dcidlen);
+  }
   params.original_dcid_present = 1;
 
   ngtcp2_callbacks cb = make_callbacks(true);
@@ -861,6 +909,62 @@ Endpoint::Impl::Connection* Endpoint::Impl::accept_server(
   Connection* const raw = c.get();
   conns.push_back(std::move(c));
   return raw;
+}
+
+void Endpoint::Impl::send_retry(const ngtcp2_pkt_hd& hd, const sockaddr_storage& ra,
+                                socklen_t ral) {
+  ngtcp2_cid scid{};
+  scid.datalen = kCidLen;
+  if (RAND_bytes(scid.data, static_cast<int>(kCidLen)) != 1) {
+    return;
+  }
+  std::array<std::uint8_t, NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN> token{};
+  const ngtcp2_ssize tokenlen = ngtcp2_crypto_generate_retry_token(
+      token.data(), retry_secret.data(), retry_secret.size(), hd.version,
+      reinterpret_cast<const ngtcp2_sockaddr*>(&ra), ral, &scid, &hd.dcid, timestamp());
+  if (tokenlen < 0) {
+    return;
+  }
+  std::array<std::uint8_t, kMaxUdpPayload> buf{};
+  const ngtcp2_ssize n =
+      ngtcp2_crypto_write_retry(buf.data(), buf.size(), hd.version, &hd.scid, &scid, &hd.dcid,
+                                token.data(), static_cast<std::size_t>(tokenlen));
+  if (n > 0 && !drop_datagram()) {
+    ::sendto(udp_fd, buf.data(), static_cast<std::size_t>(n), 0,
+             reinterpret_cast<const sockaddr*>(&ra), ral);
+    ++retries_sent;
+  }
+}
+
+std::size_t Endpoint::Impl::connections_from(const sockaddr_storage& ra) const {
+  // The source key: an IPv4 address (native or v4-mapped on the dual-stack
+  // socket), else the IPv6 /64.
+  const auto key = [](const sockaddr_storage& a) -> std::array<std::uint8_t, 9> {
+    std::array<std::uint8_t, 9> k{};
+    if (a.ss_family == AF_INET) {
+      const auto* v4 = reinterpret_cast<const sockaddr_in*>(&a);
+      k[0] = 4;
+      std::memcpy(k.data() + 1, &v4->sin_addr, 4);
+    } else if (a.ss_family == AF_INET6) {
+      const auto* v6 = reinterpret_cast<const sockaddr_in6*>(&a);
+      if (IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) {
+        k[0] = 4;
+        std::memcpy(k.data() + 1, v6->sin6_addr.s6_addr + 12, 4);
+      } else {
+        k[0] = 6;
+        std::memcpy(k.data() + 1, v6->sin6_addr.s6_addr, 8);
+      }
+    }
+    return k;
+  };
+  const auto want = key(ra);
+  std::size_t n = 0;
+  for (const auto& c : conns) {
+    if (c->server && !c->closing && key(c->remote) == want) {
+      ++n;
+    }
+  }
+  return n;
 }
 
 void Endpoint::Impl::route_packet(const std::uint8_t* data, std::size_t len,
@@ -1131,13 +1235,21 @@ void Endpoint::Impl::send(ConnId id, std::span<const Byte> payload, std::uint64_
     outcome(tag, false);
     return;
   }
-  // Classify the message so the queue bound can protect SWIM control traffic:
-  // every message leads with its ControlType byte, and only membership gossip
-  // is bulk. Control messages (ping/ack/ping_req, observed_addr) ride in the
-  // reserve and are never dropped to make room for gossip.
-  const bool is_control =
-      payload.empty() || static_cast<tier::core::ControlType>(payload[0]) !=
-                             tier::core::ControlType::membership;
+  // Classify the message by its leading ControlType byte, in three:
+  //  - SWIM (ping, ack, ping_req, observed_addr): tiny, rides in the reserve,
+  //    and one that overruns even the full cap means a real stall (close);
+  //  - membership gossip: dropped first, a later snapshot carries fresh state;
+  //  - everything else (client and relayed messages, payments, shard and
+  //    keeper traffic): kept once queued, but held to the same budget as
+  //    gossip, so a flood of it is refused (its sender learns it through the
+  //    outcome) instead of taking the reserve or closing the connection.
+  const auto type = payload.empty() ? tier::core::ControlType::ping
+                                    : static_cast<tier::core::ControlType>(payload[0]);
+  const bool is_swim = type == tier::core::ControlType::ping ||
+                       type == tier::core::ControlType::ack ||
+                       type == tier::core::ControlType::ping_req ||
+                       type == tier::core::ControlType::observed_addr;
+  const bool keep_queued = type != tier::core::ControlType::membership;
 
   // Frame the payload first so its size is known for the queue budget.
   std::vector<Byte> framed;
@@ -1155,7 +1267,7 @@ void Endpoint::Impl::send(ConnId id, std::span<const Byte> payload, std::uint64_
       c->out.size(), [&](std::size_t i) { return c->out[i].base; },
       [&](std::size_t i) { return c->out[i].control; }, c->appended,
       c->write_cursor, c->total_acked, static_cast<std::uint64_t>(framed.size()),
-      kMaxSendQueueBytes, sendq::kControlReserveBytes, is_control);
+      kMaxSendQueueBytes, sendq::kControlReserveBytes, is_swim);
   for (std::size_t i = 0; i < decision.drop_from_back; ++i) {
     outcome(c->out.back().tag, false);
     c->out.pop_back();
@@ -1184,7 +1296,7 @@ void Endpoint::Impl::send(ConnId id, std::span<const Byte> payload, std::uint64_
   Connection::OutChunk chunk;
   chunk.base = c->appended;
   chunk.data = std::move(framed);
-  chunk.control = is_control;
+  chunk.control = keep_queued;
   chunk.tag = tag;
   c->appended += chunk.data.size();
   c->out.push_back(std::move(chunk));
@@ -1326,6 +1438,13 @@ void Endpoint::broadcast(std::span<const tier::crypto::Byte> payload) {
 void Endpoint::set_simulated_restricted_nat(bool on) {
   impl_->restricted_nat = on;
 }
+
+void Endpoint::set_admission_limits(std::size_t retry_above, std::size_t per_source) {
+  impl_->retry_above = retry_above;
+  impl_->per_source = per_source;
+}
+
+std::uint64_t Endpoint::retries_sent() const { return impl_->retries_sent; }
 
 void Endpoint::set_link_loss(double prob, std::uint64_t seed) {
   impl_->link_loss = prob;

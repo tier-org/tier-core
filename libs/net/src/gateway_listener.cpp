@@ -139,6 +139,13 @@ std::size_t GatewayListener::queued(ConnId id) const {
   return it->second.wbuf.size() - it->second.wsent;
 }
 
+void GatewayListener::trust(ConnId id) {
+  const auto it = conns_.find(id);
+  if (it != conns_.end()) {
+    it->second.trusted = true;
+  }
+}
+
 void GatewayListener::close(ConnId id) {
   const auto it = conns_.find(id);
   if (it != conns_.end()) {
@@ -173,6 +180,7 @@ void GatewayListener::poll(const OnMessage& on_message,
     const ConnId id = next_id_++;
     conns_[id].fd = c;
     conns_[id].uid = cred.uid;
+    conns_[id].accepted_at = std::chrono::steady_clock::now();
   }
 
   // 2. Build a pollfd set: each connection wants read, and write when it has
@@ -207,6 +215,10 @@ void GatewayListener::poll(const OnMessage& on_message,
     Conn& c = it->second;
     if (c.overflow) {
       to_drop.push_back(id);
+      continue;
+    }
+    if (!c.trusted && std::chrono::steady_clock::now() - c.accepted_at >= auth_timeout_) {
+      to_drop.push_back(id);  // not authenticated in time (kAuthTimeout)
       continue;
     }
     const short re = pfds[k].revents;

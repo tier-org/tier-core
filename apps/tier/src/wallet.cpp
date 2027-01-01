@@ -1217,10 +1217,39 @@ std::vector<ms::Approval> approvals_of(const tier::crypto::Digest256& network_id
   return out;
 }
 
+namespace {
+
+// Whether `key_hex` signs for any multisig this wallet knows (known_signers of
+// each kept registry answer and each added multisig); true when it knows none.
+bool signer_known_anywhere(const tier::cli::WalletStore& store, const std::string& key_hex) {
+  std::set<std::string> mdas;
+  for (const auto& it : store.ms_items("", "R")) {
+    mdas.insert(it.mda);
+  }
+  for (const auto& m : store.multisigs()) {
+    mdas.insert(m.mda);
+  }
+  bool any = false;
+  for (const auto& mda : mdas) {
+    const auto signers = known_signers(store, mda);
+    any = any || !signers.empty();
+    if (signers.count(key_hex) != 0) {
+      return true;
+    }
+  }
+  return !any;
+}
+
+}  // namespace
+
 bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std::string* what) {
   if (parcel.empty()) {
     return false;
   }
+  // Parcels are kept only when signed by one of the multisig's signers as this
+  // wallet knows them (anyone can send one; a stranger's would only grow the
+  // store and every lookup of the proposal). For a multisig it knows nothing
+  // of yet, they are kept as before.
   const auto now = static_cast<std::int64_t>(std::time(nullptr));
   tier::cli::MultisigItem item;
   item.data = parcel;
@@ -1243,6 +1272,10 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
         return false;
       }
       item.mda = hex_of(p->mda);
+      if (const auto signers = known_signers(w.store, item.mda);
+          !signers.empty() && signers.count(hex_of(p->creator)) == 0) {
+        return false;  // not proposed by a signer of this multisig
+      }
       item.kind = "P";
       item.subject = hex_of(ms::proposal_subject(*p));
       item.key = hex_of(p->creator);  // one per creator: nobody else's takes its place
@@ -1252,6 +1285,9 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
     case ms::kTagChunk: {
       const auto c = ms::decode_chunk(w.genesis.committee.network_id, parcel);
       if (!c) {
+        return false;
+      }
+      if (!signer_known_anywhere(w.store, hex_of(c->creator))) {
         return false;
       }
       item.kind = "C";
@@ -1281,6 +1317,9 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
     case ms::kTagWithdraw: {
       const auto x = ms::decode_withdraw(w.genesis.committee.network_id, parcel);
       if (!x) {
+        return false;
+      }
+      if (!signer_known_anywhere(w.store, hex_of(x->creator))) {
         return false;
       }
       item.kind = "W";

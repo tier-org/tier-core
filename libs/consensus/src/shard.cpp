@@ -57,6 +57,9 @@ Shard::Shard(const tier::state::Module& module, ByteSpan config,
     e.result_digest = d.result_digest;
     e.certificate = d.certificate;
     tier::state::ApplyResult r = fold(e, &d.commit_proof);
+    if (!persist_ok_) {
+      return;  // not kept: nothing is reported as committed here (the owner stops)
+    }
     CommittedResult cr;
     cr.seq = d.seq;
     cr.request = d.request;
@@ -68,6 +71,36 @@ Shard::Shard(const tier::state::Module& module, ByteSpan config,
   replica_ = std::make_unique<PbftReplica>(
       std::move(committee), self_index, signer, cfg, std::move(execute),
       std::move(send), std::move(decide), committed_seq, committed_proof);
+  // What the replica says is kept in the log before it is sent (C2): a
+  // restart resumes from it instead of contradicting an earlier vote.
+  if (log_ != nullptr) {
+    const std::vector<Byte> raw = log_->votes();
+    replica_->set_persistence(
+        [this](const PersistedVotes& v) {
+          const std::vector<Byte> enc = encode_persisted_votes(v);
+          if (!log_->set_votes(ByteSpan(enc.data(), enc.size()))) {
+            persist_ok_ = false;
+            halt_reason_ = "durable vote write failed";
+            return false;
+          }
+          return true;
+        },
+        raw.empty() ? std::nullopt : decode_persisted_votes(ByteSpan(raw.data(), raw.size())));
+  }
+  // Entries written before commit proofs were kept: claimed and checked
+  // against this log (PbftReplica::set_legacy).
+  if (log_ != nullptr && log_->legacy_head() != 0) {
+    replica_->set_legacy(
+        log_->legacy_head(), [this](std::uint64_t seq) -> std::optional<PbftReplica::LegacyEntry> {
+          const auto e = log_->entries_after(seq - 1, 1);
+          if (e.size() != 1 || e[0].seq != seq) {
+            return std::nullopt;
+          }
+          return PbftReplica::LegacyEntry{
+              tier::crypto::sha256(ByteSpan(e[0].request.data(), e[0].request.size())),
+              e[0].result_digest};
+        });
+  }
 }
 
 void Shard::record(CommittedResult cr) {
@@ -90,6 +123,7 @@ tier::state::ApplyResult Shard::fold(const ShardLog::Entry& entry,
     // The quorum certified a result this replica does not reproduce: its
     // state is wrong. Stop rather than keep ordering money on it.
     persist_ok_ = false;
+    halt_reason_ = "the committed result does not re-fold against the local state";
     r.ok = false;
     r.writes.clear();
     r.outputs.clear();
@@ -99,7 +133,14 @@ tier::state::ApplyResult Shard::fold(const ShardLog::Entry& entry,
     const std::vector<Byte> raw = proof != nullptr ? encode_commit_proof(*proof)
                                                    : std::vector<Byte>{};
     if (!log_->commit(entry, r.writes, next, ByteSpan(raw.data(), raw.size()))) {
+      // Not durable: the head and state stay where the log is, and the node
+      // stops (persist_ok) rather than order on a state it could not keep.
       persist_ok_ = false;
+      halt_reason_ = "durable log write failed";
+      r.ok = false;
+      r.writes.clear();
+      r.outputs.clear();
+      return r;
     }
   } else {
     mem_.apply(r.writes);
@@ -209,6 +250,9 @@ std::size_t Shard::apply_sync(Clock::time_point now, ByteSpan response) {
       proof = &*resp->head_proof;
     }
     tier::state::ApplyResult folded = fold(e, proof);
+    if (!persist_ok_) {
+      break;  // not kept: ordering must not move past the log
+    }
     CommittedResult cr;
     cr.seq = e.seq;
     cr.request = e.request;

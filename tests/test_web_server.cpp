@@ -1,13 +1,17 @@
 #include <arpa/inet.h>
+#include <poll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include "config.hpp"
 #include "store.hpp"
@@ -137,6 +141,66 @@ std::string get_ipv6_dashboard(std::uint16_t port) {
   return response;
 }
 
+// W11: with no descriptor left, accept() fails (EMFILE) for a waiting
+// client; once descriptors free up the server must still answer it, not have
+// stopped serving for good.
+void test_accept_survives_emfile(const tier::agent::Config& cfg, tier::agent::Store& store) {
+  rlimit old{};
+  if (::getrlimit(RLIMIT_NOFILE, &old) != 0) {
+    std::puts("SKIP: no RLIMIT_NOFILE");
+    return;
+  }
+  rlimit low = old;
+  low.rlim_cur = std::min<rlim_t>(old.rlim_cur, 256);
+  if (::setrlimit(RLIMIT_NOFILE, &low) != 0) {
+    std::puts("SKIP: cannot lower RLIMIT_NOFILE");
+    return;
+  }
+  tier::agent::WebServer server(cfg, store);
+  std::string error;
+  const bool started = server.start(error);
+  check(started, "emfile: web server starts");
+  const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  std::vector<int> filler;
+  for (int d = ::dup(0); d >= 0; d = ::dup(0)) {
+    filler.push_back(d);
+  }
+  std::printf("emfile: holding %zu descriptors\n", filler.size());
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = htons(cfg.web_port);
+  const bool connected =
+      fd >= 0 && ::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0;
+  check(connected, "emfile: the client connects (kernel backlog)");
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));  // server hits EMFILE
+  for (const int d : filler) {
+    ::close(d);
+  }
+  std::string response;
+  if (connected) {
+    constexpr std::string_view request =
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    (void)::send(fd, request.data(), request.size(), MSG_NOSIGNAL);
+    pollfd p{fd, POLLIN, 0};
+    char buffer[2048];
+    while (::poll(&p, 1, 5000) > 0) {
+      const ssize_t count = ::recv(fd, buffer, sizeof(buffer), 0);
+      if (count <= 0) break;
+      response.append(buffer, static_cast<std::size_t>(count));
+    }
+  }
+  if (fd >= 0) {
+    ::close(fd);
+  }
+  check(response.find("200 OK") != std::string::npos,
+        "emfile: after descriptors free up, the waiting client is served");
+  if (started) {
+    server.stop();
+  }
+  (void)::setrlimit(RLIMIT_NOFILE, &old);
+}
+
 }  // namespace
 
 int main() {
@@ -162,6 +226,11 @@ int main() {
             "configured web listener serves the dashboard");
       server.stop();
     }
+  }
+
+  enabled.web_port = available_port();
+  if (enabled.web_port != 0) {
+    test_accept_survives_emfile(enabled, store);
   }
 
   enabled.web_bind_address = "::";

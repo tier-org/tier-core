@@ -330,7 +330,7 @@ std::optional<Ed25519Seed> decrypt(ByteSpan json,
   const auto salt = from_hex(*salt_hex);
   const auto nonce_v = from_hex(*nonce_hex);
   const auto ct = from_hex(*ct_hex);
-  if (!iter || *iter == 0 || !pub || !salt || !nonce_v || !ct) {
+  if (!iter || *iter == 0 || *iter > kMaxIterations || !pub || !salt || !nonce_v || !ct) {
     return std::nullopt;
   }
   if (pub->size() != tier::crypto::kEd25519PublicKeySize ||

@@ -239,6 +239,23 @@ struct CarriedRequest {
 // kMaxShardMembers.
 [[nodiscard]] std::vector<Byte> encode_commit_proof(const CommitProof& p);
 [[nodiscard]] std::optional<CommitProof> decode_commit_proof(ByteSpan in);
+
+// What a replica has said, kept durably before it says it, so a restart
+// cannot make it contradict itself: the highest view it took part in (sent a
+// view-change or a slot vote), the (view, seq) of its last slot vote
+// (PrePrepare, Prepare or Commit), and the value it prepared there (the
+// prepared certificate and the request), which a view change must carry.
+struct PersistedVotes {
+  std::uint64_t view = 0;
+  std::uint64_t vote_view = 0;
+  std::uint64_t vote_seq = 0;
+  std::optional<PreparedProof> prepared;
+  std::vector<Byte> prepared_request;
+};
+// [view:8][vote_view:8][vote_seq:8][has_prepared:1]
+//   and if set [prepared proof][request:bytes_u32]
+[[nodiscard]] std::vector<Byte> encode_persisted_votes(const PersistedVotes& v);
+[[nodiscard]] std::optional<PersistedVotes> decode_persisted_votes(ByteSpan in);
 // Its largest encoding (a proof of the whole committee).
 inline constexpr std::size_t kMaxCommitProofBytes =
     8 + 8 + 32 + 32 + 1 + kMaxShardMembers * (2 + 64 + 64);

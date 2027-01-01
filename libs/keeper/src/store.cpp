@@ -143,15 +143,33 @@ std::optional<Store> Store::open(const std::string& path) {
   return Store(db);
 }
 
-Store::Store(Store&& o) noexcept : db_(o.db_) { o.db_ = nullptr; }
+Store::Store(Store&& o) noexcept
+    : db_(o.db_),
+      max_charged_(o.max_charged_),
+      charged_total_(o.charged_total_),
+      charged_total_at_(o.charged_total_at_) {
+  o.db_ = nullptr;
+}
 
 Store& Store::operator=(Store&& o) noexcept {
   if (this != &o) {
     sqlite3_close(db_);
     db_ = o.db_;
     o.db_ = nullptr;
+    max_charged_ = o.max_charged_;
+    charged_total_ = o.charged_total_;
+    charged_total_at_ = o.charged_total_at_;
   }
   return *this;
+}
+
+std::uint64_t Store::charged_total(std::uint64_t now) {
+  if (!charged_total_ || now < charged_total_at_ || now - charged_total_at_ >= 60) {
+    Stmt st(db_, "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM records WHERE charged = 1;");
+    charged_total_ = st.row() ? st.col_u64(0) : 0;
+    charged_total_at_ = now;
+  }
+  return *charged_total_;
 }
 
 Store::~Store() { sqlite3_close(db_); }
@@ -199,6 +217,9 @@ Store::PutResult Store::put(const Record& r, const std::vector<Digest256>& coins
   if (charged && usage(r.recipient, r.type, quota_key) + r.data.size() > limit) {
     return PutResult::full;
   }
+  if (charged && charged_total(now) + r.data.size() > max_charged_) {
+    return PutResult::full;  // the store as a whole (kMaxChargedBytes)
+  }
   exec(db_, "BEGIN IMMEDIATE;");
   const std::uint64_t seq = next_seq();
   bool ok = seq != 0;
@@ -227,6 +248,9 @@ Store::PutResult Store::put(const Record& r, const std::vector<Digest256>& coins
     }
   }
   exec(db_, ok ? "COMMIT;" : "ROLLBACK;");
+  if (ok && charged && charged_total_) {
+    *charged_total_ += r.data.size();
+  }
   return ok ? PutResult::stored : PutResult::error;
 }
 

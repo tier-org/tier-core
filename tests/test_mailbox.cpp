@@ -254,11 +254,40 @@ void run_old_schema() {
   wipe();
 }
 
+// The node's mailbox as a whole is bounded too: past max_total_bytes a
+// message to any recipient is refused, and an ack makes room.
+void run_total_limit() {
+  const std::string path =
+      (std::filesystem::temp_directory_path() / "tier_mailbox_total.db").string();
+  for (const char* suffix : {"", "-wal", "-shm"}) {
+    std::filesystem::remove(path + suffix);
+  }
+  auto mb = tier::node::MailboxStore::open(path);
+  check(mb.has_value(), "open total-limit mailbox");
+  if (!mb) {
+    return;
+  }
+  tier::node::MailboxLimits lim;
+  lim.max_bytes = 100;
+  lim.max_total_bytes = 25;
+  mb->set_limits(lim);
+  const auto a = pk(0xA1);
+  const auto b = pk(0xB2);
+  const auto c = pk(0xC3);
+  check(mb->enqueue(a, std::vector<std::uint8_t>(10, 1)).has_value() &&
+            mb->enqueue(b, std::vector<std::uint8_t>(10, 2)).has_value(),
+        "total: two recipients, 20 of 25 bytes");
+  check(!mb->enqueue(c, std::vector<std::uint8_t>(10, 3)).has_value(),
+        "total: a third recipient's message past the node's total is refused");
+  check(mb->enqueue(c, std::vector<std::uint8_t>(5, 3)).has_value(), "total: one that fits goes in");
+}
+
 }  // namespace
 
 int main() {
   run();
   run_limits();
+  run_total_limit();
   run_old_schema();
   if (g_failures == 0) {
     std::puts("mailbox: all checks passed");

@@ -9,7 +9,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <filesystem>
 #include <functional>
+#include <string>
 #include <memory>
 #include <vector>
 
@@ -20,6 +22,7 @@
 #include "tier/crypto/hash.hpp"
 #include "tier/crypto/identity.hpp"
 #include "tier/state/module.hpp"
+#include "sqlite3.h"
 
 namespace {
 
@@ -97,9 +100,11 @@ struct Net {
   std::deque<Msg> bus;
   int down = -1;  // replica index that drops all peer traffic (partitioned)
   cns::Shard::Clock::time_point now;
+  std::vector<std::string> paths;  // empty: in-memory logs
+  cns::PbftConfig cfg;
 
-  explicit Net(std::size_t members)
-      : n(members), now(cns::Shard::Clock::now()) {
+  explicit Net(std::size_t members, std::vector<std::string> log_paths = {})
+      : n(members), now(cns::Shard::Clock::now()), paths(std::move(log_paths)) {
     for (std::size_t i = 0; i < n; ++i) {
       ids.push_back(NodeIdentity::generate());
     }
@@ -112,12 +117,17 @@ struct Net {
     for (std::size_t i = 0; i < n; ++i) {
       committee.members.push_back({ids[i].public_key(), 1});
     }
-    const auto chash = tier::codec::committee_version_hash(committee);
-    cns::PbftConfig cfg;
     cfg.view_change_timeout = std::chrono::milliseconds(1000);
+    open_all();
+  }
+
+  // Open the logs (again, from their files) and start a replica on each.
+  void open_all() {
+    const auto chash = tier::codec::committee_version_hash(committee);
     for (std::size_t i = 0; i < n; ++i) {
-      logs.push_back(std::move(
-          *cns::ShardLog::open("", committee.network_id, chash, kToyType, nullptr)));
+      logs.push_back(std::move(*cns::ShardLog::open(paths.empty() ? "" : paths[i],
+                                                    committee.network_id, chash, kToyType,
+                                                    nullptr)));
     }
     for (std::size_t i = 0; i < n; ++i) {
       const auto idx = static_cast<std::uint16_t>(i);
@@ -128,6 +138,22 @@ struct Net {
           module, ByteSpan{}, committee, idx, ids[i].signer(), cfg, send,
           &logs[i]));
     }
+  }
+
+  // Stop every replica and close its log (a restart follows open_all).
+  void close_all() {
+    shards.clear();
+    logs.clear();
+    bus.clear();
+  }
+
+  void tick_all() {
+    for (std::size_t i = 0; i < n; ++i) {
+      if (down < 0 || static_cast<int>(i) != down) {
+        shards[i]->tick(now);
+      }
+    }
+    pump();
   }
 
   void pump() {
@@ -313,9 +339,210 @@ void test_catchup_large_gap() {
 
 }  // namespace
 
+// Mainnet at the upgrade: every log was written by a release that kept no
+// commit proofs. With the leader of view 0 down, the others must still change
+// view (each claims its own legacy head, which the others check against their
+// own logs) and commit; a claim above a replica's legacy head is not taken.
+void test_legacy_logs_change_view() {
+  const auto dir = std::filesystem::temp_directory_path() / "tier_shard_legacy";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  std::vector<std::string> paths;
+  for (int i = 0; i < 4; ++i) {
+    paths.push_back((dir / ("log" + std::to_string(i) + ".db")).string());
+  }
+  Net net(4, paths);
+  const std::vector<std::uint64_t> deltas = {5, 7, 3};
+  for (std::uint64_t d : deltas) {
+    net.client_broadcast(be64_bytes(d));
+  }
+  check(net.shards[1]->last_committed_seq() == deltas.size(), "legacy: all committed");
+  net.close_all();
+  // What an older release left: no proof beside the head, no proof marker.
+  for (const auto& path : paths) {
+    sqlite3* db = nullptr;
+    check(sqlite3_open(path.c_str(), &db) == SQLITE_OK &&
+              sqlite3_exec(db, "DELETE FROM meta WHERE key IN ('commit_proof','proof_since')",
+                           nullptr, nullptr, nullptr) == SQLITE_OK,
+          "legacy: the proofs are removed as by an older release");
+    sqlite3_close(db);
+  }
+  net.open_all();
+  check(net.logs[1].legacy_head() == deltas.size() &&
+            !net.shards[1]->replica().last_commit_proof().has_value() &&
+            !net.shards[1]->replica().needs_commit_proof(),
+        "legacy: reopened with a legacy head and no proof, yet able to claim it");
+  net.down = 0;  // the leader of view 0
+  net.client_broadcast(be64_bytes(2));
+  for (int round = 0; round < 20 && net.shards[1]->last_committed_seq() == deltas.size();
+       ++round) {
+    net.now += std::chrono::milliseconds(1500);
+    net.tick_all();
+  }
+  check(net.shards[1]->last_committed_seq() == deltas.size() + 1 &&
+            net.shards[2]->last_committed_seq() == deltas.size() + 1 &&
+            net.shards[3]->last_committed_seq() == deltas.size() + 1,
+        "legacy: the view changed without the leader of view 0 and the request committed");
+  check(net.shards[1]->replica().view() > 0, "legacy: in a later view");
+  check(net.shards[1]->replica().last_commit_proof().has_value(),
+        "legacy: the new commit has its proof");
+  // A claim above our legacy head, or naming another result, is not taken.
+  cns::CommitProof high;
+  high.seq = deltas.size() + 5;
+  const auto own = net.logs[2].entries_after(deltas.size() - 1, 1);
+  cns::CommitProof wrong;
+  wrong.seq = deltas.size();
+  if (own.size() == 1) {
+    wrong.req_digest = tier::crypto::sha256(ByteSpan(own[0].request.data(), own[0].request.size()));
+    wrong.result_digest = own[0].result_digest;
+  }
+  cns::CommitProof right = wrong;
+  wrong.result_digest[0] ^= 1;
+  check(net.shards[2]->replica().claim_ok(right), "legacy: the claim of its own legacy entry is taken");
+  check(!net.shards[2]->replica().claim_ok(high) && !net.shards[2]->replica().claim_ok(wrong),
+        "legacy: an unproven claim above the legacy head or of another result is refused");
+  net.close_all();
+  std::filesystem::remove_all(dir);
+}
+
+// C2: what a replica said survives its restart. Leader 0 proposes X at
+// (view 0, seq 1) and replica 1 prepares it; both restart. A second proposal
+// for that slot in view 0 (a faulty leader's Y) gets no Prepare from replica 1,
+// leader 0 does not propose there again, and the committee still commits
+// seq 1 (through a view change).
+void test_votes_survive_restart() {
+  const auto dir = std::filesystem::temp_directory_path() / "tier_shard_votes";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  std::vector<std::string> paths;
+  for (int i = 0; i < 4; ++i) {
+    paths.push_back((dir / ("log" + std::to_string(i) + ".db")).string());
+  }
+  Net net(4, paths);
+  const auto x = be64_bytes(5);
+  net.shards[0]->submit(net.now, ByteSpan(x.data(), x.size()));
+  // Only the PrePrepare to replica 1 is delivered; replica 1 answers with its
+  // Prepare, which nobody receives.
+  std::deque<Net::Msg> held;
+  held.swap(net.bus);
+  for (const auto& m : held) {
+    if (m.from == 0 && m.to == 1) {
+      net.shards[1]->handle(net.now, m.from, m.bytes);
+    }
+  }
+  bool prepared_x = false;
+  for (const auto& m : net.bus) {
+    const auto p = m.from == 1 ? cns::decode_prepare(ByteSpan(m.bytes.data(), m.bytes.size()))
+                               : std::nullopt;
+    prepared_x = prepared_x || (p && p->view == 0 && p->seq == 1);
+  }
+  check(prepared_x, "votes: replica 1 prepared X before the restart");
+  net.close_all();
+  net.open_all();
+  // A faulty leader's second proposal for (view 0, seq 1): Y.
+  const auto y = be64_bytes(9);
+  cns::PrePrepare pp;
+  pp.committee_number = net.committee.number;
+  pp.committee_hash = tier::codec::committee_version_hash(net.committee);
+  pp.view = 0;
+  pp.seq = 1;
+  pp.sender_index = 0;
+  pp.request = y;
+  pp.req_digest = tier::crypto::sha256(ByteSpan(y.data(), y.size()));
+  // Deliver `m` to replica `r` alone; its Prepare in answer, if any.
+  const auto probe = [&](std::uint16_t r, const cns::PrePrepare& m) {
+    net.bus.clear();
+    net.shards[r]->handle(net.now, 0, cns::encode_preprepare(m));
+    for (const auto& b : net.bus) {
+      if (b.from == r) {
+        if (const auto p = cns::decode_prepare(ByteSpan(b.bytes.data(), b.bytes.size()))) {
+          return std::optional<cns::Prepare>(p);
+        }
+      }
+    }
+    return std::optional<cns::Prepare>();
+  };
+  // Leader 0's signature over a PrePrepare.
+  const auto sign = [&](cns::PrePrepare m) {
+    const auto in = cns::pbft_signing_input(m.committee_hash, m.view, m.seq,
+                                            cns::MsgType::kPrePrepare, m.req_digest,
+                                            m.result_digest);
+    const auto sg = net.ids[0].signer().sign(in);
+    std::copy(sg.begin(), sg.end(), m.sig.begin());
+    return m;
+  };
+  // The result digest of Y against the committed state, as every replica computes it.
+  const tier::state::ApplyResult applied =
+      net.module.apply(net.shards[1]->state(), ByteSpan(y.data(), y.size()));
+  pp.result_digest = tier::state::next_commitment(net.shards[1]->head(), ByteSpan(y.data(), y.size()),
+                                                  applied.writes, applied.outputs);
+  const auto y_pp = sign(pp);
+  check(probe(2, y_pp).has_value(), "votes: a replica that never voted prepares Y (control)");
+  check(!probe(1, y_pp).has_value(),
+        "votes: replica 1 casts no second Prepare at (view 0, seq 1) after its restart");
+  // Leader 0 voted (PrePrepare) at (view 0, seq 1) too: it does not propose there again.
+  net.bus.clear();
+  net.shards[0]->submit(net.now, ByteSpan(y.data(), y.size()));
+  bool proposed = false;
+  for (const auto& b : net.bus) {
+    proposed = proposed || (b.from == 0 && cns::decode_preprepare(ByteSpan(b.bytes.data(), b.bytes.size())));
+  }
+  check(!proposed, "votes: leader 0 does not propose again at (view 0, seq 1)");
+  // Liveness: the committee moves on to a later view and commits seq 1.
+  net.bus.clear();
+  net.client_broadcast(y);
+  for (int round = 0; round < 20 && net.shards[1]->last_committed_seq() == 0; ++round) {
+    net.now += std::chrono::milliseconds(1500);
+    net.tick_all();
+  }
+  bool all = true;
+  for (std::size_t i = 0; i < 4; ++i) {
+    all = all && net.shards[i]->last_committed_seq() == 1;
+  }
+  check(all, "votes: seq 1 still commits after the restart (in a later view)");
+  // A replica restarted inside a later view rejoins it (or the next) and keeps
+  // committing.
+  const std::uint64_t v_before = net.shards[2]->replica().view();
+  net.close_all();
+  net.open_all();
+  check(v_before > 0 && net.shards[2]->replica().view() == v_before, "votes: a restart resumes in the view it reached");
+  const auto z = be64_bytes(3);
+  net.client_broadcast(z);
+  for (int round = 0; round < 20 && net.shards[2]->last_committed_seq() < 2; ++round) {
+    net.now += std::chrono::milliseconds(1500);
+    net.tick_all();
+  }
+  check(net.shards[2]->last_committed_seq() == 2, "votes: after restarting in a later view, seq 2 commits");
+  net.close_all();
+  std::filesystem::remove_all(dir);
+}
+
 // Without a proof wanted or sent, requests and responses are the pre-proof
 // encoding, so nodes of the previous release still sync with this one while a
 // committee upgrades; the flags are written only when set.
+// A catch-up response holding one entry at the request bound, with a
+// certificate of every possible signer, fits one transport frame beside the
+// shard framing and decodes: a lagging replica can always take the next entry.
+void test_sync_largest_entry_fits() {
+  cns::SyncResponse r;
+  r.committee_number = 1;
+  cns::ShardLog::Entry e;
+  e.seq = 9;
+  e.request.assign(cns::kMaxRequestBytes, 0xAB);
+  e.certificate.committee_number = 1;
+  e.certificate.signer_bitmap = ~std::uint64_t{0};
+  e.certificate.signatures.resize(tier::codec::kMaxCertificateSigners);
+  e.result_digest.fill(1);
+  e.certificate.tx_hash = e.result_digest;
+  r.entries.push_back(e);
+  const std::vector<Byte> enc = cns::encode_sync_response(r);
+  check(enc.size() + cns::kShardFraming <= cns::kTransportFrameBytes,
+        "sync: one largest entry fits one frame");
+  const auto dec = cns::decode_sync_response(ByteSpan(enc.data(), enc.size()));
+  check(dec && dec->entries.size() == 1 && dec->entries[0].request.size() == cns::kMaxRequestBytes,
+        "sync: and decodes");
+}
+
 void test_sync_format_compat() {
   cns::SyncRequest r;
   r.committee_number = 1;
@@ -347,6 +574,9 @@ void test_sync_format_compat() {
 
 int main() {
   test_sync_format_compat();
+  test_legacy_logs_change_view();
+  test_votes_survive_restart();
+  test_sync_largest_entry_fits();
   test_catchup();
   test_catchup_large_gap();
   test_catchup_rejects_tampered_request();

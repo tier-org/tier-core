@@ -406,6 +406,8 @@ void run_multisig(const fs::path& dir) {
   check(tier::client::store_coordination(*w1, vote1), "own vote stored");
   check(tier::client::store_coordination(*w1, stranger_chunk),
         "a chunk signed by another member is stored (and ignored)");
+  check(!tier::client::store_coordination(*w1, chunk_by(NodeIdentity::generate(), other_pays, subject)),
+        "a chunk signed by no known signer is not kept");
   auto tampered_chunk = chunk;
   tampered_chunk.back() ^= 1;
   check(!tier::client::store_coordination(*w1, tampered_chunk), "a badly signed chunk refused");
@@ -418,16 +420,21 @@ void run_multisig(const fs::path& dir) {
         "the full proposal is assembled from the creator's chunk only");
   {
     // A stranger's copy of the proposal (same subject: it binds the intent, not
-    // the creator or the memo), sent without payments: the real one is still
-    // loaded complete, and with the signers known a member's is preferred.
+    // the creator or the memo), sent without payments: not kept, the signers
+    // being known. One kept anyway (taken in before they were known) does not
+    // leave the real one incomplete, and a member's is preferred.
     const auto stranger = NodeIdentity::generate();
     ms::Proposal fake = p;
     fake.creator = stranger.public_key();
     fake.memo = "fake";
     fake.sig = sign_ms(c.version.network_id, stranger, ms::proposal_digest(fake));
     check(ms::proposal_subject(fake) == subject &&
-              tier::client::store_coordination(*w1, ms::encode_proposal(fake)),
-          "a stranger's copy with the same subject is stored");
+              !tier::client::store_coordination(*w1, ms::encode_proposal(fake)),
+          "a stranger's copy is not kept: not proposed by a signer");
+    check(w1->store.put_ms_item(tier::cli::MultisigItem{
+              mda_hex, "P", subject_hex, tier::client::to_hex(fake.creator),
+              ms::encode_proposal(fake), 1}),
+          "a stranger's copy kept before the signers were known");
     const auto got = tier::client::load_proposal(c.version.network_id, w1->store, mda_hex, subject_hex);
     check(got && got->complete && got->proposal.memo == "march",
           "the stranger's copy does not leave the real proposal incomplete");
@@ -531,7 +538,8 @@ void run_multisig(const fs::path& dir) {
       return;
     }
     // A stranger's copy under another epoch: the same payout (intent), another
-    // subject. Stored first, it must not take the anchor from the real one.
+    // subject. Not kept now that the signers are known; one kept before (put
+    // in directly here) must not take the anchor from the real one.
     const auto stranger = NodeIdentity::generate();
     ms::Proposal copy = p;
     copy.creator = stranger.public_key();
@@ -539,8 +547,12 @@ void run_multisig(const fs::path& dir) {
     copy.sig = sign_ms(c.version.network_id, stranger, ms::proposal_digest(copy));
     const std::string copy_subject = tier::client::to_hex(ms::proposal_subject(copy));
     check(copy_subject != subject_hex &&
-              tier::client::store_coordination(*w4, ms::encode_proposal(copy)),
-          "a stranger's copy under another epoch is stored");
+              !tier::client::store_coordination(*w4, ms::encode_proposal(copy)),
+          "a stranger's copy under another epoch is not kept");
+    check(w4->store.put_ms_item(tier::cli::MultisigItem{
+              mda_hex, "P", copy_subject, tier::client::to_hex(copy.creator),
+              ms::encode_proposal(copy), 1}),
+          "a stranger's copy kept before the signers were known");
     check(tier::client::store_coordination(*w4, proposal), "the fresh wallet holds the proposal");
     std::size_t to_multisig = 0;
     for (const auto& o : anchor->transfer.body.outputs) {

@@ -310,11 +310,54 @@ void test_query() {
 
 }  // namespace
 
+// M2: free state-creating requests (registrations) are taken in at most
+// kFreeOpsPerMinute (30) a minute per replica; the rest wait for the client to
+// resubmit, and get in once the minute has passed. Invalid ones do not count.
+void test_free_ops_bounded() {
+  const Members m;
+  Net net(4, m);
+  std::vector<std::vector<Byte>> regs;
+  std::vector<Digest256> mdas;
+  for (int i = 0; i < 40; ++i) {
+    const Digest256 salt = filled(static_cast<Byte>(0x80 + i));
+    regs.push_back(ms::encode_register(salt, m.cfg));
+    mdas.push_back(ms::address_of(salt, m.cfg));
+  }
+  const auto registered = [&] {
+    std::size_t k = 0;
+    for (const auto& d : mdas) {
+      k += ms::read_config(net.svcs[0]->state(), d).has_value() ? 1U : 0U;
+    }
+    return k;
+  };
+  // Junk first: malformed registrations must not use up the bound.
+  for (int i = 0; i < 50; ++i) {
+    net.submit_all(std::vector<Byte>{ms::kOpRegister, static_cast<Byte>(i)});
+  }
+  for (const auto& r : regs) {
+    net.submit_all(r);
+  }
+  std::printf("free ops: %zu of 40 registered in the first minute\n", registered());
+  check(registered() == 30, "free ops: 30 registrations a minute, invalid ones not counted");
+  net.now += std::chrono::seconds(61);
+  for (const auto& r : regs) {
+    net.submit_all(r);
+  }
+  check(registered() == 40, "free ops: the rest get in once the minute has passed");
+  // A request that needs a signature is not held to it.
+  net.now -= std::chrono::seconds(61);  // no new tokens: the bound is spent
+  net.submit_all(m.claim(0, 0));
+  const auto c = ms::read_config(net.svcs[0]->state(), m.mda);
+  check(c && c->executor == std::optional<std::uint16_t>(0),
+        "free ops: a signed request is not counted");
+}
+
 int main() {
   test_consensus_and_authority();
   test_submit_envelope_path();
   test_catchup_via_tick();
   test_query();
+  test_free_ops_bounded();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d shard service test(s) failed\n", g_failures);
     return 1;

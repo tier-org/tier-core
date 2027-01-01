@@ -67,7 +67,7 @@ Download the `.deb` from the [latest release](https://github.com/tier-org/tier-c
 
 ```bash
 sudo apt install ./tierd_X.Y.Z_amd64.deb      # resolves dependencies
-sudo cp /usr/share/doc/tierd/tierd.client.toml /etc/tier/tierd.toml   # or tierd.validator.toml
+sudo cp /usr/share/tier/tierd.client.toml /etc/tier/tierd.toml   # or tierd.validator.toml
 sudoedit /etc/tier/tierd.toml
 sudo systemctl start tierd
 ```
@@ -141,7 +141,7 @@ sudo rm -rf /etc/tier
 
 ## Config presets
 
-The package ships ready-made presets in `/usr/share/doc/tierd/`:
+The package ships ready-made presets in `/usr/share/tier/` (before 0.9: `/usr/share/doc/tierd/`):
 
 - `tierd.client.toml` - edge node, dial-out only (the default).
 - `tierd.validator.toml` - preset `validator`: the roles client, validator,

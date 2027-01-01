@@ -1,6 +1,6 @@
 # Example configuration: a VALIDATOR node.
 #
-# This is a REFERENCE COPY in /usr/share/doc/tierd/. It is overwritten on every
+# This is a REFERENCE COPY in /usr/share/tier/. It is overwritten on every
 # package upgrade and is NOT read by the daemon. The live config the daemon reads
 # is /etc/tier/tierd.toml - copy the settings you want from here into that file.
 #

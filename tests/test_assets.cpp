@@ -485,6 +485,19 @@ void test_mint() {
   }
   check(!w.validate(mint_transfer(assets::mint_marker(a1, 77), outs)).ok,
         "deliver: an unrecorded marker refused");
+  // M4: a mint to this module itself is never delivered (the coin would have
+  // no owner); one to another module is.
+  {
+    const std::vector<Output> to_self{out(Owner{tier::codec::kOwnerKindModule, assets::assets_id()}, a1, 5)};
+    const auto m = w.mint(a1, to_self, w.minter);
+    check(m.has_value(), "setup: a recorded mint to the assets module");
+    check(m && !w.validate(mint_transfer(*m, to_self)).ok,
+          "deliver: a mint to the assets module itself is refused");
+    const std::vector<Output> to_msig{out(Owner{tier::codec::kOwnerKindModule, w.msig}, a1, 5)};
+    const auto m2 = w.mint(a1, to_msig, w.minter);
+    check(m2 && w.validate(mint_transfer(*m2, to_msig)).ok,
+          "deliver: a mint to another module is delivered");
+  }
 }
 
 // ---- Freeze, pause, seize, burn ----

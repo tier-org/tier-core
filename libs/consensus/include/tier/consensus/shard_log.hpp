@@ -89,6 +89,14 @@ class ShardLog final : public tier::state::StateView {
   [[nodiscard]] bool commit(const Entry& entry, const tier::state::WriteSet& writes,
                             const Digest256& head, ByteSpan commit_proof = {});
 
+  // The last seq this log holds from before commit proofs were kept (written by
+  // an older release; 0 if none). Those entries are committed (the log holds
+  // nothing else) but have no proof: PbftReplica::set_legacy.
+  [[nodiscard]] std::uint64_t legacy_head() const;
+  // The replica's record of what it said (encoded PersistedVotes), kept
+  // before it says it; empty when none.
+  [[nodiscard]] bool set_votes(ByteSpan votes);
+  [[nodiscard]] std::vector<Byte> votes() const;
   // Keep `commit_proof` beside the head entry (one learned after its commit).
   [[nodiscard]] bool set_commit_proof(ByteSpan commit_proof);
   // The encoded commit proof of the head entry, as commit() last kept it

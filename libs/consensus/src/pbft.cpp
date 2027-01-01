@@ -86,19 +86,19 @@ void PbftReplica::broadcast(const std::vector<Byte>& msg) {
 
 // --- client / proposal -----------------------------------------------------
 
-void PbftReplica::submit(Clock::time_point now, ByteSpan request) {
+bool PbftReplica::submit(Clock::time_point now, ByteSpan request) {
   const tier::crypto::Digest256 digest = tier::crypto::sha256(request);
   if (queued_digests_.count(digest) != 0) {
-    return;  // already queued
+    return false;  // already queued
   }
   if (request.size() > kMaxRequestBytes) {
-    return;  // its PrePrepare would not fit one transport frame
+    return false;  // its PrePrepare would not fit one transport frame
   }
   if (queue_.size() >= kMaxQueue || request.size() > kMaxQueueBytes - queue_bytes_) {
-    return;  // back-pressure: the client resubmits
+    return false;  // back-pressure: the client resubmits
   }
   if (!execute_(request)) {
-    return;  // cannot apply to the committed state: never orderable now
+    return false;  // cannot apply to the committed state: never orderable now
   }
   queued_digests_.insert(digest);
   queue_bytes_ += request.size();
@@ -107,6 +107,7 @@ void PbftReplica::submit(Clock::time_point now, ByteSpan request) {
     try_propose(now);
   }
   update_timer(now);
+  return true;
 }
 
 void PbftReplica::try_propose(Clock::time_point now) {
@@ -133,6 +134,9 @@ void PbftReplica::try_propose(Clock::time_point now) {
     pp.sig = to_signature(signer_.sign(pbft_signing_input(
         committee_hash_, pp.view, pp.seq, MsgType::kPrePrepare, pp.req_digest,
         pp.result_digest)));
+    if (!record_vote()) {
+      return;
+    }
     broadcast(encode_preprepare(pp));
     accept_value(now, req, req_digest, *res);
     return;
@@ -142,6 +146,9 @@ void PbftReplica::try_propose(Clock::time_point now) {
 void PbftReplica::accept_value(Clock::time_point now, std::vector<Byte> request,
                                const tier::crypto::Digest256& req_digest,
                                const tier::crypto::Digest256& result_digest) {
+  if (!record_vote()) {
+    return;  // no slot vote here (restored restriction, or not durable)
+  }
   have_active_value_ = true;
   active_request_ = std::move(request);
   active_req_digest_ = req_digest;
@@ -200,6 +207,11 @@ void PbftReplica::evaluate_prepares(Clock::time_point now) {
   pp.prepares = std::move(proof);
   prepared_proof_ = std::move(pp);
   prepared_request_ = active_request_;
+  // The prepared value is kept before the Commit goes out: a restart must
+  // still carry it.
+  if (!persist_votes()) {
+    return;
+  }
 
   Commit c;
   c.committee_number = committee_number_;
@@ -394,6 +406,113 @@ void PbftReplica::note_external_commit(Clock::time_point now, std::uint64_t seq,
   update_timer(now);
 }
 
+void PbftReplica::set_persistence(PersistFn persist,
+                                  const std::optional<PersistedVotes>& restored) {
+  persist_ = std::move(persist);
+  if (!restored) {
+    return;
+  }
+  vote_view_ = restored->vote_view;
+  vote_seq_ = restored->vote_seq;
+  if (restored->vote_seq != 0 && restored->vote_seq == active_seq()) {
+    forbidden_view_ = restored->vote_view;
+    forbidden_seq_ = restored->vote_seq;
+  }
+  if (restored->prepared && restored->prepared->seq == active_seq() &&
+      tier::crypto::sha256(restored->prepared_request) == restored->prepared->req_digest &&
+      verify_prepared_proof(*restored->prepared)) {
+    prepared_proof_ = restored->prepared;
+    prepared_request_ = restored->prepared_request;
+  }
+  if (restored->view > view_) {
+    view_ = restored->view;
+    awaiting_new_view_ = true;  // its carried value is not known here
+  }
+  last_vc_sent_view_ = std::max(last_vc_sent_view_, restored->view);
+}
+
+bool PbftReplica::persist_votes() {
+  if (!persist_) {
+    return true;
+  }
+  PersistedVotes v;
+  v.view = std::max(view_, last_vc_sent_view_);
+  v.vote_view = vote_view_;
+  v.vote_seq = vote_seq_;
+  if (prepared_proof_ && prepared_proof_->seq == active_seq()) {
+    v.prepared = prepared_proof_;
+    v.prepared_request = prepared_request_;
+  }
+  return persist_(v);
+}
+
+bool PbftReplica::record_vote() {
+  const std::uint64_t seq = active_seq();
+  if (forbidden_seq_ != 0 && seq == forbidden_seq_ && view_ <= forbidden_view_) {
+    return false;  // said something here before the restart: not again
+  }
+  if (vote_seq_ == seq && vote_view_ == view_) {
+    return true;  // this (view, seq) is already on record
+  }
+  const std::uint64_t prev_view = vote_view_;
+  const std::uint64_t prev_seq = vote_seq_;
+  vote_view_ = view_;
+  vote_seq_ = seq;
+  if (!persist_votes()) {
+    vote_view_ = prev_view;
+    vote_seq_ = prev_seq;
+    return false;
+  }
+  return true;
+}
+
+std::optional<CommitProof> PbftReplica::own_legacy_claim() const {
+  if (last_committed_ == 0 || last_committed_ > legacy_head_ || !legacy_) {
+    return std::nullopt;
+  }
+  const auto e = legacy_(last_committed_);
+  if (!e) {
+    return std::nullopt;
+  }
+  CommitProof c;
+  c.view = 0;
+  c.seq = last_committed_;
+  c.req_digest = e->req_digest;
+  c.result_digest = e->result_digest;
+  return c;
+}
+
+bool PbftReplica::legacy_claim_ok(const CommitProof& c) const {
+  if (!c.commits.empty() || c.view != 0 || c.seq == 0 || c.seq > legacy_head_ || !legacy_) {
+    return false;
+  }
+  const auto e = legacy_(c.seq);
+  return e && e->req_digest == c.req_digest && e->result_digest == c.result_digest;
+}
+
+bool PbftReplica::store_view_change(const ViewChange& vc) {
+  // One per sender, its latest (an honest replica only ever moves to later
+  // views), and none for a view behind ours: at most n entries, whatever
+  // views a faulty member names.
+  for (auto it = view_change_rcv_.upper_bound(vc.new_view); it != view_change_rcv_.end(); ++it) {
+    if (it->second.count(vc.sender_index) != 0) {
+      return false;
+    }
+  }
+  for (auto it = view_change_rcv_.begin(); it != view_change_rcv_.end();) {
+    if (it->first < view_ || it->first < vc.new_view) {
+      if (it->first < view_) {
+        it = view_change_rcv_.erase(it);
+        continue;
+      }
+      it->second.erase(vc.sender_index);
+    }
+    it = it->second.empty() ? view_change_rcv_.erase(it) : std::next(it);
+  }
+  view_change_rcv_[vc.new_view][vc.sender_index] = vc;
+  return true;
+}
+
 bool PbftReplica::adopt_commit_proof(const CommitProof& p,
                                      const tier::crypto::Digest256& req_digest) {
   if (last_committed_ == 0 || p.seq != last_committed_ || p.req_digest != req_digest ||
@@ -457,8 +576,10 @@ void PbftReplica::trigger_view_change(Clock::time_point now,
   vc.new_view = target;
   vc.sender_index = self_index_;
   vc.last_committed_seq = last_committed_;
-  if (last_committed_ != 0 && last_commit_proof_) {
+  if (last_committed_ != 0 && last_commit_proof_ && last_commit_proof_->seq == last_committed_) {
     vc.committed = *last_commit_proof_;
+  } else if (const auto legacy = own_legacy_claim()) {
+    vc.committed = *legacy;  // committed before proofs were kept
   }
   if (prepared_proof_ && prepared_proof_->seq == active_seq()) {
     vc.has_prepared = true;
@@ -485,10 +606,10 @@ void PbftReplica::trigger_view_change(Clock::time_point now,
   // proof, or restarted from a log that kept none) moves to the view but casts
   // no vote: an unproven claim must not decide the carried slot, and a vote
   // without it would hide what this replica prepared.
-  const bool vote = can_prove_committed();
+  const bool vote = can_prove_committed() && persist_votes();
   if (vote) {
     broadcast(encode_view_change(vc));
-    view_change_rcv_[target][self_index_] = vc;
+    (void)store_view_change(vc);
   }
   if (vote && vc.has_prepared && leader_of(target) != self_index_) {
     // The next leader must propose the prepared value: it gets the bytes.
@@ -757,7 +878,8 @@ void PbftReplica::on_prepare(Clock::time_point now, const Prepare& m) {
       m.committee_hash != committee_hash_) {
     return;
   }
-  if (!valid_member(m.sender_index) || m.view < view_ || m.seq != active_seq()) {
+  if (!valid_member(m.sender_index) || m.view < view_ || m.view - view_ > kViewLookahead ||
+      m.seq != active_seq()) {
     return;
   }
   if (!tier::crypto::ed25519_verify_strict(
@@ -767,6 +889,7 @@ void PbftReplica::on_prepare(Clock::time_point now, const Prepare& m) {
           m.sig)) {
     return;
   }
+  prepares_.erase(prepares_.begin(), prepares_.lower_bound({view_, 0}));  // behind us
   prepares_[{m.view, m.sender_index}] = m;
   evaluate_prepares(now);
 }
@@ -776,7 +899,8 @@ void PbftReplica::on_commit(Clock::time_point now, const Commit& m) {
       m.committee_hash != committee_hash_) {
     return;
   }
-  if (!valid_member(m.sender_index) || m.view < view_ || m.seq != active_seq()) {
+  if (!valid_member(m.sender_index) || m.view < view_ || m.view - view_ > kViewLookahead ||
+      m.seq != active_seq()) {
     return;
   }
   if (!tier::crypto::ed25519_verify_strict(
@@ -792,6 +916,7 @@ void PbftReplica::on_commit(Clock::time_point now, const Commit& m) {
   if (!tier::ledger::verify_vote(v, committee_, m.result_digest)) {
     return;
   }
+  commits_.erase(commits_.begin(), commits_.lower_bound({view_, 0}));  // behind us
   commits_[{m.view, m.sender_index}] = m;
   evaluate_commits(now);
 }
@@ -813,10 +938,12 @@ void PbftReplica::on_view_change(Clock::time_point now, const ViewChange& m) {
     return;
   }
   if (m.last_committed_seq != 0 &&
-      (m.committed.seq != m.last_committed_seq || !verify_commit_proof(m.committed))) {
-    return;  // a committed seq nobody can prove
+      (m.committed.seq != m.last_committed_seq || !claim_ok(m.committed))) {
+    return;  // a committed seq nobody can prove (nor one of our legacy entries)
   }
-  view_change_rcv_[m.new_view][m.sender_index] = m;
+  if (!store_view_change(m)) {
+    return;  // the sender already voted for a later view
+  }
 
   // Liveness amplification: once more than 1/3 of weight has voted to move to a
   // view beyond ours, join it even if our own timer has not fired.
@@ -893,7 +1020,7 @@ void PbftReplica::on_new_view(Clock::time_point now, const NewView& m) {
                  vc.committed.req_digest == m.base.req_digest &&
                  vc.committed.result_digest == m.base.result_digest;
         });
-    if (!m.has_base || m.base.seq != top || !named || !verify_commit_proof(m.base)) {
+    if (!m.has_base || m.base.seq != top || !named || !claim_ok(m.base)) {
       return;
     }
   }
@@ -941,6 +1068,7 @@ void PbftReplica::on_carried_request(Clock::time_point now, const CarriedRequest
 // --- dispatch / timing -----------------------------------------------------
 
 void PbftReplica::tick(Clock::time_point now) {
+  update_timer(now);  // arms it for a view resumed after a restart (set_persistence)
   if (timer_armed_ && now >= timer_deadline_) {
     trigger_view_change(now, std::max(view_, last_vc_sent_view_) + 1);
   }

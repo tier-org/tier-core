@@ -564,7 +564,8 @@ class Node {
   [[nodiscard]] bool verify_cached(const tier::core::PeerInfo& p);
   // Whether a stale record for `id` may be answered by pushing our newer copy
   // now: at most once per kPushbackInterval per id, so N neighbors relaying the
-  // same stale version do not trigger N broadcasts of ours.
+  // same stale version do not trigger N broadcasts of ours, and at most
+  // kMaxPushbacksPerSecond in all, so stale records for many ids do not either.
   [[nodiscard]] bool pushback_due(const tier::core::PeerId& id,
                                   std::chrono::steady_clock::time_point now);
   // True when `p` carries exactly the owner-signed content (key, signature and
@@ -759,6 +760,9 @@ class Node {
   // pushback_due); entries older than the interval are pruned each poll.
   std::map<tier::core::PeerId, std::chrono::steady_clock::time_point>
       pushed_back_at_;
+  // All pushbacks in the current one-second window (kMaxPushbacksPerSecond).
+  std::chrono::steady_clock::time_point pushback_window_start_{};
+  std::size_t pushbacks_in_window_ = 0;
   // Records changed this poll, flushed as a single rumor message to neighbors at
   // the end of poll() and then cleared.
   std::vector<tier::core::PeerInfo> rumor_queue_;

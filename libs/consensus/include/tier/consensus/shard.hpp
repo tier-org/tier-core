@@ -65,8 +65,9 @@ class Shard {
   Shard& operator=(Shard&&) = delete;
   ~Shard() = default;
 
-  void submit(Clock::time_point now, ByteSpan request) {
-    replica_->submit(now, request);
+  // True when the request was queued now (see PbftReplica::submit).
+  bool submit(Clock::time_point now, ByteSpan request) {
+    return replica_->submit(now, request);
   }
   void tick(Clock::time_point now) { replica_->tick(now); }
   bool handle(Clock::time_point now, std::uint16_t from, ByteSpan msg) {
@@ -98,6 +99,8 @@ class Shard {
   // from the certified one): the shard's state is no longer known to be right
   // or persisted, so the owner should stop rather than keep ordering money.
   [[nodiscard]] bool persist_ok() const noexcept { return persist_ok_; }
+  // Why persist_ok() turned false (empty while it is true).
+  [[nodiscard]] const char* halt_reason() const noexcept { return halt_reason_; }
 
   // --- Catch-up (design section 6) -----------------------------------------
 
@@ -144,6 +147,7 @@ class Shard {
   CommitHook on_commit_;
   void record(CommittedResult cr);
   bool persist_ok_ = true;
+  const char* halt_reason_ = "";
   std::unique_ptr<PbftReplica> replica_;  // constructed last; its hooks capture this
 };
 

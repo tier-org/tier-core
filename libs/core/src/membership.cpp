@@ -75,23 +75,32 @@ bool Membership::apply(const PeerInfo& update) {
     return false;
   }
 
+  // A signed update is the owner's whole record: taken as it is. Its
+  // signature covers roles, incarnation, addresses and version, so filling any
+  // of them from the old record would leave a record its signature does not
+  // match (refused wherever it is relayed) or, worse, pair a new signature
+  // with addresses the owner no longer asserts.
+  if (!update.signature.empty()) {
+    it->second = update;
+    return true;
+  }
+  // An unsigned report (liveness only, built locally): it cannot change what
+  // the owner signed. At the same incarnation only the liveness moves and the
+  // record stays verifiable; a higher incarnation without a signature keeps
+  // what is known but is no longer signed (the owner's next record is).
+  if (update.incarnation == it->second.incarnation) {
+    it->second.liveness = update.liveness;
+    return true;
+  }
   PeerInfo merged = update;
-  // Do not drop known dial addresses because a liveness-only update omitted them.
   if (merged.addresses.empty()) {
     merged.addresses = it->second.addresses;
   }
-  // Likewise keep a known version when an update carries none (an older peer or
-  // a liveness-only report), rather than blanking it.
   if (merged.version.empty()) {
     merged.version = it->second.version;
   }
-  // Keep the owner's public key and signature when an update omits them, so a
-  // record stays verifiable after a liveness-only merge. A real signed update
-  // always carries its own, so this only fills in for an unsigned report.
-  if (merged.signature.empty()) {
-    merged.public_key = it->second.public_key;
-    merged.signature = it->second.signature;
-  }
+  merged.public_key = it->second.public_key;
+  merged.signature.clear();
   it->second = std::move(merged);
   return true;
 }

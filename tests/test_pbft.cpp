@@ -1014,6 +1014,83 @@ void test_committed_claim_needs_proof() {
 
 }  // namespace
 
+// C2: the prepared value is on record before the Commit goes out, and the
+// record round-trips its encoding.
+void test_prepared_persisted() {
+  Harness h(4);
+  std::vector<cns::PersistedVotes> kept;
+  h.reps[1]->set_persistence(
+      [&](const cns::PersistedVotes& v) {
+        kept.push_back(v);
+        return true;
+      },
+      std::nullopt);
+  const std::vector<Byte> req = be64_bytes(5);
+  const Digest256 rd = sha_req(req);
+  const Digest256 res = result_of(0, 5);
+  h.reps[1]->handle(h.now, 0, sign_preprepare(h, 0, 0, 1, req, res));
+  check(!kept.empty() && kept.back().vote_view == 0 && kept.back().vote_seq == 1 &&
+            !kept.back().prepared,
+        "the Prepare's (view, seq) is kept before it is sent");
+  h.reps[1]->handle(h.now, 0, sign_prepare(h, 0, 0, 1, rd, res));
+  h.reps[1]->handle(h.now, 2, sign_prepare(h, 2, 0, 1, rd, res));
+  check(!kept.empty() && kept.back().prepared && kept.back().prepared->seq == 1 &&
+            kept.back().prepared_request == req,
+        "the prepared certificate and request are kept before the Commit");
+  if (!kept.empty()) {
+    const auto enc = cns::encode_persisted_votes(kept.back());
+    const auto dec = cns::decode_persisted_votes(ByteSpan(enc.data(), enc.size()));
+    check(dec && cns::encode_persisted_votes(*dec) == enc && dec->prepared_request == req,
+          "the record round-trips");
+  }
+  // A write that fails withholds the message.
+  Harness g(4);
+  g.reps[1]->set_persistence([](const cns::PersistedVotes&) { return false; }, std::nullopt);
+  g.reps[1]->handle(g.now, 0, sign_preprepare(g, 0, 0, 1, req, res));
+  bool sent = false;
+  for (const auto& m : g.bus) {
+    sent = sent || m.from == 1;
+  }
+  check(!sent, "nothing is sent when the record cannot be written");
+}
+
+// C5: a faulty member naming many future views (view-changes, Prepares and
+// Commits, all validly signed) cannot grow what a replica holds: one
+// view-change per sender, and Prepares/Commits for its view and the next only.
+void test_future_views_bounded() {
+  Harness h(4);
+  const Digest256 rd = sha_req(be64_bytes(1));
+  const Digest256 res = result_of(0, 1);
+  for (std::uint64_t v = 1; v <= 500; ++v) {
+    cns::ViewChange vc;
+    vc.committee_number = h.committee.number;
+    vc.committee_hash = tier::codec::committee_version_hash(h.committee);
+    vc.new_view = v;
+    vc.sender_index = 3;
+    const std::vector<Byte> s = h.ids[3].signer().sign(cns::viewchange_signing_input(vc));
+    std::copy(s.begin(), s.end(), vc.sig.begin());
+    h.reps[1]->handle(h.now, 3, cns::encode_view_change(vc));
+    h.reps[1]->handle(h.now, 3, sign_prepare(h, 3, v, 1, rd, res));
+    h.reps[1]->handle(h.now, 3, sign_commit(h, 3, v, 1, rd, res));
+  }
+  check(h.reps[1]->held_messages() <= 3,
+        "future views from one member: one view-change, Prepares/Commits only near our view");
+  // An older view-change from the same member after a later one is not taken.
+  cns::ViewChange old;
+  old.committee_number = h.committee.number;
+  old.committee_hash = tier::codec::committee_version_hash(h.committee);
+  old.new_view = 2;
+  old.sender_index = 3;
+  const std::vector<Byte> os = h.ids[3].signer().sign(cns::viewchange_signing_input(old));
+  std::copy(os.begin(), os.end(), old.sig.begin());
+  const std::size_t before = h.reps[1]->held_messages();
+  h.reps[1]->handle(h.now, 3, cns::encode_view_change(old));
+  check(h.reps[1]->held_messages() == before, "an older view-change after a later one is dropped");
+  // The committee still works.
+  h.submit_all(be64_bytes(1));
+  check(h.reps[0]->last_committed_seq() == 1, "the committee still commits");
+}
+
 int main() {
   (void)std::setvbuf(stdout, nullptr, _IOLBF, 0);
   test_codec_roundtrip();
@@ -1030,6 +1107,8 @@ int main() {
   test_committee_sizes();
   test_new_view_carry_enforced();
   test_committed_claim_needs_proof();
+  test_future_views_bounded();
+  test_prepared_persisted();
   // A view change with large requests, the committee small to its largest:
   // the bound on a request must not depend on the number of validators.
   struct LargeRun {

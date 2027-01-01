@@ -316,6 +316,7 @@ void WebServer::serve() {
   pollfd listener_poll{};
   listener_poll.fd = listener_;
   listener_poll.events = POLLIN;
+  int accept_backoff_ms = 0;  // 0 while accept() succeeds
   while (!stop_requested_.load()) {
     const int ready = ::poll(&listener_poll, 1, 500);
     if (ready < 0) {
@@ -331,10 +332,22 @@ void WebServer::serve() {
     if ((listener_poll.revents & POLLIN) == 0) continue;
     const Socket client(::accept(listener_, nullptr, nullptr));
     if (client.fd() < 0) {
-      if (errno == EINTR) continue;
-      std::perror("web: accept");
-      return;
+      const int err = errno;
+      if (err == EINTR || err == EAGAIN || err == EWOULDBLOCK) continue;
+      if (err == EBADF || err == EINVAL || err == ENOTSOCK) {
+        std::perror("web: accept");
+        return;  // the listener itself is gone: nothing to retry
+      }
+      // Transient (out of descriptors or memory, an aborted connection):
+      // back off and keep serving rather than stop the dashboard for good.
+      if (accept_backoff_ms == 0) {
+        std::fprintf(stderr, "web: accept: %s - retrying\n", std::strerror(err));
+      }
+      accept_backoff_ms = std::min(accept_backoff_ms == 0 ? 50 : accept_backoff_ms * 2, 1000);
+      std::this_thread::sleep_for(std::chrono::milliseconds(accept_backoff_ms));
+      continue;
     }
+    accept_backoff_ms = 0;
     serve_request(client.fd(), store_, dashboard_config_);
   }
 }

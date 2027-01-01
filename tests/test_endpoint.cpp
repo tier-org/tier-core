@@ -122,6 +122,37 @@ int main() {
   }
   check(outcome_of(3) == 0, "a frame for a closed connection is reported undelivered");
 
+  // N10: under load a new handshake first proves its address with a Retry
+  // (here forced from the first connection) and then completes as before; a
+  // source past its share is refused.
+  {
+    const auto sid = tier::crypto::NodeIdentity::generate();
+    const auto cid = tier::crypto::NodeIdentity::generate();
+    const auto cid2 = tier::crypto::NodeIdentity::generate();
+    tier::net::Endpoint srv(sid, "127.0.0.1", 0);
+    tier::net::Endpoint cli(cid, "127.0.0.1", 0);
+    tier::net::Endpoint cli2(cid2, "127.0.0.1", 0);
+    srv.set_admission_limits(0, 1);
+    int srv_handshakes = 0;
+    srv.on_handshake([&](tier::net::ConnId, bool, const tier::net::PeerId&) { ++srv_handshakes; });
+    cli.connect("127.0.0.1", srv.local_port());
+    for (int i = 0; i < 4000 && (cli.completed_handshakes() == 0 || srv_handshakes == 0); ++i) {
+      cli.poll(5);
+      srv.poll(5);
+    }
+    check(srv.retries_sent() >= 1, "retry: the server asked the client to prove its address");
+    check(cli.completed_handshakes() == 1 && srv_handshakes == 1,
+          "retry: the handshake completes after the Retry");
+    cli2.connect("127.0.0.1", srv.local_port());
+    for (int i = 0; i < 400; ++i) {
+      cli.poll(5);
+      cli2.poll(5);
+      srv.poll(5);
+    }
+    check(cli2.completed_handshakes() == 0 && srv_handshakes == 1,
+          "per source: a second connection from the same address past its share is refused");
+  }
+
   if (g_failures == 0) {
     std::puts("ok");
     return 0;

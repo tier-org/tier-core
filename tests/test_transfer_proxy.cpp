@@ -446,6 +446,51 @@ void test_shard_submit() {
   check(none.finished && !none.ok, "unreachable committee reported");
 }
 
+// C7: a module-state answer reports a seq that more than a third of the
+// weight reaches, not the highest one any agreeing member claims.
+void test_query_seq_not_inflated() {
+  const auto c = make_committee();
+  const auto& me = c.ids[3];
+  tier::net::Node client(
+      NodeIdentity::from_seed(tier::crypto::ByteSpan(me.seed().data(), me.seed().size())),
+      tier::core::role_bit(tier::core::Role::validator), "127.0.0.1", 0, {}, kNetwork);
+  tier::node::TransferProxy proxy(client, c.version);
+  tier::crypto::Digest256 mda{};
+  mda.fill(0x5A);
+  const std::vector<Byte> state = {1, 2, 3};
+  const auto answer = [&](std::span<const Byte> nonce, std::uint64_t seq) {
+    std::vector<Byte> a(nonce.begin(), nonce.end());
+    a.insert(a.end(), mda.begin(), mda.end());
+    for (int sh = 56; sh >= 0; sh -= 8) {
+      a.push_back(static_cast<Byte>(seq >> sh));
+    }
+    a.insert(a.end(), state.begin(), state.end());
+    return a;
+  };
+  std::vector<Byte> nonce;
+  proxy.set_local_state([&](std::span<const Byte> n, std::span<const Byte>) {
+    nonce.assign(n.begin(), n.end());
+    return std::optional<std::vector<Byte>>(answer(n, 5));
+  });
+  bool finished = false;
+  std::uint64_t got_seq = 0;
+  std::vector<Byte> got;
+  proxy.query_module(mda, {0x01}, [&](bool ok, std::uint64_t seq, std::vector<Byte> st) {
+    finished = ok;
+    got_seq = seq;
+    got = std::move(st);
+  });
+  check(!finished && nonce.size() == 8, "one answer (our own) is not yet enough");
+  // Member 0 agrees on the state but claims a far later seq.
+  const auto d = tier::crypto::sha256(
+      tier::crypto::ByteSpan(c.ids[0].public_key().data(), c.ids[0].public_key().size()));
+  tier::core::PeerId m0{};
+  std::copy(d.begin(), d.end(), m0.begin());
+  proxy.on_shard_state(m0, answer(nonce, 1000000000));
+  check(finished && got == state, "two agreeing answers of four (> 1/3) settle the query");
+  check(got_seq == 5, "the seq is one more than a third of the weight reaches, not a lone claim");
+}
+
 void test_split_host_port() {
   const auto v4 = tier::node::split_host_port("10.0.0.1:7777");
   check(v4 && v4->first == "10.0.0.1" && v4->second == 7777, "ipv4 split");
@@ -466,6 +511,7 @@ int main() {
   test_refusals();
   test_local_vote();
   test_shard_submit();
+  test_query_seq_not_inflated();
   if (g_failures == 0) {
     std::puts("transfer_proxy: all checks passed");
   }

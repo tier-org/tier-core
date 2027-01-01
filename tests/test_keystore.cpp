@@ -90,6 +90,23 @@ void test_tamper() {
   }
 }
 
+// W9: a file asking for more than kMaxIterations is refused at once (it
+// would otherwise spin the CPU for hours before failing).
+void test_iterations_capped() {
+  const auto id = tier::crypto::NodeIdentity::generate();
+  const auto doc = tier::keystore::encrypt("dave", id.seed(), "pw");
+  std::string s = to_str(doc);
+  const std::string field = "\"iter\":" + std::to_string(tier::keystore::kDefaultIterations);
+  const auto pos = s.find(field);
+  check(pos != std::string::npos, "found iter field");
+  if (pos != std::string::npos) {
+    s.replace(pos, field.size(), "\"iter\":4294967295");
+    const std::vector<Byte> huge(s.begin(), s.end());
+    check(!tier::keystore::decrypt(huge, "pw").has_value(),
+          "an iteration count past the cap is refused");
+  }
+}
+
 void test_malformed() {
   const std::string junk = "not a keystore at all";
   const std::vector<Byte> b(junk.begin(), junk.end());
@@ -135,6 +152,7 @@ int main() {
   test_wrong_passphrase();
   test_tamper();
   test_malformed();
+  test_iterations_capped();
   test_distinct_ciphertexts();
   test_label_named_like_a_field();
   if (g_failures == 0) {

@@ -31,6 +31,11 @@ class Store {
   // (`quota_key`), this much per member: a stolen member key fills its own
   // share only.
   static constexpr std::uint64_t kMaxSignerBytes = std::uint64_t{32} << 20;
+  // All charged records together, whatever their recipients: recipient ids
+  // cost nothing to make (a message record is not authenticated), so the
+  // per-recipient quota alone does not bound the disk. Past it a charged put
+  // is refused as full until records expire or go.
+  static constexpr std::uint64_t kMaxChargedBytes = std::uint64_t{4} << 30;
   static constexpr std::uint64_t kTombstoneTtl = kMaxTtl + std::uint64_t{24} * 3600;
 
   // "" opens a private in-memory database (tests).
@@ -50,6 +55,9 @@ class Store {
   PutResult put(const Record& r, const std::vector<Digest256>& coins, std::uint64_t now,
                 bool charged = true, ByteSpan quota_key = {});
   [[nodiscard]] bool has(const Digest256& id) const;
+  // Lower the store-wide bound on charged bytes (tests; kMaxChargedBytes by
+  // default).
+  void set_max_charged_bytes(std::uint64_t max) noexcept { max_charged_ = max; }
 
   // The recipient's live records after sequence number `from`, one page.
   [[nodiscard]] Page get(const Digest256& recipient, std::uint64_t from,
@@ -107,7 +115,14 @@ class Store {
   // A tombstone for `id` (a record, or a spent coin) with `proof`.
   void record_tomb(const Digest256& id, const Digest256& recipient, std::uint64_t now,
                    ByteSpan proof);
+  // Charged bytes held, summed at most once a minute and counted up on every
+  // charged put in between (what goes meanwhile is found at the next sum, so
+  // it only ever over-counts).
+  std::uint64_t charged_total(std::uint64_t now);
   sqlite3* db_ = nullptr;
+  std::uint64_t max_charged_ = kMaxChargedBytes;
+  std::optional<std::uint64_t> charged_total_;
+  std::uint64_t charged_total_at_ = 0;
 };
 
 }  // namespace tier::keeper

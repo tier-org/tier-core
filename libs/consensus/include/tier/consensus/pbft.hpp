@@ -87,7 +87,8 @@ class PbftReplica {
   // queued (it could never be ordered, and a queued request keeps the
   // view-change timer running), nor is one past the queue's memory bound
   // (kMaxQueue / kMaxQueueBytes: back-pressure, the client resubmits).
-  void submit(Clock::time_point now, ByteSpan request);
+  // True when it was queued now.
+  bool submit(Clock::time_point now, ByteSpan request);
 
   // Bound on the pending queue of one replica (memory, not throughput).
   static constexpr std::size_t kMaxQueue = 65536;
@@ -117,9 +118,43 @@ class PbftReplica {
 
   // A quorum of distinct members' valid Commit signatures and result votes.
   [[nodiscard]] bool verify_commit_proof(const CommitProof& p) const;
+  // Keep what this replica says durably before it says it (PersistedVotes):
+  // `persist` returns false when it cannot, and the message is then withheld.
+  // `restored` is what a previous run kept: this replica resumes in that view,
+  // casts no second slot vote at that (view, seq) or an earlier view of it, and
+  // carries the value it prepared there in a view change. A view above 0 is
+  // rejoined through its NewView (or the next view change), as the carried
+  // value it set is not known after the restart.
+  using PersistFn = std::function<bool(const PersistedVotes&)>;
+  void set_persistence(PersistFn persist, const std::optional<PersistedVotes>& restored);
+
+  // Entries this replica committed before commit proofs were kept (a log
+  // written by an older release), up to `legacy_head`: `lookup(seq)` gives the
+  // request and result digests it committed there. Such a seq is claimed in a
+  // view change without a proof (empty commits, view 0), and a claim of one is
+  // taken when it matches this replica's own entry at that seq: it committed
+  // that entry itself, so the claim is true. Only ever seqs at or below this
+  // replica's own legacy head, never a higher one.
+  struct LegacyEntry {
+    tier::crypto::Digest256 req_digest{};
+    tier::crypto::Digest256 result_digest{};
+  };
+  using LegacyFn = std::function<std::optional<LegacyEntry>(std::uint64_t seq)>;
+  void set_legacy(std::uint64_t legacy_head, LegacyFn lookup) {
+    legacy_head_ = legacy_head;
+    legacy_ = std::move(lookup);
+  }
+  // The claim of last_committed_ from the legacy log, if it is a legacy seq.
+  [[nodiscard]] std::optional<CommitProof> own_legacy_claim() const;
+  // A claim without commits that names this replica's own legacy entry.
+  [[nodiscard]] bool legacy_claim_ok(const CommitProof& c) const;
+  // A committed claim this replica takes: a valid proof, or a legacy one.
+  [[nodiscard]] bool claim_ok(const CommitProof& c) const {
+    return verify_commit_proof(c) || legacy_claim_ok(c);
+  }
   // Whether the last committed seq has no proof here (it then sits out view
   // changes): catch-up asks a peer for it.
-  [[nodiscard]] bool needs_commit_proof() const noexcept { return !can_prove_committed(); }
+  [[nodiscard]] bool needs_commit_proof() const { return !can_prove_committed(); }
   // Keep `p` as the proof of the last committed seq, learned after the commit
   // (catch-up): only for that seq, with the request digest committed there, and
   // when it verifies. The caller checks the result digest against its log.
@@ -130,6 +165,14 @@ class PbftReplica {
   }
 
   [[nodiscard]] std::uint64_t view() const noexcept { return view_; }
+  // Prepares, Commits and view-changes held from peers (bounded: tests).
+  [[nodiscard]] std::size_t held_messages() const {
+    std::size_t n = prepares_.size() + commits_.size();
+    for (const auto& [v, by] : view_change_rcv_) {
+      n += by.size();
+    }
+    return n;
+  }
   [[nodiscard]] std::uint64_t last_committed_seq() const noexcept {
     return last_committed_;
   }
@@ -180,9 +223,10 @@ class PbftReplica {
   bool commit_from_proof(const CommitProof& p);
   // Whether this replica can prove its last committed seq (or it is 0): only
   // then does it take part in a view change.
-  [[nodiscard]] bool can_prove_committed() const noexcept {
+  [[nodiscard]] bool can_prove_committed() const {
     return last_committed_ == 0 ||
-           (last_commit_proof_ && last_commit_proof_->seq == last_committed_);
+           (last_commit_proof_ && last_commit_proof_->seq == last_committed_) ||
+           own_legacy_claim().has_value();
   }
   void reset_slot();
   void drop_committed_from_queue(const tier::crypto::Digest256& req_digest);
@@ -241,6 +285,18 @@ class PbftReplica {
   std::uint64_t view_ = 0;
   std::uint64_t last_committed_ = 0;  // 0 = nothing committed; first seq is 1
   std::optional<CommitProof> last_commit_proof_;  // proof of last_committed_
+  std::uint64_t legacy_head_ = 0;                 // set_legacy
+  PersistFn persist_;                             // set_persistence
+  std::uint64_t vote_view_ = 0;                   // the last slot vote said
+  std::uint64_t vote_seq_ = 0;                    // (0: none)
+  std::uint64_t forbidden_view_ = 0;              // restored: no slot vote at
+  std::uint64_t forbidden_seq_ = 0;               // this seq up to this view
+  // Record a slot vote at (view_, active_seq()) durably before it is sent:
+  // false if it cannot be (restored restriction, or the write failed).
+  bool record_vote();
+  // Write the current PersistedVotes; true when there is no persistence.
+  bool persist_votes();
+  LegacyFn legacy_;
   bool awaiting_new_view_ = false;
 
   // Active slot (seq == active_seq()) for the current view.
@@ -288,6 +344,13 @@ class PbftReplica {
 
   // View-change votes, keyed by new_view then sender.
   std::map<std::uint64_t, std::map<std::uint16_t, ViewChange>> view_change_rcv_;
+  // Record a received (or our own) view-change: false if its sender already
+  // voted for a later view. Keeps one per sender and none behind view_.
+  bool store_view_change(const ViewChange& vc);
+  // Prepares and Commits are kept for our view and the next only (one that
+  // arrives before the NewView that starts it): bounded whatever views a
+  // faulty member names.
+  static constexpr std::uint64_t kViewLookahead = 1;
   std::uint64_t last_vc_sent_view_ = 0;
   std::uint64_t new_view_built_ = 0;  // highest view I built a NewView for (as leader)
 

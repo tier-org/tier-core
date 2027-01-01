@@ -498,6 +498,12 @@ std::string KeeperService::accept(const kp::Record& r, bool from_keeper) {
       }
       break;
     case kp::RecordType::utxo: {
+      // Kept until its coins are spent, never on a clock: a copy seen in
+      // transit put with a short expiry would otherwise drop it (and the id
+      // leaves the expiry out, so the recipient's own put would be refused).
+      if (r.expires != 0) {
+        return "a utxo record is kept until its coins are spent (expiry must be 0)";
+      }
       coins = recipient_coins(r);
       if (coins.empty()) {
         return "not a certified transfer paying the recipient";

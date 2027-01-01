@@ -360,19 +360,35 @@ void TransferProxy::add_answer(std::list<QueryJob>::iterator job,
   const std::uint64_t needed = total_weight_ / 3 + 1;
   std::uint64_t agree = 0;
   const auto& mine = job->answers[from];
-  std::uint64_t top_seq = 0;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> seqs;  // (seq, weight)
   for (const auto& [member, ans] : job->answers) {
     if (ans.second == mine.second) {
       const auto w = weight_of_.find(member);
-      agree += w != weight_of_.end() ? w->second : 0;
-      top_seq = std::max(top_seq, ans.first);
+      const std::uint64_t wt = w != weight_of_.end() ? w->second : 0;
+      agree += wt;
+      seqs.emplace_back(ans.first, wt);
     }
   }
   if (agree >= needed) {
+    // The seq is not part of the agreement (replicas at different seqs can
+    // hold the same answer): report the highest one that more than a third
+    // of the weight reaches, so at least one honest replica stands behind it
+    // - never a lone member's claim.
+    std::sort(seqs.begin(), seqs.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::uint64_t vouched = 0;
+    std::uint64_t reached = 0;
+    for (const auto& [sq, wt] : seqs) {
+      reached += wt;
+      if (reached >= needed) {
+        vouched = sq;
+        break;
+      }
+    }
     StateDone done = std::move(job->done);
     std::vector<Byte> result = mine.second;
     query_jobs_.erase(job);
-    done(true, top_seq, std::move(result));
+    done(true, vouched, std::move(result));
   }
 }
 

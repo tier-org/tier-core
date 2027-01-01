@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -48,6 +49,9 @@ class GatewayListener {
   static constexpr std::size_t kMaxConnections = 64;
   static constexpr std::size_t kMaxConnectionsPerUid = 8;
   static constexpr std::size_t kMaxQueued = std::size_t{16} << 20;
+  // A connection the daemon has not marked authenticated (trust()) within this
+  // is closed: a silent or stalled client must not hold one of the slots.
+  static constexpr std::chrono::milliseconds kAuthTimeout{10000};
 
   explicit GatewayListener(std::string path);
   ~GatewayListener();
@@ -66,6 +70,12 @@ class GatewayListener {
 
   // Request that connection `id` be closed once its pending writes have drained.
   void close(ConnId id);
+
+  // The client on `id` has authenticated: it is no longer subject to
+  // kAuthTimeout.
+  void trust(ConnId id);
+  // Test-only: a shorter kAuthTimeout.
+  void set_auth_timeout(std::chrono::milliseconds t) noexcept { auth_timeout_ = t; }
 
   [[nodiscard]] std::size_t connection_count() const noexcept {
     return conns_.size();
@@ -88,6 +98,8 @@ class GatewayListener {
     bool want_close = false;     // close after wbuf drains
     bool overflow = false;       // kMaxQueued passed: dropped on the next poll
     std::uint32_t uid = 0;       // the peer's local uid (SO_PEERCRED)
+    bool trusted = false;        // trust(): authenticated
+    std::chrono::steady_clock::time_point accepted_at{};
   };
 
   void drop(ConnId id, const OnClose& on_close);
@@ -95,6 +107,7 @@ class GatewayListener {
   int fd_ = -1;
   std::string path_;
   ConnId next_id_ = 1;
+  std::chrono::milliseconds auth_timeout_ = kAuthTimeout;
   std::unordered_map<ConnId, Conn> conns_;
 };
 

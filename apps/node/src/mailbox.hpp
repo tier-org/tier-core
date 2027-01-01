@@ -31,6 +31,10 @@ struct MailboxLimits {
   std::uint64_t max_bytes = std::uint64_t{64} << 20;
   // Queued messages per recipient.
   std::uint64_t max_messages = 10000;
+  // Queued bytes for all recipients together: anyone on the network can send
+  // to a registered client, and there may be max_clients of them, so the
+  // per-recipient bound alone does not bound the disk.
+  std::uint64_t max_total_bytes = std::uint64_t{4} << 30;
   // A queued message older than this is dropped (purge_expired).
   std::uint64_t ttl_seconds = std::uint64_t{30} * 24 * 3600;
   // Client records (Register), and separately delegations (Delegate), kept on
@@ -136,8 +140,14 @@ class MailboxStore {
 
  private:
   explicit MailboxStore(sqlite3* db) : db_(db) {}
+  // Bytes queued for everyone, summed at most once a minute and counted up on
+  // each enqueue in between (what goes meanwhile shows at the next sum, so it
+  // only over-counts).
+  std::uint64_t total_bytes();
   sqlite3* db_ = nullptr;
   MailboxLimits limits_;
+  std::optional<std::uint64_t> total_bytes_;
+  std::int64_t total_bytes_at_ = 0;
 };
 
 }  // namespace tier::node
