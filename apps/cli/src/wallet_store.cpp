@@ -803,6 +803,21 @@ bool WalletStore::put_ms_item(const MultisigItem& item, bool replace) {
   return ok;
 }
 
+std::vector<std::string> WalletStore::ms_item_mdas(const std::string& kind) const {
+  std::vector<std::string> out;
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_, "SELECT DISTINCT mda FROM ms_items WHERE kind=?1 ORDER BY mda", -1, &st,
+                         nullptr) != SQLITE_OK) {
+    return out;
+  }
+  bind_text(st, 1, kind);
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    out.push_back(column_text(st, 0));
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
 std::vector<MultisigItem> WalletStore::ms_items(const std::string& mda, const std::string& kind,
                                                 const std::string& subject) const {
   std::vector<MultisigItem> out;

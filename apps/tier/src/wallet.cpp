@@ -1223,8 +1223,8 @@ namespace {
 // each kept registry answer and each added multisig); true when it knows none.
 bool signer_known_anywhere(const tier::cli::WalletStore& store, const std::string& key_hex) {
   std::set<std::string> mdas;
-  for (const auto& it : store.ms_items("", "R")) {
-    mdas.insert(it.mda);
+  for (auto& mda : store.ms_item_mdas("R")) {
+    mdas.insert(std::move(mda));
   }
   for (const auto& m : store.multisigs()) {
     mdas.insert(m.mda);
@@ -1238,6 +1238,76 @@ bool signer_known_anywhere(const tier::cli::WalletStore& store, const std::strin
     }
   }
   return !any;
+}
+
+// 64 hex into a key; false if it is not that.
+bool key_of_hex(const std::string& h, tier::crypto::Ed25519PublicKey& out) {
+  if (h.size() != out.size() * 2) {
+    return false;
+  }
+  const auto nibble = [](char ch) -> int {
+    if (ch >= '0' && ch <= '9') {
+      return ch - '0';
+    }
+    if (ch >= 'a' && ch <= 'f') {
+      return ch - 'a' + 10;
+    }
+    if (ch >= 'A' && ch <= 'F') {
+      return ch - 'A' + 10;
+    }
+    return -1;
+  };
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    const int hi = nibble(h[2 * i]);
+    const int lo = nibble(h[(2 * i) + 1]);
+    if (hi < 0 || lo < 0) {
+      return false;
+    }
+    out[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+// Whether a vote is signed by a signer of the multisig of the proposal it
+// names, under any signer set this wallet knows for it (a registry answer it
+// kept, or the one it was added with). True when it knows neither the proposal
+// nor a signer set: a vote may arrive before the proposal and is then kept.
+bool vote_signed_by_signer(const tier::crypto::Digest256& network_id,
+                           const tier::cli::WalletStore& store, const ms::Vote& v) {
+  // Proposals are kept under their multisig; votes name only the subject.
+  std::vector<std::string> mdas;
+  for (auto& mda : store.ms_item_mdas("P")) {
+    if (!store.ms_items(mda, "P", hex_of(v.subject)).empty()) {
+      mdas.push_back(std::move(mda));
+    }
+  }
+  bool judged = false;
+  for (const auto& mda : mdas) {
+    for (const auto& it : store.ms_items(mda, "R")) {
+      const auto cv = ms::decode_config_view(tier::crypto::ByteSpan(it.data.data(), it.data.size()));
+      if (cv && *cv && hex_of((*cv)->mda) == mda) {
+        judged = true;
+        if (ms::vote_valid(network_id, v, (*cv)->signers)) {
+          return true;
+        }
+      }
+    }
+    if (const auto m = store.multisig_by_mda(mda)) {
+      ms::SignerConfig c;
+      c.threshold = m->threshold;
+      bool parsed = true;
+      for (const auto& k : m->members) {
+        parsed = parsed && key_of_hex(k, c.members.emplace_back());
+      }
+      if (parsed) {  // a malformed local record is not judged by
+        judged = true;
+        if (ms::vote_valid(network_id, v, c)) {
+          return true;
+        }
+      }
+    }
+  }
+  return !judged;
 }
 
 }  // namespace
@@ -1303,6 +1373,9 @@ bool store_coordination(Wallet& w, const std::vector<std::uint8_t>& parcel, std:
     case ms::kTagVote: {
       const auto v = ms::decode_vote(parcel);
       if (!v) {
+        return false;
+      }
+      if (!vote_signed_by_signer(w.genesis.committee.network_id, w.store, *v)) {
         return false;
       }
       item.kind = "V";

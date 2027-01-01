@@ -280,7 +280,7 @@ target_link_libraries(test_control PRIVATE tier::core tier::options)
 add_test(NAME control COMMAND test_control)
 
 add_executable(test_send_queue test_send_queue.cpp)
-target_link_libraries(test_send_queue PRIVATE tier::options)
+target_link_libraries(test_send_queue PRIVATE tier::options tier::core)
 target_include_directories(test_send_queue PRIVATE
   "${CMAKE_SOURCE_DIR}/libs/net/include")
 add_test(NAME send_queue COMMAND test_send_queue)

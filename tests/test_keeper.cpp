@@ -68,6 +68,23 @@ void test_records() {
   bad[0] = 9;
   check(!kp::decode_record(ByteSpan(bad.data(), bad.size())), "unknown record type refused");
 
+  // What expiry a client may ask for.
+  const std::uint64_t now = 1000000;
+  const auto ok = [&](kp::RecordType t, std::uint64_t expires) {
+    auto x = r;
+    x.type = t;
+    x.expires = expires;
+    return *kp::expiry_error(x, now) == '\0';
+  };
+  check(ok(kp::RecordType::utxo, 0), "a utxo record kept until spent is taken");
+  check(!ok(kp::RecordType::utxo, now + 60), "a utxo record with an expiry is refused");
+  check(!ok(kp::RecordType::utxo, now + kp::kMaxTtl), "even a long one");
+  check(ok(kp::RecordType::message, now + kp::kMaxTtl) && ok(kp::RecordType::proposal, now + 1),
+        "a message / proposal expiring within 30 days is taken");
+  check(!ok(kp::RecordType::message, 0) && !ok(kp::RecordType::proposal, now) &&
+            !ok(kp::RecordType::message, now + kp::kMaxTtl + 1),
+        "a message / proposal without an expiry, expired, or past 30 days is refused");
+
   const auto g = kp::encode_genesis_data(513);
   check(kp::decode_genesis_data(ByteSpan(g.data(), g.size())) == std::optional<std::uint16_t>(513),
         "genesis data round-trips");

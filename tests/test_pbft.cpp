@@ -1043,6 +1043,29 @@ void test_prepared_persisted() {
     check(dec && cns::encode_persisted_votes(*dec) == enc && dec->prepared_request == req,
           "the record round-trips");
   }
+  // A replica restarted into a later view than the one it came up in waits for
+  // that view's NewView. With nothing arriving (an idle shard, or a leader that
+  // is gone), its own timer must still move it on: tick arms it, no message
+  // needed.
+  {
+    Harness r(4);
+    cns::PersistedVotes before_restart;
+    before_restart.view = 3;
+    r.reps[1]->set_persistence([](const cns::PersistedVotes&) { return true; }, before_restart);
+    r.bus.clear();
+    r.reps[1]->tick(r.now);
+    r.now += std::chrono::seconds(10);  // well past the (backed-off) view-change timeout
+    r.reps[1]->tick(r.now);
+    bool moved_on = false;
+    for (const auto& m : r.bus) {
+      if (m.from == 1) {
+        if (const auto vc = cns::decode_view_change(ByteSpan(m.bytes.data(), m.bytes.size()))) {
+          moved_on = moved_on || vc->new_view == 4;
+        }
+      }
+    }
+    check(moved_on, "a replica restarted into a later view and left alone asks for the next one");
+  }
   // A write that fails withholds the message.
   Harness g(4);
   g.reps[1]->set_persistence([](const cns::PersistedVotes&) { return false; }, std::nullopt);

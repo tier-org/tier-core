@@ -413,7 +413,21 @@ void run_multisig(const fs::path& dir) {
   check(!tier::client::store_coordination(*w1, tampered_chunk), "a badly signed chunk refused");
   auto tampered_vote = vote1;
   tampered_vote.back() ^= 1;
-  (void)tier::client::store_coordination(*w1, tampered_vote);
+  check(!tier::client::store_coordination(*w1, tampered_vote),
+        "a vote not signed by the signer it names is not kept");
+  const NodeIdentity vote_stranger = NodeIdentity::generate();
+  check(!tier::client::store_coordination(
+            *w1, ms::encode_vote(ms::Vote{subject, 0, true,
+                                          sign_ms(c.version.network_id, vote_stranger, subject)})),
+        "a stranger's vote on a known proposal is not kept");
+  {
+    // One kept before the signers were known still does not count.
+    const auto tv = ms::decode_vote(tampered_vote);
+    check(tv && w1->store.put_ms_item(tier::cli::MultisigItem{
+                    "", "V", subject_hex,
+                    std::to_string(tv->member) + ":" + tier::client::to_hex(tv->sig), tampered_vote, 1}),
+          "a forged vote kept before the signers were known");
+  }
   const auto full = tier::client::load_proposal(c.version.network_id, w1->store, mda_hex, subject_hex);
   check(full && full->complete && full->payments.size() == 16 &&
             full->payments[0].output.amount == 1200,
@@ -554,6 +568,25 @@ void run_multisig(const fs::path& dir) {
               ms::encode_proposal(copy), 1}),
           "a stranger's copy kept before the signers were known");
     check(tier::client::store_coordination(*w4, proposal), "the fresh wallet holds the proposal");
+    {
+      // A multisig known only from a registry answer (not added): its signers
+      // count as known signers too.
+      const auto outsider = NodeIdentity::generate();
+      tier::crypto::Digest256 other_mda = mod.mda;
+      other_mda[0] ^= 1;
+      const ms::SignerConfig other_signers{1, {outsider.public_key()}};
+      const auto ocfg = ms::encode_registry_config({ms::GenesisInstance{other_mda, other_signers}});
+      tier::state::Instance other_registry(registry_module, tier::crypto::ByteSpan(ocfg.data(), ocfg.size()));
+      const auto answer = ms::answer_query(other_registry.state(), ms::query_config(other_mda));
+      check(answer.has_value() &&
+                w4->store.put_ms_item(tier::cli::MultisigItem{tier::client::to_hex(other_mda), "R", "", "",
+                                                              *answer, 1}),
+            "a registry answer about another multisig kept");
+      check(tier::client::store_coordination(*w4, chunk_by(outsider, other_pays, subject)),
+            "a chunk by a signer known only from a registry answer is kept");
+      check(!tier::client::store_coordination(*w4, chunk_by(stranger, other_pays, subject)),
+            "a stranger's chunk is still not kept");
+    }
     std::size_t to_multisig = 0;
     for (const auto& o : anchor->transfer.body.outputs) {
       if (o.owner.kind == tier::codec::kOwnerKindModule && o.owner.id == mod.mda) {

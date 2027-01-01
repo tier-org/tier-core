@@ -1235,21 +1235,11 @@ void Endpoint::Impl::send(ConnId id, std::span<const Byte> payload, std::uint64_
     outcome(tag, false);
     return;
   }
-  // Classify the message by its leading ControlType byte, in three:
-  //  - SWIM (ping, ack, ping_req, observed_addr): tiny, rides in the reserve,
-  //    and one that overruns even the full cap means a real stall (close);
-  //  - membership gossip: dropped first, a later snapshot carries fresh state;
-  //  - everything else (client and relayed messages, payments, shard and
-  //    keeper traffic): kept once queued, but held to the same budget as
-  //    gossip, so a flood of it is refused (its sender learns it through the
-  //    outcome) instead of taking the reserve or closing the connection.
-  const auto type = payload.empty() ? tier::core::ControlType::ping
-                                    : static_cast<tier::core::ControlType>(payload[0]);
-  const bool is_swim = type == tier::core::ControlType::ping ||
-                       type == tier::core::ControlType::ack ||
-                       type == tier::core::ControlType::ping_req ||
-                       type == tier::core::ControlType::observed_addr;
-  const bool keep_queued = type != tier::core::ControlType::membership;
+  // SWIM rides in the reserve, gossip is dropped first, the rest is kept once
+  // queued but held to the bulk budget (sendq::classify).
+  const auto cls = sendq::classify(payload);
+  const bool is_swim = cls.control;
+  const bool keep_queued = cls.kept;
 
   // Frame the payload first so its size is known for the queue budget.
   std::vector<Byte> framed;

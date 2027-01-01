@@ -3,6 +3,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
+
+#include "tier/core/control.hpp"
 
 // Bound on one connection's outbound send queue, factored out of
 // Endpoint::Impl::send so it can be exercised deterministically. Reliably
@@ -17,8 +20,8 @@ namespace tier::net::sendq {
 // window would otherwise let periodic gossip pile up without bound.
 inline constexpr std::uint64_t kMaxSendQueueBytes = 4ULL * 1024 * 1024;
 
-// Headroom within the send-queue budget that bulk (membership gossip) traffic
-// may not consume, kept free for SWIM control messages (ping/ack/probe). Under
+// Headroom within the send-queue budget that bulk (everything but SWIM, see
+// classify) may not consume, kept free for SWIM control messages (ping/ack/probe). Under
 // a gossip backlog that fills the queue, a liveness probe must still get out or
 // a live peer is falsely declared dead; the drop logic never evicts control
 // chunks and admits bulk only up to `cap - kControlReserveBytes`, so this much
@@ -31,7 +34,8 @@ inline constexpr std::uint64_t kControlReserveBytes = 256ULL * 1024;
 //   reject - do not append it, but keep the connection. Used only for BULK that
 //            still does not fit its budget (cap - control_reserve) after the
 //            droppable bulk tail is gone: a stale gossip snapshot is simply not
-//            queued, the next one carries fresh state, and - crucially - the
+//            queued (the next one carries fresh state), other bulk is refused
+//            to its sender, and - crucially - the
 //            control reserve is left intact so a SWIM probe can still get out.
 //            Bulk backlog must never close a connection.
 //   close  - close the connection. Used only for CONTROL that still does not fit
@@ -40,6 +44,33 @@ inline constexpr std::uint64_t kControlReserveBytes = 256ULL * 1024;
 //            overrun even the full budget, which is a real stall, not a gossip
 //            flood.
 enum class Decision : std::uint8_t { admit, reject, close };
+
+// How a message is queued, by its leading ControlType byte:
+//   control - SWIM (ping, ack, ping_req, observed_addr): tiny, admitted against
+//             the full cap (it may use the reserve); one that overruns even
+//             that means a real stall, so the connection closes.
+//   kept    - once queued, never dropped to make room (is_control of its
+//             chunk). Everything but membership gossip: client and relayed
+//             messages, payments, shard and keeper traffic. Not control, so
+//             it is admitted against the bulk budget and a flood of it is
+//             rejected (its sender learns it) instead of taking the reserve or
+//             closing the connection.
+//   Membership gossip is neither: dropped first, a later snapshot carries
+//   fresh state. An empty payload counts as control.
+struct Class {
+  bool control = false;
+  bool kept = false;
+};
+inline Class classify(std::span<const std::uint8_t> payload) noexcept {
+  using tier::core::ControlType;
+  if (payload.empty()) {
+    return Class{true, true};
+  }
+  const auto type = static_cast<ControlType>(payload[0]);
+  const bool swim = type == ControlType::ping || type == ControlType::ack ||
+                    type == ControlType::ping_req || type == ControlType::observed_addr;
+  return Class{swim, type != ControlType::membership};
+}
 
 // Outcome of admitting `incoming` bytes into the bounded queue:
 //   drop_from_back - how many trailing chunks to pop before appending. These
@@ -61,7 +92,7 @@ struct Admission {
 //
 //   chunk_count     - number of queued chunks.
 //   base_of(i)      - absolute stream offset of chunk i (0 <= i < chunk_count).
-//   is_control(i)   - whether chunk i is a SWIM control message (never dropped).
+//   is_control(i)   - whether chunk i is never dropped (Class::kept).
 //   appended        - next free offset (base_of(last) + size_last, or
 //                     write_cursor when the queue is empty).
 //   write_cursor    - offset already handed to the transport; a chunk with
@@ -71,7 +102,8 @@ struct Admission {
 //   cap             - queue byte budget (kMaxSendQueueBytes in production).
 //   control_reserve - budget bulk may not use (kControlReserveBytes in
 //                     production); 0 disables the reserve.
-//   incoming_is_control - whether the payload being admitted is control.
+//   incoming_is_control - whether the payload being admitted is control
+//                     (Class::control: SWIM).
 //
 // The payload is admitted against its own budget: control against the full
 // `cap`, bulk against `cap - control_reserve`, so bulk can never consume the

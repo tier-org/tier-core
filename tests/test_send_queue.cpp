@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <random>
+#include <span>
 #include <vector>
 
 #include "tier/net/send_queue.hpp"
@@ -363,6 +364,58 @@ int main() {
         check(exhausted, "closed only after droppable bulk tail exhausted");
       }
     }
+  }
+
+  // --- Classification (sendq::classify, what Endpoint::Impl::send uses). ---
+  {
+    using tier::core::ControlType;
+    using tier::net::sendq::classify;
+    const auto of = [](ControlType t) {
+      const std::uint8_t b[2] = {static_cast<std::uint8_t>(t), 0};
+      return classify(std::span<const std::uint8_t>(b, 2));
+    };
+    for (const auto t : {ControlType::ping, ControlType::ack, ControlType::ping_req,
+                         ControlType::observed_addr}) {
+      check(of(t).control && of(t).kept, "SWIM is control and never dropped");
+    }
+    check(!of(ControlType::membership).control && !of(ControlType::membership).kept,
+          "membership gossip is bulk and dropped first");
+    for (const auto t : {ControlType::app_sealed, ControlType::enc_keys, ControlType::presence_lookup,
+                         ControlType::hole_punch_request}) {
+      check(!of(t).control && of(t).kept, "other traffic is bulk but never dropped once queued");
+    }
+    check(classify({}).control, "an empty payload counts as control");
+  }
+
+  // --- The three classes together under a flood (the N4 case): the queue is
+  //     filled to the bulk budget with kept (non-gossip) chunks behind a
+  //     gossip one. Another message of that kind is refused, the connection
+  //     kept; gossip is what gets dropped; SWIM still fits in the reserve. ---
+  {
+    using tier::core::ControlType;
+    using tier::net::sendq::classify;
+    const std::uint8_t app[1] = {static_cast<std::uint8_t>(ControlType::app_sealed)};
+    const std::uint8_t gossip[1] = {static_cast<std::uint8_t>(ControlType::membership)};
+    const std::uint8_t ping[1] = {static_cast<std::uint8_t>(ControlType::ping)};
+    const auto app_c = classify(std::span<const std::uint8_t>(app, 1));
+    const auto gossip_c = classify(std::span<const std::uint8_t>(gossip, 1));
+    const auto ping_c = classify(std::span<const std::uint8_t>(ping, 1));
+    const std::uint64_t cap = 1000;
+    const std::uint64_t reserve = 200;
+    // 8 kept app chunks of 100 = the bulk budget (800), nothing sent yet.
+    const auto full = make_queue(0, std::vector<std::uint64_t>(8, 100),
+                                 std::vector<bool>(8, app_c.kept));
+    const auto flood = run(full, 0, 0, 100, cap, reserve, app_c.control);
+    check(rejected(flood) && flood.drop_from_back == 0,
+          "a flood of kept traffic is refused, nothing queued dropped, connection kept");
+    const auto swim = run(full, 0, 0, 50, cap, reserve, ping_c.control);
+    check(admitted(swim) && swim.drop_from_back == 0, "SWIM still gets out through the reserve");
+    // A gossip chunk at the back is shed for kept traffic, never the other way.
+    std::vector<bool> kinds(7, app_c.kept);
+    kinds.push_back(gossip_c.kept);
+    const auto with_gossip = make_queue(0, std::vector<std::uint64_t>(8, 100), kinds);
+    const auto shed = run(with_gossip, 0, 0, 100, cap, reserve, app_c.control);
+    check(admitted(shed) && shed.drop_from_back == 1, "the gossip chunk is dropped to make room");
   }
 
   if (g_failures == 0) {

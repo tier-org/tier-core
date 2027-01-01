@@ -462,14 +462,14 @@ std::string KeeperService::accept(const kp::Record& r, bool from_keeper) {
   std::vector<Digest256> coins;
   bool charged = true;
   std::optional<Ed25519PublicKey> signer;
+  if (const char* why = kp::expiry_error(r, now); *why != '\0') {
+    return why;
+  }
   switch (r.type) {
     case kp::RecordType::genesis:
       return "genesis records are made by keepers";
     case kp::RecordType::message:
     case kp::RecordType::proposal:
-      if (r.expires <= now || r.expires > now + kp::kMaxTtl) {
-        return "expiry must be within 30 days";
-      }
       if (r.type == kp::RecordType::proposal) {
         // A certified transfer kept for a multisig (a payout marker, which
         // every keeper also makes itself) costs a real transfer, not spam: it
@@ -498,12 +498,7 @@ std::string KeeperService::accept(const kp::Record& r, bool from_keeper) {
       }
       break;
     case kp::RecordType::utxo: {
-      // Kept until its coins are spent, never on a clock: a copy seen in
-      // transit put with a short expiry would otherwise drop it (and the id
-      // leaves the expiry out, so the recipient's own put would be refused).
-      if (r.expires != 0) {
-        return "a utxo record is kept until its coins are spent (expiry must be 0)";
-      }
+      // Kept until its coins are spent, never on a clock (expiry_error).
       coins = recipient_coins(r);
       if (coins.empty()) {
         return "not a certified transfer paying the recipient";

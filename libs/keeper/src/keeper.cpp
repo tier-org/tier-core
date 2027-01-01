@@ -52,6 +52,28 @@ Record get_record(Decoder& d) {
 
 }  // namespace
 
+const char* expiry_error(const Record& r, std::uint64_t now) {
+  switch (r.type) {
+    case RecordType::message:
+    case RecordType::proposal:
+      if (r.expires <= now || r.expires > now + kMaxTtl) {
+        return "expiry must be within 30 days";
+      }
+      return "";
+    case RecordType::utxo:
+      // A copy seen in transit put with a short expiry would otherwise drop
+      // it (and the id leaves the expiry out, so the recipient's own put
+      // would be refused).
+      if (r.expires != 0) {
+        return "a utxo record is kept until its coins are spent (expiry must be 0)";
+      }
+      return "";
+    case RecordType::genesis:
+      return "";
+  }
+  return "";
+}
+
 Digest256 record_id(const Record& r) {
   Encoder e;
   e.u8(static_cast<std::uint8_t>(r.type));

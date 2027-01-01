@@ -61,6 +61,10 @@ struct Record {
   Digest256 payer{};          // who pays for keeping it (zero: free)
   Bytes data;
 };
+// Why a client's record has an expiry keepers do not take ("" when they do): a
+// message / proposal must expire within kMaxTtl from `now`; a utxo record is
+// kept until its coins are spent, never on a clock (expires 0).
+[[nodiscard]] const char* expiry_error(const Record& r, std::uint64_t now);
 // The id: what a record is, not how long it is kept or who pays.
 [[nodiscard]] Digest256 record_id(const Record& r);
 [[nodiscard]] Bytes encode_record(const Record& r);
